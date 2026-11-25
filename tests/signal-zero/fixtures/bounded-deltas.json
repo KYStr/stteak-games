@@ -1,0 +1,221 @@
+[
+  {
+    "name": "120Hz",
+    "player": {
+      "x": 3.0029166666666667,
+      "y": 0,
+      "z": 0,
+      "vx": 0.35,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "run",
+      "climbing": false
+    },
+    "time": 0.008333333333333333,
+    "trace": 419.9916666666667,
+    "objectives": [],
+    "phase": "playing",
+    "events": []
+  },
+  {
+    "name": "60Hz",
+    "player": {
+      "x": 3.00875,
+      "y": 0,
+      "z": 0,
+      "vx": 0.7,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "run",
+      "climbing": false
+    },
+    "time": 0.016666666666666666,
+    "trace": 419.98333333333335,
+    "objectives": [],
+    "phase": "playing",
+    "events": []
+  },
+  {
+    "name": "bounded",
+    "player": {
+      "x": 3.227500000000001,
+      "y": 0,
+      "z": 0,
+      "vx": 4.2,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "run",
+      "climbing": false
+    },
+    "time": 0.09999999999999999,
+    "trace": 419.9000000000001,
+    "objectives": [],
+    "phase": "playing",
+    "events": []
+  },
+  {
+    "name": "clamped",
+    "player": {
+      "x": 3.227500000000001,
+      "y": 0,
+      "z": 0,
+      "vx": 4.2,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "run",
+      "climbing": false
+    },
+    "time": 0.09999999999999999,
+    "trace": 419.9000000000001,
+    "objectives": [],
+    "phase": "playing",
+    "events": []
+  },
+  {
+    "name": "partitioned",
+    "player": {
+      "x": 3.227500000000001,
+      "y": 0,
+      "z": 0,
+      "vx": 4.2,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "run",
+      "climbing": false
+    },
+    "time": 0.09999999999999999,
+    "trace": 419.9000000000001,
+    "objectives": [],
+    "phase": "playing",
+    "events": []
+  },
+  {
+    "name": "invalid",
+    "player": {
+      "x": 3,
+      "y": 0,
+      "z": 0,
+      "vx": 0,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "idle",
+      "climbing": false
+    },
+    "time": 0,
+    "trace": 420,
+    "objectives": [],
+    "phase": "playing",
+    "events": []
+  },
+  {
+    "name": "expiry",
+    "player": {
+      "x": 3.0029166666666667,
+      "y": 0,
+      "z": 0,
+      "vx": 0,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "caught",
+      "climbing": false
+    },
+    "time": 0.016666666666666666,
+    "trace": 0,
+    "objectives": [],
+    "phase": "caught",
+    "events": [
+      {
+        "type": "caught",
+        "text": "任務追蹤已鎖定訊號。觀察路線、減少警報，或在設定選擇舒緩模式。",
+        "quiet": false
+      }
+    ]
+  },
+  {
+    "name": "jump",
+    "player": {
+      "x": 3.151666666666667,
+      "y": 0.9508333333333332,
+      "z": 0,
+      "vx": 2.8000000000000003,
+      "vy": 8.499999999999996,
+      "coyote": 0,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": false,
+      "crouched": false,
+      "animation": "jump",
+      "climbing": false
+    },
+    "time": 0.09999999999999999,
+    "trace": 419.9000000000001,
+    "objectives": [],
+    "phase": "playing",
+    "events": [
+      {
+        "type": "jump",
+        "text": "",
+        "quiet": false
+      }
+    ]
+  },
+  {
+    "name": "objective",
+    "player": {
+      "x": 32,
+      "y": 0,
+      "z": 0,
+      "vx": 0,
+      "vy": 0,
+      "coyote": 0.1,
+      "jumpBuffer": 0,
+      "facing": 1,
+      "grounded": true,
+      "crouched": false,
+      "animation": "idle",
+      "climbing": false
+    },
+    "time": 0.09999999999999999,
+    "trace": 419.9000000000001,
+    "objectives": [
+      "frequency"
+    ],
+    "phase": "playing",
+    "events": [
+      {
+        "type": "objective",
+        "text": "街區頻譜 · 取得完成",
+        "quiet": false,
+        "id": "frequency"
+      }
+    ]
+  }
+]

@@ -41,3 +41,22 @@ test('matched warmup evidence cannot excuse any allocation in the final confirma
  assert.equal(allocationGate([initial,{...confirmation,allocations:[row]}]).rubricAllocationPass,false);
  assert.equal(allocationGate([initial]).rubricAllocationPass,false);
 });
+
+import {classify} from './allocation-profile.mjs';
+test('audio exemption is limited to named source-specific event operations and envelope completion',()=>{
+ assert.equal(classify('audio.js','update'),'steady/application');assert.equal(classify('audio.js',''),'steady/application');assert.equal(classify('audio.js','anonymous'),'steady/application');
+ for(const name of ['tone','scheduleBeat','envelopeComplete','resultEnvelopeComplete','playResult','resultResumed','suspendComplete','suspendFailed']){
+  assert.equal(classify('audio.js',name),'event/audio');assert.equal(classify('core.js',name),'steady/application');assert.equal(classify('unrelated.js',name),'other');
+ }
+});
+test('confirmed sampling and final exact audio update allocations fail even at one scalar',()=>{
+ const row=aggregateAllocations({profile:{head:node('update','audio.js',12)}})[0];
+ assert.equal(allocationGate([{label:'stationary-confirmed',group:'stationary',confirmation:true,allocations:[row]}]).rubricAllocationPass,false);
+ for(const [count,bytes] of [[1,12],[1,0],[0,12]]){
+  const timeline={windows:[{rows:[]},{frames:600,durationMs:10000,rows:[{...row,count,bytes}]}]};
+  assert.equal(allocationGate([],timeline).rubricAllocationPass,false);
+ }
+ const envelope=aggregateAllocations({profile:{head:node('envelopeComplete','audio.js',120)}});
+ assert.equal(envelope.length,1);assert.equal(envelope[0].bytes,120);assert.equal(envelope[0].category,'event/audio');
+ assert.equal(allocationGate([{label:'confirmed',confirmation:true,allocations:envelope}],{rows:[{...envelope[0],count:10}]}).rubricAllocationPass,true);
+});

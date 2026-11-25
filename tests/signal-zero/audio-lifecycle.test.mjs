@@ -27,9 +27,28 @@ test('a late native suspend completion cannot override a new mission',async()=>{
 });
 
 
-test('buffered music timing schedules the same notes and alert cues as numeric updates',()=>{
- const settings={music:.45,sfx:.7},actual=new Sound(settings),reference=new Sound(settings),a=[],b=[],timing=new Float64Array(8);
- actual.running=reference.running=true;actual.tone=(...args)=>a.push(args);reference.tone=(...args)=>b.push(args);
- for(let i=0;i<240;i++){const dt=[.016,.033,.1][i%3],alert=i%7===0?.4:0;timing[0]=dt;timing[7]=alert;actual.update(timing);reference.update(dt,alert);}
- assert.equal(actual.beat,reference.beat);assert.equal(actual.clock,reference.clock);assert.deepEqual(a,b);assert.ok(a.length>20);
+// Independent pre-refactor transport oracle; tone tuples include envelope arguments.
+function originalUpdate(dt,alert){
+ if(!this.running)return;this.clock+=dt;this.alert=alert;if(this.clock<.33)return;this.clock%=.33;
+ const chords=[1,.75,.8909,.6674],scale=[110,0,165,220,0,164.81,146.83,0,110,0,196,220,0,146.83,164.81,0];
+ const chord=chords[Math.floor(this.beat/16)%4],n=this.beat++%16,v=this.settings.music??.35;if(!v)return;
+ if(scale[n])this.tone(scale[n]*chord,.65,.045*v,'sine');if(n%4===0)this.tone(55*chord,.4,.08*v,'triangle');if(alert>0&&n%2===0)this.tone(440+(n%4)*55,.09,.025*v,'triangle');
+}
+test('buffered music preserves ordered notes, envelopes and transport across mixed deltas and lifecycle transitions',()=>{
+ const settings={music:.45,sfx:.7},actual=new Sound({...settings}),reference=new Sound({...settings}),a=[],b=[],timing=new Float64Array(8);
+ // Record attempted notes even when muted, and independently check actual voice suppression below.
+ actual.tone=(...args)=>a.push(args);reference.tone=(...args)=>b.push(args);
+ const buffer=actual.numeric;
+ for(const phase of [{running:true},{music:0},{music:.45,muted:true},{running:false},{running:true,muted:false},{music:0},{music:.35}]){
+  for(const sound of [actual,reference]){if('running'in phase)sound.setRunning(phase.running);for(const key of ['music','muted'])if(key in phase)sound.settings[key]=phase[key];}
+  for(let i=0;i<480;i++){
+   const dt=[.016,0,.033,.1,.33,.7,.001][i%7],alert=i%7===0?.4:0,override=i%11===0?.8:undefined;
+   timing[0]=dt;timing[7]=alert;
+   if(i%2)actual.update(dt,override??alert);else actual.update(timing,override);
+   originalUpdate.call(reference,dt,override??alert);
+   assert.equal(actual.beat,reference.beat);assert.equal(actual.clock,reference.clock);assert.equal(actual.alert,reference.alert);assert.deepEqual(a,b);
+  }
+ }
+ assert.equal(actual.numeric,buffer);assert.ok(a.length>100);
+ for(const muted of [true,false]){const sound=fixture({music:.45,muted});sound.setRunning(true);for(let i=0;i<10;i++){timing[0]=.34;timing[7]=1;sound.update(timing);for(const voice of [...sound.voices])voice.end();}assert.equal(sound.context.created.length>0,!muted);assert.equal(sound.beat,10);}
 });

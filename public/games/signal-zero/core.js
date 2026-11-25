@@ -378,23 +378,21 @@ const EMPTY_INPUT=Object.freeze({});
 export function step(run,input=EMPTY_INPUT,delta=1/60){run.numeric[R.frameDelta]=delta;return stepBuffered(run,input)}
 // Same simulation entrypoint with delta already in the persistent frame buffer.
 export function stepBuffered(run,input=EMPTY_INPUT) {
-  const delta=run.numeric[R.frameDelta];
   run.events.length = 0;
-  if (run.phase !== 'playing' || !Number.isFinite(delta) || delta <= 0) return run.events;
+  if (run.phase !== 'playing' || !Number.isFinite(run.numeric[R.frameDelta]) || run.numeric[R.frameDelta] <= 0) return run.events;
   if (input.cyclePressed) selectTool(run,(run.selectedTool+1)%TOOL_DEFS.length);
   if (input.toolPressed) useTool(run);
   // Bounded substeps: frame rate changes cannot skip a thin collider or laser.
-  let remaining = Math.min(delta, .1);
+  run.numeric[R.frameRemaining] = Math.min(run.numeric[R.frameDelta], .1);
   const subInput=run._subInput;subInput.axis=input.axis;subInput.jumpHeld=input.jumpHeld;subInput.jumpPressed=input.jumpPressed;subInput.crouch=input.crouch;subInput.up=input.up;subInput.interactPressed=input.interactPressed;
-  while (remaining > .000001 && run.phase === 'playing') {
-    const dt = Math.min(remaining, 1 / 120);
-    run.numeric[R.time] += dt;
-    if(run.difficulty==='standard'){run.numeric[R.traceRemaining]=Math.max(0,run.numeric[R.traceRemaining]-dt);if(run.numeric[R.traceRemaining]===0){catchPlayer(run,'任務追蹤已鎖定訊號。觀察路線、減少警報，或在設定選擇舒緩模式。');break;}}
-    run.numeric[R.subDelta]=dt;
+  while (run.numeric[R.frameRemaining] > .000001 && run.phase === 'playing') {
+    run.numeric[R.subDelta] = Math.min(run.numeric[R.frameRemaining], 1 / 120);
+    run.numeric[R.time] += run.numeric[R.subDelta];
+    if(run.difficulty==='standard'){run.numeric[R.traceRemaining]=Math.max(0,run.numeric[R.traceRemaining]-run.numeric[R.subDelta]);if(run.numeric[R.traceRemaining]===0){catchPlayer(run,'任務追蹤已鎖定訊號。觀察路線、減少警報，或在設定選擇舒緩模式。');break;}}
     movePlayer(run,subInput);
     updateDevices(run);
     if (run.phase === 'playing') updateObjectives(run,subInput);
-    subInput.jumpPressed=false;subInput.interactPressed=false;remaining-=dt;
+    subInput.jumpPressed=false;subInput.interactPressed=false;run.numeric[R.frameRemaining]-=run.numeric[R.subDelta];
   }
   for(let sectorIndex=0;sectorIndex<LEVELS[run.levelIndex].sectors.length;sectorIndex++){const sector=LEVELS[run.levelIndex].sectors[sectorIndex];if(run.player.numeric[P.x]>=sector.start&&run.player.numeric[P.x]<sector.end&&run.sectorId!==sector.id){run.sectorId=sector.id;let known=false;for(let i=0;i<run.encounters.length;i++)if(run.encounters[i].id===sector.mechanicId){known=true;break;}if(!known)run.encounters.push({id:sector.mechanicId,time:run.numeric[R.time]});break;}}
   return run.events;

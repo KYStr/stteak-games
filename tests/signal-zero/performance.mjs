@@ -55,7 +55,7 @@ try{
   else if(block>=4&&block<8)await moveFor(15000);else await page.waitForTimeout(15000);
   const sample=await capture();report.samples.push({wallMs:Date.now()-started,heap:sample.heap,beforeGC:sample.beforeGC,dom:sample.dom,state:sample.state,render:sample.render,textures:sample.textures,raf:sample.raf,ownedListeners:sample.ownedListeners});
   assert.equal(sample.state.screen,'playing');assert.ok(sample.render.maxDrawCalls<=250);assert.ok(sample.render.maxTriangles<=1500000);assert.ok(sample.render.textureBytes<=256*1024*1024);assert.ok(sample.textures.peak<=256*1024*1024);assert.ok(sample.render.dpr<=2);assert.ok(sample.performance.phases.logic.p95<=6);console.log('PERF',block,sample.heap,sample.render.maxDrawCalls,sample.performance.phases.logic.p95);
-  if(block===8){await page.keyboard.press('Escape');await page.click('#restart');await page.click('#confirm');await page.waitForTimeout(3000);await warmVisibility();const until=await page.evaluate(()=>signalZeroDiagnostics.performance.totalFrames+3500);while(await page.evaluate(()=>signalZeroDiagnostics.performance.totalFrames)<until)await page.waitForTimeout(5000);}
+  if(block===8){await page.keyboard.press('Escape');await page.click('#restart');await page.click('#confirm');await page.waitForTimeout(3000);await warmVisibility();const until=await page.evaluate(()=>signalZeroDiagnostics.performance.totalFrames+3500);while(await page.evaluate(()=>signalZeroDiagnostics.performance.totalFrames)<until)await page.waitForTimeout(5000);await profile('stationary-after-restart-confirmed',false,'stationary-after-restart',true);}
   await writeFile(h.artifacts+'/performance.json',JSON.stringify(report,null,2));
  }
  report.final=await capture();report.wallMs=Date.now()-started;assert.ok(report.wallMs>=180000);assert.ok(report.final.heap/report.initial.heap<1.1);assert.equal(report.final.ownedListeners,report.initial.ownedListeners);assert.equal(report.final.render.geometries,report.initial.render.geometries);assert.equal(report.final.render.textures,report.initial.render.textures);assert.equal(report.final.raf.pending,1);assert.equal(report.final.raf.max,1);
@@ -72,7 +72,26 @@ try{
  const first=await allocationTypes(page,cdp,text=>writeFile(h.artifacts+'/allocation-types-initial.heapsnapshot',text)),confirmed=await allocationTypes(page,cdp,text=>writeFile(h.artifacts+'/allocation-types-confirmed.heapsnapshot',text));report.typeAudit={...confirmed,windows:[first,confirmed]};
  report.scalarContainerRegressionPass=report.typeAudit.rows.filter(row=>row.category==='steady/application').every(row=>
   (row.scalarSized||row.bytes===0)&&['object','array','closure','string','concatenated string','sliced string'].every(type=>!(row.retained[type]||0)));
+ // Isolate live frame bookkeeping through real settings, with no audio wrappers
+ // or virtual clock. Keep this gate separate so it cannot excuse normal audio rows.
+ const originalAudio=await page.evaluate(()=>({music:signalZeroDiagnostics.settings.music,sfx:signalZeroDiagnostics.settings.sfx}));
+ async function setAudio(values){
+  await page.keyboard.press('Escape');await page.click('#settings');
+  for(const id of ['music','sfx'])await page.locator('#'+id).evaluate((el,value)=>{el.value=String(value);el.dispatchEvent(new Event('input',{bubbles:true}))},values[id]);
+  await page.click('#back');await page.click('#resume');
+ }
+ await setAudio({music:0,sfx:0});await page.waitForTimeout(5000);
+ report.silentSettings=await page.evaluate(()=>({music:signalZeroDiagnostics.settings.music,sfx:signalZeroDiagnostics.settings.sfx}));
+ assert.deepEqual(report.silentSettings,{music:0,sfx:0});assert.equal(await page.evaluate(()=>signalZeroControlState.screen),'playing');
+ const silentInitial=await allocationTypes(page,cdp,text=>writeFile(h.artifacts+'/allocation-types-silent-initial.heapsnapshot',text)),silentConfirmed=await allocationTypes(page,cdp,text=>writeFile(h.artifacts+'/allocation-types-silent-confirmed.heapsnapshot',text));
+ report.silentTypeAudit={...silentConfirmed,windows:[silentInitial,silentConfirmed]};
+ assert.ok(silentInitial.frames>=100&&silentConfirmed.frames>=100,'Insufficient live frames in silent allocation windows');assert.equal(await page.evaluate(()=>signalZeroControlState.screen),'playing');
+ await setAudio(originalAudio);
  Object.assign(report,allocationGate(report.profiles,report.typeAudit));
+ report.silentAllocationGate=allocationGate([],report.silentTypeAudit);
+ report.rubricAllocationPass=report.rubricAllocationPass&&report.silentAllocationGate.rubricAllocationPass;
+ report.residual.push(...report.silentAllocationGate.residual.map(row=>({...row,window:'silent-'+row.window})));
+ report.warmupAllocations.push(...report.silentAllocationGate.warmupAllocations.map(row=>({...row,window:'silent-'+row.window})));
  report.resourceLeakPass=true;
  report.allocationInterpretation='Strict rubric gate requires zero sampled/exact steady application allocations in both confirmed stationary/moving windows and the final exact timeline, including scalar boxing. Earlier matched samples are preserved as warmup evidence, with no byte allowances. All source locations, including core:step, app:frame and view:renderScene, are audited. Scalar/container regression and resource/leak results are separate; retained types describe survivors only.';
  await writeFile(h.artifacts+'/performance.json',JSON.stringify(report,null,2));

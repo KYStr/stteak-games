@@ -1,7 +1,7 @@
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {mkdir} from 'node:fs/promises';
-import {chromium} from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium} from '/home/hatch/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
 import {actionTimeout,stopServer} from './evidence.mjs';
 export async function harness(name){
  const root=fileURLToPath(new URL('../../',import.meta.url)),port=Number(process.env.SIGNAL_ZERO_PORT||8107),artifacts=process.env.SIGNAL_ZERO_ARTIFACTS||'/tmp/signal-zero-'+name;

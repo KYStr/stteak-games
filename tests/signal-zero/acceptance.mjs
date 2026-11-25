@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
-import {chromium} from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium} from '/home/hatch/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
 import {defaultSave,SAVE_KEY,SAVE_BACKUP_KEY} from '../../games/signal-zero/src/save.js';
 import {createRun,step,checkpointSnapshot} from '../../games/signal-zero/src/core.js';
 import {runBrowserChapter} from './campaign-driver.mjs';
