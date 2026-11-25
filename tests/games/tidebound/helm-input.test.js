@@ -66,7 +66,7 @@ test('held action never survives failed pointer capture',()=>{const h=heldHarnes
 test('lifecycle clear releases held captures 31 and 257 on their actual buttons',()=>{
  const h=heldHarness(),source=readFileSync(new URL('../../../games/tidebound/src/main.js',import.meta.url),'utf8');
  const a=source.indexOf('function clearInput(){'),b=source.indexOf('function notify(',a);
- Object.assign(h.c,{keys:new Set(),orbitPointer:null,helmInput:{x:0,y:0},helmPointer:null,__tideClock:{reset(){}},physicsScheduler:{invalidate(){}},$:()=>({style:{setProperty(){}},setAttribute(){}})});
+ Object.assign(h.c,{keys:new Set(),orbitPointer:null,mapGesture:null,helmInput:{x:0,y:0},helmPointer:null,__tideClock:{reset(){}},physicsScheduler:{invalidate(){}},$:()=>({style:{setProperty(){}},setAttribute(){}})});
  vm.runInContext(source.slice(a,b)+';globalThis.clear=clearInput',h.c);
  h.send(0,'pointerdown',31);h.send(1,'pointerdown',257);h.c.clear();assert.equal(h.c.holds.size,0);assert.equal(h.c.holdOwners.size,0);assert.equal(h.buttons[0].capture.size,0);assert.equal(h.buttons[1].capture.size,0);
 });

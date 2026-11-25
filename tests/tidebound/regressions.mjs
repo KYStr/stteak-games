@@ -9,6 +9,36 @@ export async function runRegressions({page,base,output:out,report,check,setPhase
  const fixture=async state=>{await page.evaluate(raw=>sessionStorage.setItem('tidebound.test.fixture',raw),typeof state==='string'?state:serialize(state));await page.reload({waitUntil:'domcontentloaded'});await page.waitForFunction(()=>window.tidebound)};
  const test=async(name,fn)=>{setPhase('regression: '+name);const data=await fn();(report.regressions??=[]).push({name,data});check(name)};
  await page.evaluate(()=>localStorage.setItem('stteak.tidebound.preferences.v1',JSON.stringify({music:.35,sfx:.65,reducedMotion:false,quality:'auto',camera:'overhead'})));
+ // Real mouse capture exercises browser dispatch, beyond the handler unit harness.
+ const chartView=()=>page.locator('#chart').getAttribute('viewBox');
+ async function chartDrag(){const b=await page.locator('#map-wrap').boundingBox();const point={x:b.x+b.width*.4,y:b.y+b.height*.4};await page.mouse.move(point.x,point.y);await page.mouse.down();await page.mouse.move(point.x+12,point.y+8);const capture=await page.evaluate(p=>({owned:document.querySelector('#map-wrap').hasPointerCapture(__qa.pointer),id:__qa.pointer,target:document.elementFromPoint(p.x,p.y)?.outerHTML.slice(0,160),overlay:tidebound.metrics().overlay}),point);assert.equal(capture.owned,true,JSON.stringify({b,point,capture}));return point;}
+ await test('ready chart blur releases capture without dismissing chart or changing phase',async()=>{
+  await fixture(createState());await page.click('#map-button');const p=await chartDrag();await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+  assert.equal(await page.evaluate(()=>document.querySelector('#map-wrap').hasPointerCapture(__qa.pointer)),false);const view=await chartView();await page.mouse.move(p.x+80,p.y+40);assert.equal(await chartView(),view);await page.mouse.up();assert.equal((await metrics()).phase,'ready');assert.equal((await metrics()).overlay,'map');await page.keyboard.press('Escape');return {view};
+ });
+ await test('actual chart lostcapture prevents outside-release hover drift and permits fresh drag',async()=>{
+  await fixture(createState());await page.click('#map-button');const p=await chartDrag();await page.evaluate(()=>document.querySelector('#map-wrap').releasePointerCapture(__qa.pointer));await page.mouse.move(5,5);await page.mouse.up();const view=await chartView();await page.mouse.move(p.x,p.y);await page.mouse.move(p.x+60,p.y+30);assert.equal(await chartView(),view);await chartDrag();await page.mouse.up();assert.notEqual(await chartView(),view);await page.keyboard.press('Escape');return {view};
+ });
+ await test('chart teardown releases old capture across Escape, pause/help and restart',async()=>{
+  const rows=[];for(const path of ['escape','help','restart']){await fixture(createState());await page.click('#map-button');const p=await chartDrag();await page.evaluate(()=>{window.__oldChart=document.querySelector('#map-wrap');window.__oldChartId=__qa.pointer;});
+   if(path==='escape')await page.keyboard.press('Escape');else {await page.evaluate(()=>document.querySelector('#pause-button').click());await page.click(path==='help'?'#show-help':'#restart-button');if(path==='restart')await page.click('#confirm-restart');else await page.keyboard.press('Escape');}
+   assert.equal(await page.evaluate(()=>__oldChart.hasPointerCapture(__oldChartId)),false);await page.mouse.up();await page.click('#map-button');const view=await chartView();assert.equal(view,'-290 -290 580 580');await page.mouse.move(p.x,p.y);await page.mouse.move(p.x+70,p.y+20);assert.equal(await chartView(),view);await page.keyboard.press('Escape');rows.push(path);
+  }return rows;
+ });
+ await test('touch chart interruption releases both captures and restarts pinch baseline',async()=>{
+  await fixture(createState());await page.click('#map-button');const cdp=await page.context().newCDPSession(page),b=await page.locator('#map-wrap').boundingBox(),x=b.x+b.width*.3,y=b.y+b.height*.4;
+  await page.evaluate(()=>{window.__touchIds=[];document.querySelector('#map-wrap').addEventListener('pointerdown',e=>__touchIds.push(e.pointerId));});
+  const touch=(type,points)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:points.map(([id,x,y])=>({id,x,y}))});
+  await touch('touchStart',[[1,x,y],[2,x+80,y]]);await touch('touchMove',[[1,x,y],[2,x+100,y]]);await touch('touchMove',[[1,x,y],[2,x+140,y]]);
+  assert.equal(await page.evaluate(()=>__touchIds.length),2);assert.equal(await page.evaluate(()=>__touchIds.every(id=>document.querySelector('#map-wrap').hasPointerCapture(id))),true);
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));assert.equal(await page.evaluate(()=>__touchIds.some(id=>document.querySelector('#map-wrap').hasPointerCapture(id))),false);const view=await chartView();await touch('touchMove',[[1,x+10,y],[2,x+160,y]]);assert.equal(await chartView(),view);await touch('touchEnd',[]);
+  await touch('touchStart',[[3,x,y],[4,x+60,y]]);await touch('touchMove',[[3,x,y],[4,x+70,y]]);assert.equal(await chartView(),view);await touch('touchMove',[[3,x,y],[4,x+120,y]]);assert.notEqual(await chartView(),view);await touch('touchEnd',[]);await cdp.detach();await page.keyboard.press('Escape');return {view};
+ });
+ await test('running chart freezes boat time and oxygen then resumes with neutral input',async()=>{
+  for(const diving of [false,true]){const s=createState();depart(s);if(diving){Object.assign(s.boat,ISLANDS.find(i=>i.id==='coral').dock);dock(s);startDive(s,'coral-dive');}await fixture(s);await page.click('#continue-voyage');await page.keyboard.down('w');await page.keyboard.press('m');await page.keyboard.up('w');await chartDrag();const before=await snap();await page.waitForTimeout(350);const after=await snap();assert.deepEqual(after.boat,before.boat);assert.equal(after.time,before.time);assert.equal(after.oxygen,before.oxygen);
+   await page.evaluate(()=>window.dispatchEvent(new Event('blur')));assert.equal((await metrics()).overlay,'pause');assert.equal((await metrics()).paused,true);await page.mouse.up();await page.keyboard.press('Escape');assert.equal((await metrics()).paused,false);assert.equal((await metrics()).overlay,null);const resumed=await snap();await page.waitForFunction(t=>tidebound.snapshot().time>t,resumed.time);if(!diving)assert.equal((await snap()).boat.sail,resumed.boat.sail);
+  }return {sailing:true,diving:true};
+ });
  await test('dive checklist shows locked, unlocked pending and completed states for all three sites',async()=>{
   const rows=[];
   for(const site of DIVE_SITES){const s=createState();s.parts=STORY_STAGES.slice(0,STORY_STAGES.findIndex(d=>d.siteId===site.id)).map(d=>d.partId);depart(s);Object.assign(s.boat,ISLANDS.find(i=>i.id===site.islandId).dock);dock(s);startDive(s,site.id);

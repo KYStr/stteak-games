@@ -1,4 +1,4 @@
-import {writeFileSync,appendFileSync} from 'node:fs';
+import {writeFileSync,appendFileSync,existsSync} from 'node:fs';
 import {driveDive} from './dive-pilot.mjs';
 import {assertBudgets,sampleCountsFor,updateP95For} from './performance-budget.mjs';
 import {auditHotContainers,summarizeAllocations,assertAllocationWindows} from './allocation-audit.mjs';
@@ -15,7 +15,9 @@ import {runStory} from './story.mjs';
 import {runBots} from './bots.mjs';
 import {createState,depart,dock,interact,startDive,serialize} from '../../games/tidebound/src/rules.js';
 import {ISLANDS,DIVE_SITES} from '../../games/tidebound/src/world.js';
-const {chromium}=await import('/workspace/stteak8/tools/node_modules/playwright-core/index.mjs');
+const sharedPlaywright='/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+const {chromium}=await import(existsSync(sharedPlaywright)?sharedPlaywright:'../../games/tidebound/node_modules/playwright-core/index.mjs');
+const chromePath=process.env.TIDEBOUND_CHROME||(existsSync('/usr/bin/google-chrome')?'/usr/bin/google-chrome':chromium.executablePath());
 const scenario=process.env.TIDEBOUND_SCENARIO||'all';if(!['all','smoke','regressions','story','performance'].includes(scenario))throw Error('Invalid TIDEBOUND_SCENARIO');
 const port=Number(process.env.TIDEBOUND_PORT??8108);if(!Number.isInteger(port)||port<1024||port>65535)throw Error('TIDEBOUND_PORT must be an integer from 1024 to 65535');
 const root=fileURLToPath(new URL('../../',import.meta.url)),base=`http://127.0.0.1:${port}/games/tidebound/`;
@@ -27,7 +29,7 @@ try{
   let existing=false;try{const response=await fetch(base);if(!response.ok||!(await response.text()).includes('逐潮'))throw Error('Port is serving a different application');existing=true}catch(e){if(e.message.includes('different application'))throw e;}
   if(!existing){writeFileSync(output+'/server.stdout.log','');writeFileSync(output+'/server.stderr.log','');server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.1','--directory',root+'public'],{stdio:['ignore','pipe','pipe']});server.stdout.on('data',data=>appendFileSync(output+'/server.stdout.log',data));server.stderr.on('data',data=>appendFileSync(output+'/server.stderr.log',data));for(let i=0;i<50;i++){try{if((await fetch(base)).ok)break}catch{}await new Promise(r=>setTimeout(r,100));}}
   report.serverPid=server?.pid||null;console.log('Owned server PID',report.serverPid);
-  browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+  browser=await chromium.launch({executablePath:chromePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
   report.networkFailures=[];async function newPageForPhase(label,{native=false}={}){phase(label);if(page)await bounded(page.context().close(),'close previous context',30000);
 const context=await browser.newContext({viewport:{width:1280,height:720}});page=await bounded(context.newPage(),'new page');const evaluate=page.evaluate.bind(page);page.evaluate=(...args)=>bounded(evaluate(...args),'page.evaluate '+String(args[0]).slice(0,80),600000);page.setDefaultTimeout(120000);page.setDefaultNavigationTimeout(120000);
   const event=(kind,data={})=>{const record={kind,at:Date.now(),phase:report.phase,...data};(report.navigationEvents??=[]).push(record);appendFileSync(output+'/navigation.jsonl',JSON.stringify(record)+'\n');};
