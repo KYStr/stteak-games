@@ -9,15 +9,23 @@ let browser,server;const report={errors:[],failed:[],escape:[],feedback:[]};
 try {
  server=await ensureServer();browser=await openBrowser({args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  const page=await browser.newPage({viewport:{width:1280,height:720}});
+ // Fetch in Chrome before installing the route: the PC server is not reachable
+ // from Node in bridge mode. This also avoids recursively intercepting the fetch.
+ assert.equal((await page.goto(base)).status(),200,'source page response is HTTP 200');
+ const original=await page.evaluate(async url=>{
+  const response=await fetch(url,{cache:'no-store'});
+  return {status:response.status,source:await response.text()};
+ },new URL('main.js',base).href);
+ assert.equal(original.status,200,'main.js source response is HTTP 200');
  // Add a read-only observation at the actual assignment, without changing the
  // action result, save path, render work or any game state/time/input.
  await page.route('**/games/moss-and-moon/main.js',async route=>{
-  const response=await route.fetch(),source=await response.text(),needle='  state = result.state;';
+  const source=original.source,needle='  state = result.state;';
   assert.equal(source.split(needle).length-1,1,'one known state assignment for telemetry');
   const body=source.replace(needle,needle+'window.__measureMutation?.(a.type,state.revision);');
   const hash=value=>createHash('sha256').update(value).digest('hex');
   report.instrumentation={kind:'read-only state assignment timestamp',originalSha256:hash(source),instrumentedSha256:hash(body),substitutions:1};
-  await route.fulfill({response,body});
+  await route.fulfill({status:200,contentType:'text/javascript; charset=utf-8',body});
  });
  page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});page.on('requestfailed',r=>report.failed.push(r.url()));
  await page.addInitScript(()=>{

@@ -70,3 +70,20 @@ Remote PC testing: set `MOSS_CDP_URL=http://127.0.0.1:9222` and
 Tests connect to shared Chrome, close only their own contexts, and disconnect;
 no local executable or HTTP server is started. `MOSS_ARTIFACTS` selects output.
 Without remote variables the usual local launch/server fallback remains available.
+
+UI exports in CDP mode use an owned-context `Browser.setDownloadBehavior`
+with a directory on Chrome's host, then require a completed CDP download with
+matching byte count. The actual UI-created Blob URL is read in the page before
+revocation and its bytes are written by the harness's `saveAs` on Node's host.
+Playwright's native artifact directory/copy assumes both processes share a
+filesystem; a PC Chrome cannot use the VM's temporary directory.
+`MOSS_CDP_DOWNLOAD_DIR` can override Chrome's temporary root (default
+`C:\Windows\Temp` on Windows, `/tmp` otherwise). Each probe/export uses a unique
+subdirectory there; remote downloaded artifacts remain for inspection.
+For a short reproduction run `node tests/moss-and-moon/download-probe.mjs`
+from the repository root with the remote variables above. First set
+`MOSS_DOWNLOAD_TRANSPORT=native` to retain the original native `saveAs` result,
+then unset it and rerun with a separate `MOSS_ARTIFACTS` directory to verify the
+CDP transport. This probe exports a fresh garden; the full acceptance test still
+exports its earned festival garden and imports the saved file with all original
+quest/festival assertions.

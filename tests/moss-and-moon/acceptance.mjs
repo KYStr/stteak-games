@@ -10,6 +10,7 @@ import {
   PUZZLES,
 } from "../../public/games/moss-and-moon/content.js";
 import {openBrowser} from './browser.mjs';
+import {downloadFromUI} from './downloads.mjs';
 import { base, ensureServer } from "./server.mjs";
 const artifacts = process.env.MOSS_ARTIFACTS || "/tmp/moss-and-moon-acceptance";
 await mkdir(artifacts, { recursive: true });
@@ -424,10 +425,9 @@ try {
     "8 quests, 12 discoveries, 3 puzzles, craft, 5 placed decorations, festival win: no state injection";
   // Export the actual progress, switch slots, reload the preferred slot, reset it, import the backup.
   await open("settings");
-  const downloadPromise = p.waitForEvent("download");
-  await p.locator("[data-export]").click();
-  const download = await downloadPromise;
+  const download = await downloadFromUI(p, () => p.locator("[data-export]").click());
   await download.saveAs(artifacts + "/garden-backup.json");
+  report.exportDownload = download.evidence;
   await p.locator('[data-open="slots"]').click();
   await p.locator('[data-slot="2"]').click();
   await plant("moss", [0]);
