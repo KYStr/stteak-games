@@ -38,3 +38,37 @@ body[data-tutorial="true"] #action-feedback,body[data-tutorial="true"] #action-f
 @media (max-width:560px) and (min-height:501px) {
   body[data-tutorial="true"]:has(#touch-controls:not([hidden])) #tutorial { bottom:196px; }
 }
+
+/* Reserve the lower input band whenever touch controls are visible, including
+   coarse-pointer desktop windows and hybrids that reveal controls after touch. */
+body:has(#touch-controls:not([hidden])) #journey { bottom:150px; }
+@media (min-width:561px) and (max-width:800px) {
+  body:has(#touch-controls:not([hidden])) #journey { top:190px; bottom:auto; }
+  body:has(#touch-controls:not([hidden])) .journey-nodes { gap:4px; }
+  body:has(#touch-controls:not([hidden])) .journey-nodes span { width:23px; height:23px; }
+  body:has(#touch-controls:not([hidden])) .journey-nodes.extended { grid-template-columns:repeat(7,23px); gap:3px 4px; }
+}
+/* The short viewport still needs a gap between the room and boss labels. */
+@media (min-width:561px) and (max-height:500px) {
+  #boss-hud { top:88px; }
+}
+/* Keep portrait progress below the boss and notice area, above both sticks. */
+@media (max-width:560px) {
+  #journey, body:has(#touch-controls:not([hidden])) #journey { top:280px; bottom:auto; }
+}
+
+/* Portrait HUD rows: vitals first, then room information and boss health.
+   Tutorial feedback uses the same free row when the boss HUD is hidden. */
+@media (max-width:560px) and (min-height:501px) {
+  .room-label { top:90px; }
+  #boss-hud { top:150px; }
+  body[data-tutorial="true"] #action-feedback,
+  body[data-tutorial="true"] #action-feedback:has(#charge-track[hidden]) { top:148px; }
+}
+
+/* Keep text legible against the bright altar and moving scene. */
+.room-label,
+#boss-hud {
+  background: rgba(8, 16, 13, .94);
+  border-radius: 3px;
+}

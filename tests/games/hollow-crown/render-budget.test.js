@@ -23,3 +23,8 @@ test('software resolution has a readable floor and two-window recovery hysteresi
  for(let i=0;i<120;i++)b.record(16);assert.equal(b.scale,.8);
  for(let i=0;i<120;i++)b.record(16);assert.equal(b.scale,.85);
 });
+
+test('typed frame-clock timing preserves each fixed-window quality decision',()=>{
+ const numeric=new RenderBudget(true),typed=new RenderBudget(true),clock=new Float64Array(1);
+ for(let i=0;i<1440;i++){const ms=i<360?85:16.7;clock[0]=ms/1000;assert.equal(typed.record(clock,0),numeric.record(clock[0]*1000));assert.equal(typed.scale,numeric.scale);assert.equal(typed.sampleCount,numeric.sampleCount);assert.equal(typed.underWindows,numeric.underWindows);}
+});

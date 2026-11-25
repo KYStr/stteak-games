@@ -1,3 +1,4 @@
+import {captureFreshNotice} from './transient-observations.mjs';
 // Targeted visual assertions; the boss checkpoint is an offline fixture, not victory evidence.
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
@@ -11,7 +12,7 @@ const profile=freshProfile();profile.tutorialDone=true;profile.checkpoint={run:c
 let runner,browser;const errors=[];const report={};
 try{
   runner=await harness();browser=runner.browser;
-  const page=await browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push(e.text())});
+  const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push(e.text())});
   const ready=()=>page.waitForFunction(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.metrics().render.frameSamples>=3);
   const shot=name=>page.screenshot({path:artifact(name+'.png')});
   await page.goto(url);await ready();
@@ -25,8 +26,52 @@ try{
   await page.reload();await ready();await page.click('[data-action="continue"]');
   await page.waitForFunction(()=>document.querySelector('#room-status').textContent.includes('王座守衛'));
   assert.doesNotMatch(await page.locator('#room-status').innerText(),/0 \/ 0/);
-  const toast=await page.locator('#toast').boundingBox(),boss=await page.locator('#boss-hud').boundingBox();
-  assert.ok(toast&&boss&&toast.x+toast.width<boss.x,'notices do not obscure the boss HUD');
+  const notice=await page.evaluate(captureFreshNotice),{toast,boss}=notice;report.bossNotice=notice;
+  assert.ok(toast.visible&&boss.visible&&toast.width>0&&toast.height>0&&boss.width>0&&boss.height>0&&toast.x+toast.width<boss.x,'notices do not obscure the boss HUD');
+  // The fixture stays live for both contrast viewports; no hidden-text image is
+  // substituted for a normal gameplay screenshot.
+  report.hudContrast=[];report.hudLayouts=[];
+  for(const viewport of [{width:1280,height:720},{width:1920,height:1080},{width:390,height:844},{width:800,height:450}]){
+    await page.setViewportSize(viewport);await page.waitForTimeout(150);
+    const measurements=await page.evaluate(()=>{
+      const selectors=['#room-status','#boss-name','#boss-move'],roots=['.room-label','#boss-hud'];
+      const color=text=>{const numbers=text.match(/[\d.]+/g)?.map(Number);if(!numbers||numbers.length<3)throw Error('Unsupported computed color: '+text);return [numbers[0],numbers[1],numbers[2],numbers[3]??1];};
+      const luminance=c=>c.slice(0,3).map(n=>{const v=n/255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;}).reduce((sum,n,i)=>sum+n*[.2126,.7152,.0722][i],0);
+      const composite=(c,under)=>c.slice(0,3).map((v,i)=>v*c[3]+under[i]*(1-c[3]));
+      const contrast=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
+      const bounds=el=>{const r=el.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
+      const labels=selectors.map(selector=>{
+        const el=document.querySelector(selector),parent=el.parentElement,foreground=color(getComputedStyle(el).color),backdrop=color(getComputedStyle(parent).backgroundColor),range=document.createRange();range.selectNodeContents(el);const text=range.getBoundingClientRect(),box=parent.getBoundingClientRect();
+        return {selector,foreground,backdrop,text:{left:text.left,right:text.right,top:text.top,bottom:text.bottom,width:text.width,height:text.height},box:bounds(parent),covered:text.width>0&&text.height>0&&box.left<=text.left&&box.right>=text.right&&box.top<=text.top&&box.bottom>=text.bottom,contrasts:[[255,255,255],[173,170,164]].map(under=>{const bg=composite(backdrop,under);return {under,ratio:contrast(composite(foreground,bg),bg)};})};
+      });
+      // Temporarily remove only the new paint declarations, then measure the
+      // original layout at the same live viewport. Restore before capture.
+      const elements=roots.map(selector=>document.querySelector(selector)),before=elements.map(bounds),saved=elements.map(el=>el.getAttribute('style'));
+      for(const el of elements){el.style.background='transparent';el.style.borderRadius='0px';}
+      const original=elements.map(bounds);
+      elements.forEach((el,i)=>saved[i]===null?el.removeAttribute('style'):el.setAttribute('style',saved[i]));
+      const visible=['.room-label','#boss-hud','.vitals','#journey','#action-feedback','#tutorial','#touch-controls'];
+      const panels=visible.map(selector=>{const el=document.querySelector(selector),style=el&&getComputedStyle(el);return el&&!el.hidden&&style.display!=='none'&&style.visibility!=='hidden'?{selector,...bounds(el)}:null;}).filter(Boolean);
+      const overlaps=[];for(let i=0;i<panels.length;i++)for(let j=i+1;j<panels.length;j++){const a=panels[i],b=panels[j];if(a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top)overlaps.push([a.selector,b.selector]);}
+      const touch=document.getElementById('touch-controls'),touchStyle=getComputedStyle(touch),touchVisible=!touch.hidden&&touchStyle.display!=='none'&&touchStyle.visibility==='visible';
+      const touchTargets=touchVisible?['#move-stick','#aim-stick','#guard','#attack','#evade'].map(selector=>({selector,...bounds(document.querySelector(selector))})):[];
+      return {labels,before,original,panels,overlaps,touchTargets,coarse:matchMedia('(pointer: coarse)').matches};
+    });
+    report.hudLayouts.push({viewport,...measurements}); // Preserve failing viewport measurements too.
+    assert.deepEqual(measurements.before,measurements.original,'backdrop leaves HUD rectangles unchanged');
+    for(const panel of measurements.panels){assert.ok(panel.left>=0&&panel.right<=viewport.width+.5&&panel.top>=0&&panel.bottom<=viewport.height+.5,`${panel.selector} stays in ${viewport.width}×${viewport.height}`);}
+    assert.deepEqual(measurements.overlaps,[],`HUD panels do not overlap at ${viewport.width}×${viewport.height}`);
+    assert.equal(measurements.coarse,true,'polish exercises coarse-pointer HUD layouts');
+    assert.equal(measurements.touchTargets.length,5,'all five touch targets are visible in live boss play');
+    const journey=measurements.panels.find(panel=>panel.selector==='#journey');assert.ok(journey,'journey remains visible');
+    for(const target of measurements.touchTargets){
+      assert.ok(target.width>0&&target.height>0&&target.left>=0&&target.right<=viewport.width+.5&&target.top>=0&&target.bottom<=viewport.height+.5,`${target.selector} stays visible in ${viewport.width}×${viewport.height}`);
+      assert.ok(journey.right<=target.left||journey.left>=target.right||journey.bottom<=target.top||journey.top>=target.bottom,`journey clears ${target.selector} at ${viewport.width}×${viewport.height}`);
+    }
+    if(viewport.width>=1280){for(const label of measurements.labels){assert.ok(label.covered,`${label.selector} backdrop covers DOM Range`);for(const sample of label.contrasts)assert.ok(sample.ratio>=4.5,`${label.selector} contrast ${sample.ratio} over ${sample.under}`);}report.hudContrast.push({viewport,labels:measurements.labels});}
+    await shot(`boss-hud-${viewport.width}x${viewport.height}`);
+  }
+  await page.setViewportSize({width:1280,height:720});
   await shot('boss-combat');await page.keyboard.press('Escape');await page.click('[data-action="settings"]');await page.keyboard.press('Escape');assert.equal((await page.evaluate(()=>hollowCrownDiagnostics.snapshot())).overlay,'pause');
   // Stable tutorial play allows 30 seconds of real adaptation at each desktop size.
   const load=async state=>{const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'visual-fixture',credited:{rooms:0,parries:0,flawless:0}};await page.evaluate(p=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p)),p);await page.reload();await ready();await page.click('[data-action="continue"]');await page.waitForTimeout(600);};

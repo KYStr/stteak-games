@@ -1,8 +1,10 @@
 import * as THREE from './vendor/three.module.js'; // 只沿用正式渲染數學，不建立額外renderer或狀態通道。
 const finite = value => Number.isFinite(value); // 非有限數值一律不能證明可見。
-const matrixOkay = matrix => {const e=matrix?.elements;if(e?.length!==16)return false;for(let i=0;i<16;i++)if(!Number.isFinite(e[i]))return false;return true;}; // 固定十六項矩陣上限。
+function matrixOkay(matrix){
+  if(!matrix)return false;const e=matrix.elements;if(!e||e.length!==16)return false;
+  for(let i=0;i<16;i++){const n=e[i];if(typeof n!=='number'||n-n!==0)return false;}return true;
+}
 const sameMatrix = (matrix,values) => {if(!matrixOkay(matrix))return false;for(let i=0;i<16;i++)if(matrix.elements[i]!==values[i])return false;return true;}; // 快取失效不可沿用舊界。
-const intersects = (a, b) => a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top; // 邊界接觸亦保守視為可能覆蓋。
 export const CUE_VIEW_LIMITS = Object.freeze({ nodes: 512, health: 2, vertices: 2048 }); // 這是有限工作量，不是實測耗時承諾。
 function geometryStamp(geometry) { // 只接受普通不可變警示幾何，不接受未知shader變形。
   const position = geometry?.attributes?.position, index = geometry?.index; // 讀取實際將提交的geometry。
@@ -21,27 +23,44 @@ function stampCurrent(stamp, object) { // 每幀只核固定欄位，避免重�
 function warningMaterial(material) { // 與原扇形可見材質的窄契約一致。
   return !!material && !Array.isArray(material) && material.visible && material.transparent && material.depthTest === false && material.colorWrite && material.blending === THREE.NormalBlending && Number.isFinite(material.opacity) && material.opacity >= .1 && material.opacity <= 1 && !material.map && !material.alphaMap && !material.alphaTest && !material.clippingPlanes?.length && !material.transmission && !material.wireframe; // 不把未知貼圖或裁剪當有可見填色。
 } // 結束警示材質守門。
+// Sequential homogeneous divides deliberately match Vector3.applyMatrix4/project.
+export function projectCueBounds(box,model,camera,out,work) {
+  if(!box||box.isEmpty()||!model||!camera||!camera.isOrthographicCamera||!camera.matrixWorldInverse||!camera.projectionMatrix)return false;
+  const modelElements=model.elements,inverse=camera.matrixWorldInverse.elements,projection=camera.projectionMatrix.elements;
+  if(!modelElements||modelElements.length!==16||!inverse||inverse.length!==16||!projection||projection.length!==16)return false;
+  // Validate the actual matrices before touching output, including boxed input
+  // rejection. No numeric values cross a helper-call boundary in this kernel.
+  for(let i=0;i<16;i++){
+    const a=modelElements[i],b=inverse[i],c=projection[i];
+    if(typeof a!=='number'||a-a!==0||typeof b!=='number'||b-b!==0||typeof c!=='number'||c-c!==0)return false;
+  }
+  out[0]=Infinity;out[1]=-Infinity;out[2]=Infinity;out[3]=-Infinity;
+  const minX=box.min.x,minY=box.min.y,minZ=box.min.z,maxX=box.max.x,maxY=box.max.y,maxZ=box.max.z;
+  for(let i=0;i<8;i++){
+    work[0]=i&1?maxX:minX;work[1]=i&2?maxY:minY;work[2]=i&4?maxZ:minZ;
+    for(let stage=0;stage<3;stage++){
+      const m=stage===0?modelElements:stage===1?inverse:projection,x=work[0],y=work[1],z=work[2],w=1/(m[3]*x+m[7]*y+m[11]*z+m[15]);
+      work[0]=(m[0]*x+m[4]*y+m[8]*z+m[12])*w;work[1]=(m[1]*x+m[5]*y+m[9]*z+m[13])*w;work[2]=(m[2]*x+m[6]*y+m[10]*z+m[14])*w;
+    }
+    const x=work[0],y=-work[1],z=work[2];
+    if(x-x!==0||y-y!==0||z-z!==0||z<=-1||z>=1)return false;
+    if(x<out[0]||x===0&&out[0]===0&&1/x===-Infinity)out[0]=x;
+    if(x>out[1]||x===0&&out[1]===0&&1/x!==-Infinity)out[1]=x;
+    if(y<out[2]||y===0&&out[2]===0&&1/y===-Infinity)out[2]=y;
+    if(y>out[3]||y===0&&out[3]===0&&1/y!==-Infinity)out[3]=y;
+  }
+  return out[1]>out[0]&&out[3]>out[2];
+}
+// Compatibility adapter is intentionally allocating; production uses owned slots.
 export function projectCueBox(box,matrix,camera,result={left:0,right:0,top:0,bottom:0},point=new THREE.Vector3()) {
   if(!box||box.isEmpty()||!matrixOkay(matrix)||!camera?.isOrthographicCamera||!matrixOkay(camera.matrixWorldInverse)||!matrixOkay(camera.projectionMatrix))return null;
-  result.left=Infinity;result.right=-Infinity;result.top=Infinity;result.bottom=-Infinity;
-  const minX=box.min.x,minY=box.min.y,minZ=box.min.z,maxX=box.max.x,maxY=box.max.y,maxZ=box.max.z;
-  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
-  for(let i=0;i<8;i++){
-    point.set(i&1?maxX:minX,i&2?maxY:minY,i&4?maxZ:minZ).applyMatrix4(matrix).project(camera);
-    const x=point.x,y=-point.y,z=point.z;
-    if(!Number.isFinite(x)||!Number.isFinite(y)||!Number.isFinite(z)||z<=-1||z>=1){result.left=left;result.right=right;result.top=top;result.bottom=bottom;return null;}
-    // Comparisons select existing numeric values without repeated Math result
-    // boxes. The tie branches retain Math.min/max's signed-zero convention.
-    if(x<left||x===0&&left===0&&Object.is(x,-0))left=x;
-    if(x>right||x===0&&right===0&&!Object.is(x,-0))right=x;
-    if(y<top||y===0&&top===0&&Object.is(y,-0))top=y;
-    if(y>bottom||y===0&&bottom===0&&!Object.is(y,-0))bottom=y;
-  }
-  result.left=left;result.right=right;result.top=top;result.bottom=bottom;
-  return right>left&&bottom>top?result:null;
+  const out=new Float64Array([result.left,result.right,result.top,result.bottom]),work=new Float64Array([point.x,point.y,point.z]);
+  const okay=projectCueBounds(box,matrix,camera,out,work);
+  result.left=out[0];result.right=out[1];result.top=out[2];result.bottom=out[3];point.set(work[0],work[1],work[2]);
+  return okay?result:null;
 }
 export class WarningCueView { // 一般產品呈現helper，不接觸simulation timer或測試接口。
-  constructor(renderer, scene, camera) { this.renderer = renderer; this.scene = scene; this.camera = camera; this.token = null; this.sequence=0;this.receipt={record:null,valid:false,active:false,seen:0};this.stack=[];this.projectPoint=new THREE.Vector3();this.projected={left:0,right:0,top:0,bottom:0};this.blocker={left:0,right:0,top:0,bottom:0};this.result={kind:'none',rect:this.projected};this.healthCache = new WeakMap(); } // 唯一渲染實例的私有receipt。
+  constructor(renderer, scene, camera) { this.renderer = renderer; this.scene = scene; this.camera = camera; this.token = null; this.sequence=0;this.receipt={record:null,valid:false,active:false,seen:0};this.stack=[];this.projectionWork=new Float64Array(3);this.projected=new Float64Array(4);this.blocker=new Float64Array(4);this.result={kind:'none',rect:this.projected};this.healthCache = new WeakMap(); } // 唯一渲染實例的私有receipt。
   invalidate() { this.receipt.valid=false;this.receipt.active=false;this.receipt.record=null;this.token=null;this.stack.fill(null); } // 生命週期切換立即廢棄舊幀。
   attach(record, fill, outline, tick) { // 只有warning()新建cone的同一批物件可註冊。
     const parts = [fill, outline, tick], box = new THREE.Box3(), stamps = []; // 合併全部三類實際繪製幾何，而不只fill。
@@ -76,7 +95,7 @@ export class WarningCueView { // 一般產品呈現helper，不接觸simulation 
         const part = cue.parts[i], stamp = cue.stamps[i]; // 取建置時快取。
         if (part.parent!==record.group || !part.visible || part.renderOrder !== 10 + i || !warningMaterial(part.material) || !stampCurrent(stamp, part) || !sameMatrix(part.matrix, stamp.matrix) || i === 2 && (part.count !== 16 || part.instanceMatrix.version !== stamp.instanceVersion || part.instanceMatrix.array !== stamp.instanceArray)) return null; // 幾何或排序變化不能偷偷放行。
       } // 結束警示契約。
-      const rect = projectCueBox(cue.box, record.group.matrixWorld, this.camera,this.projected,this.projectPoint); if (!rect || rect.left <= -1 || rect.right >= 1 || rect.top <= -1 || rect.bottom >= 1) return null; // 必須完整投影入畫面。
+      const rect=this.projected; if (!projectCueBounds(cue.box,record.group.matrixWorld,this.camera,rect,this.projectionWork) || rect[0] <= -1 || rect[1] >= 1 || rect[2] <= -1 || rect[3] >= 1) return null; // 必須完整投影入畫面。
       const stack=this.stack;let stackCount=1;stack[0]=this.scene;let visited=0; // 有限scene契約核對，不做全場遮蔽引擎。
       while (stackCount) { // 最多512個節點。
         const object=stack[--stackCount];stack[stackCount]=null; if (++visited > CUE_VIEW_LIMITS.nodes) return null; if (!object.visible) continue; // 隱藏祖先的子樹不提交。
@@ -86,8 +105,8 @@ export class WarningCueView { // 一般產品呈現helper，不接觸simulation 
         if (!material.visible || material.opacity === 0 || !material.transparent || object.renderOrder < 10 || cue.parts.includes(object)) continue; // 原opaque及早透明不會蓋過depthTest:false警示。
         if (!healthBacks.includes(object) || object.renderOrder !== 30 || object.isInstancedMesh || !Number.isFinite(material.opacity)) return null; // 唯一已核晚透明為healthBack30。
         let stamp = this.healthCache.get(object.geometry); if (!stamp) { stamp = geometryStamp(object.geometry); if (stamp) this.healthCache.set(object.geometry, stamp); } // 平面界只建立一次。
-        if (!stampCurrent(stamp, object)) return null; const blocker = projectCueBox(stamp.box, object.matrixWorld, this.camera,this.blocker,this.projectPoint); // 只比較保守矩形，不推深度或血量。
-        if (!blocker || intersects(rect, blocker)) return null; // 遮蔽不確定即抑制，不宣稱身體可見。
+        if (!stampCurrent(stamp, object)) return null; const blocker=this.blocker;const projected=projectCueBounds(stamp.box,object.matrixWorld,this.camera,blocker,this.projectionWork); // 只比較保守矩形，不推深度或血量。
+        if (!projected || rect[0]<=blocker[1]&&rect[1]>=blocker[0]&&rect[2]<=blocker[3]&&rect[3]>=blocker[2]) return null; // 遮蔽不確定即抑制，不宣稱身體可見。
       } // 結束有限scene檢查。
       this.result.kind=record.cueKind;return this.result; // 僅私有view→UI傳遞，本版DOM只會收到同義可見文字。
     } catch { return null; } // 提示降級不可影響正常戰鬥。

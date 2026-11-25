@@ -17,7 +17,8 @@
     "test:matrix": "node ../../tests/hollow-crown/matrix.mjs",
     "test:feedback": "node ../../tests/hollow-crown/feedback.mjs",
     "test:allocation": "node ../../tests/hollow-crown/allocation-gate.mjs",
-    "test:pacing:standard": "HOLLOW_PACING_SCENARIO=standard-burn node ../../tests/hollow-crown/pacing.mjs"
+    "test:pacing:standard": "HOLLOW_PACING_SCENARIO=standard-burn node ../../tests/hollow-crown/pacing.mjs",
+    "test:repro": "node ../../tests/hollow-crown/repro.mjs"
   },
   "dependencies": {
     "three": "0.180.0"

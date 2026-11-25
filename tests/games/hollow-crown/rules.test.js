@@ -548,3 +548,11 @@ test('expanded two-act checkpoints preserve twelve distinct encounters, stories 
  }
  assert.equal(s.result.won,true);assert.equal(new Set(s.roomHistory.slice(0,12).map(r=>r.id)).size,12);assert.deepEqual(bosses,['regent','arbiter']);assert.equal(s.stories.length,3);
 });
+
+test('scalar cone angle comparison retains wrapped, boundary and signed-zero decisions',()=>{
+ const range=4,radius=.43,angle=1.2;
+ for(const heading of [-Math.PI,-0,0,Math.PI,Math.PI*2+1])for(const distance of [0,radius,1,4,range+radius,range+radius+1e-12])for(const theta of [-Math.PI,-angle/2-1e-12,-angle/2,-0,angle/2,angle/2+1e-12,Math.PI]){
+  const attack={shape:'cone',x:0,z:0,heading,range,angle},target={x:Math.sin(heading+theta)*distance,z:Math.cos(heading+theta)*distance,radius};
+  const dx=target.x,dz=target.z,d=Math.sqrt(dx*dx+dz*dz),aim=heading||0,delta=Math.atan2(dx,dz)-aim,expected=d>range+radius?false:d<=radius?true:Math.abs(Math.atan2(Math.sin(delta),Math.cos(delta)))<=angle/2+Math.asin(Math.min(1,radius/d));assert.equal(shapeHits(attack,target),expected);
+ }
+});

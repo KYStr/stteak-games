@@ -3,6 +3,7 @@ const ascending=(a,b)=>a-b;
 export class NumericRing {
  constructor(capacity=3600){this.values=new Float64Array(capacity);this.length=0;this.cursor=0;}
  push(value){this.values[this.cursor]=value;this.cursor=(this.cursor+1)%this.values.length;this.length=Math.min(this.length+1,this.values.length);}
+ pushFrom(source,index,scale=1){this.values[this.cursor]=source[index]*scale;this.cursor=(this.cursor+1)%this.values.length;if(this.length<this.values.length)this.length++;}
  summary(recent=180){
   const length=this.length;if(!length)return{length:0,mean:0,sortedMean:0,recentMean:0,p95:null};
   const tail=Math.max(0,Math.min(length,Math.floor(recent)));let ordered=new Float64Array(length),sum=0,recentSum=0,exceptional=false;

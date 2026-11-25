@@ -1,7 +1,7 @@
 import { NumericRing } from './ring-buffer.js';
 import { SceneView } from './scene.js';
 import { WarningCueUI } from './warning-cue-ui.js'; // 一般玩家的公開提示文字與形狀。
-import { releaseRun, clearInputEdges, combineModifiers, createRun, step, chooseReward, enterRoom, checkpoint, restoreRun, startTutorial, chooseStory } from './rules.js';
+import { releaseRun, clearInputEdges, combineModifiers, createRun, stepFromClock, chooseReward, enterRoom, checkpoint, restoreRun, startTutorial, chooseStory } from './rules.js';
 import { chapterName, objectiveInstruction, journeyPlan, crownType, ROOMS, ROUTES, TALENTS, STARTING_TALENTS, CHALLENGES, STORIES, DIFFICULTIES, ENEMIES } from './content.js';
 import { SaveStore, settleRun } from './storage.js';
 import { Controls } from './input.js';
@@ -156,8 +156,11 @@ const hudNodes=Object.create(null),hudValues=Object.create(null),hudStrings=Obje
 function hudNode(id){return hudNodes[id]||(hudNodes[id]=$(id));}
 function hudText(id,text){if(hudStrings[id]!==text){hudStrings[id]=text;hudNode(id).textContent=text;}}
 function hudHidden(id,hidden){const node=hudNode(id);if(node.hidden!==hidden)node.hidden=hidden;}
+const hudWork=new Float64Array(3),hudMeterValues=new Float64Array([NaN,NaN,NaN,NaN]);
+const hudMeterIds=Object.freeze(['hp-fill','energy-fill','charge-fill','boss-fill']);
 const meterWidths=Array.from({length:101},(_,i)=>i+'%');
-function hudWidth(id,percent){const value=Math.max(0,Math.min(100,Math.round(percent)));if(hudValues[id]!==value){hudValues[id]=value;hudNode(id).style.width=meterWidths[value];}}
+function hudWidth(index,mode){hudWork[2]=mode===0?100*Math.max(0,hudWork[0])/hudWork[1]:mode===1?100*hudWork[0]/hudWork[1]:hudWork[0]/hudWork[1]*100;const value=Math.max(0,Math.min(100,Math.round(hudWork[2])));if(hudMeterValues[index]!==value){hudMeterValues[index]=value;hudNode(hudMeterIds[index]).style.width=meterWidths[value];}}
+
 function updateHud(){
   if(!run)return;
   const p=run.player,obj=run.objective,plan=journeyPlan(run);
@@ -166,7 +169,7 @@ function updateHud(){
     hudText('combat-tip',obj?objectiveInstruction(obj)+(obj.targets.length?` · ${obj.completed}/${obj.targets.length}`:'')+(obj.attack&&!obj.mastered?` · ${obj.attack.name}`:''):'清除守衛 → 選擇餘燼 → 前往王座');
   }
   const hp=Math.ceil(p.hp);if(hudValues.hp!==hp||hudValues.maxHp!==p.maxHp){hudValues.hp=hp;hudValues.maxHp=p.maxHp;hudText('hp-text',`${hp} / ${p.maxHp}`);}
-  hudWidth('hp-fill',100*Math.max(0,p.hp)/p.maxHp);hudWidth('energy-fill',100*p.energy/p.maxEnergy);
+  hudWork[0]=p.hp;hudWork[1]=p.maxHp;hudWidth(0,0);hudWork[0]=p.energy;hudWork[1]=p.maxEnergy;hudWidth(1,1);
   const energy=Math.floor(p.energy);if(hudValues.energy!==energy){hudValues.energy=energy;hudText('energy-text',String(energy));}
   hudText('room-name',run.room.name);
   if(hudValues.chapterIndex!==run.roomIndex||hudValues.challenge!==run.challenge||hudValues.training!==!!run.tutorial){
@@ -183,15 +186,15 @@ function updateHud(){
   const charging=p.heldTime>.34&&!p.attack,ready=p.heldTime>=.65;
   const actionText=charging?(ready?'蓄力就緒 · 放開刺擊':'蓄力中 · 繼續按住'):p.action==='block'?'格擋中 · 移動減速':p.action==='dodge'?'閃避 · 無敵時間':p.energy<24?'精力不足 · 輕刺不耗能':'';
   hudHidden('action-feedback',!!overlay||!actionText);
-  if(hudNode('action-feedback').dataset.ready!==String(ready))hudNode('action-feedback').dataset.ready=String(ready);
-  hudText('action-label',actionText);hudWidth('charge-fill',Math.min(100,p.heldTime/.65*100));hudHidden('charge-track',!charging);
+  if(hudNode('action-feedback').dataset.ready!==(ready?'true':'false'))hudNode('action-feedback').dataset.ready=ready?'true':'false';
+  hudText('action-label',actionText);hudWork[0]=p.heldTime;hudWork[1]=.65;hudWidth(2,2);hudHidden('charge-track',!charging);
   const talents=run.talents||p.talents;let talentChanged=hudTalentIds.length!==talents.length;for(let i=0;i<talents.length;i++)if(hudTalentIds[i]!==talents[i]){hudTalentIds[i]=talents[i];talentChanged=true;}if(talentChanged){hudTalentIds.length=talents.length;const list=talents.join(',');$('loadout').innerHTML=list.split(',').filter(Boolean).map(id=>`<span class="chip">${esc(TALENTS.find(t=>t.id===id)?.name||id)}</span>`).join('');}
   if(run.tutorial&&(hudValues.tutorialStep!==run.tutorial.step||hudValues.tutorialText!==run.tutorial.text)){
     hudValues.tutorialStep=run.tutorial.step;hudValues.tutorialText=run.tutorial.text;
     $('tutorial-copy').innerHTML=`<strong>試煉 ${Number(run.tutorial.step)+1} / 5</strong>　${esc(run.tutorial.text)}<small>J／左鍵刺擊 · K／右鍵格擋 · Space 閃避 · Esc 設定練習窗口</small>`;
   }
   hudHidden('boss-hud',!boss||!!overlay);
-  if(boss){if(hudValues.bossType!==boss.type||hudValues.bossPhase!==boss.phase){hudValues.bossType=boss.type;hudValues.bossPhase=boss.phase;hudText('boss-name',`${ENEMIES[boss.type]?.name} · 第 ${boss.phase||1} 階段`);}hudWidth('boss-fill',boss.hp/boss.maxHp*100);
+  if(boss){if(hudValues.bossType!==boss.type||hudValues.bossPhase!==boss.phase){hudValues.bossType=boss.type;hudValues.bossPhase=boss.phase;hudText('boss-name',`${ENEMIES[boss.type]?.name} · 第 ${boss.phase||1} 階段`);}hudWork[0]=boss.hp;hudWork[1]=boss.maxHp;hudWidth(3,2);
     if(hudValues.bossState!==boss.state||hudValues.bossMove!==boss.attack?.name){hudValues.bossState=boss.state;hudValues.bossMove=boss.attack?.name;hudText('boss-move',boss.state==='telegraph'?`⚠ ${boss.attack?.name||'即將出招'} — 讓出危險區`:boss.state==='recover'?'破綻 · 現在刺擊':'讀取他的動作');}
   }
 }
@@ -234,7 +237,7 @@ window.addEventListener('pointerdown',e=>{if(e.pointerType==='touch'&&!touchActi
 window.addEventListener('pagehide',()=>{motionPreference.removeEventListener('change',onMotionChange);cancelAnimationFrame(frame);clearWarningCue();warningCueUI.dispose();if(disposed)return;disposed=true;controls?.dispose();sound.dispose();view?.dispose();bridge.dispose();}); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload();});
 $('world').addEventListener('webglcontextlost',e=>{e.preventDefault();renderUnavailable=true;paused=true;flushInput();sound.pause();bridge.state('paused');setOverlay('graphics-error');});
-let frame=0;const frameClock=new Float64Array([performance.now(),0,0,0]); // last tick, HUD, throttle, actual scene submission
+let frame=0;const frameClock=new Float64Array([performance.now(),0,0,0,0,0,0,0,0,0]); // last tick, HUD, throttle, actual scene submission
 function back(){
   if(renderUnavailable)return;
   if(overlay==='confirm'){setOverlay(confirmReturn);return;}
@@ -248,20 +251,21 @@ function back(){
 function syncMuteControl(){const button=$('overlay').querySelector('[data-action="mute"]');if(button){button.setAttribute('aria-pressed',String(profile.settings.muted));button.textContent=`${profile.settings.muted?'恢復聲音':'全部靜音'} · M`;}}
 function toggleMute(){profile.settings.muted=!profile.settings.muted;sound.update(profile.settings);persist();syncMuteControl();toast(profile.settings.muted?'已靜音 · M 恢復聲音':'聲音已恢復');}
 window.addEventListener('keydown',e=>{if(e.code==='KeyM'&&!e.repeat&&!TEXT_INPUT_TAGS.includes(e.target.tagName)){e.preventDefault();toggleMute();}});
-function tick(now){if(disposed||renderUnavailable)return;frame=requestAnimationFrame(tick);const raw=(now-frameClock[0])/1000;frameClock[0]=now;const dt=Math.min(.15,raw);if(!document.hidden&&!overlay&&!paused){timing.frames.push(raw*1000);view.recordFrame(raw*1000);}
+function tick(now){if(disposed||renderUnavailable)return;frame=requestAnimationFrame(tick);frameClock[9]=now;tickFrame();}
+function tickFrame(){frameClock[4]=(frameClock[9]-frameClock[0])/1000;frameClock[0]=frameClock[9];frameClock[5]=frameClock[4]<.15?frameClock[4]:.15;if(!document.hidden&&!overlay&&!paused){timing.frames.pushFrom(frameClock,4,1000);view.recordFrame(frameClock,4);}
   if(run&&!paused&&!overlay&&(run.phase==='combat'||run.phase==='tutorial')){
-    const updateStart=performance.now();step(run,controls.read(run.player,profile.settings.autoAim),dt);timing.updates.push(performance.now()-updateStart);
+    frameClock[6]=performance.now();stepFromClock(run,controls.read(run.player,profile.settings.autoAim),frameClock,5);frameClock[7]=performance.now()-frameClock[6];timing.updates.pushFrom(frameClock,7);
     for(let eventIndex=0;eventIndex<run.events.length;eventIndex++){const event=run.events[eventIndex];dispatchEventCue(event);}run.events.length=0;
     syncPhase();
   }
-  if(now-frameClock[1]>90){updateHud();frameClock[1]=now;}if(now>toastUntil&&!$('toast').hidden)$('toast').hidden=true;
-  if(document.hidden||overlay&&now-frameClock[2]<100)return;frameClock[2]=now;
-  const cueEnabled=!!run?.tutorial&&!paused&&!overlay&&!document.hidden&&!disposed;const cue=view.render(run||camp,paused?0:Math.min(.15,overlay?(now-(frameClock[3]||now))/1000:dt),cueEnabled);frameClock[3]=now;warningCueUI.present(cue,cueEnabled);
+  if(frameClock[9]-frameClock[1]>90){updateHud();frameClock[1]=frameClock[9];}if(frameClock[9]>toastUntil&&!$('toast').hidden)$('toast').hidden=true;
+  if(document.hidden||overlay&&frameClock[9]-frameClock[2]<100)return;frameClock[2]=frameClock[9];
+  const cueEnabled=!!run?.tutorial&&!paused&&!overlay&&!document.hidden&&!disposed;if(paused)frameClock[8]=0;else if(overlay){frameClock[8]=(frameClock[9]-(frameClock[3]||frameClock[9]))/1000;if(frameClock[8]>.15)frameClock[8]=.15;}else frameClock[8]=frameClock[5];const cue=view.render(run||camp,frameClock,cueEnabled);frameClock[3]=frameClock[9];warningCueUI.present(cue,cueEnabled);
 }
 function dispatchEventCue(event){sound.cue(event.type,event.cue==='phase'||event.cue==='wave'?event.cue:event.material==='armor'||event.material==='shield'?'metal':event.material);if(event.type==='parry')toast('精準反擊');if(event.type==='hurt')toast(`受到 ${sourceName(event.source)} 的攻擊`);if((event.type==='objective'||event.type==='hazard'||event.type==='ui'&&!event.source&&event.cue!=='tutorial')&&event.text)toast(event.text);}
 
 try{
-  view=new SceneView($('world'),{quality:profile.settings.quality,onCueClear:()=>warningCueUI.clear(),onAssetError:()=>{assetNotice='石材貼圖載入失敗，已使用基礎材質繼續。可於設定重新載入頁面，存檔保留。';notice();}}); // SceneView自身完成一次初始品質套用，不再立即重複。
+  view=new SceneView($('world'),{frameClock,quality:profile.settings.quality,onCueClear:()=>warningCueUI.clear(),onAssetError:()=>{assetNotice='石材貼圖載入失敗，已使用基礎材質繼續。可於設定重新載入頁面，存檔保留。';notice();}}); // SceneView自身完成一次初始品質套用，不再立即重複。
   controls=new Controls($('world'),view,{pause:()=>back(),gesture:()=>sound.unlock(),enabled:()=>!renderUnavailable&&!!run&&!paused&&!overlay&&ACTIVE_PHASES.includes(run.phase)});
   setOverlay('camp');notice();$('build-label').textContent=`HOLLOW CROWN ${VERSION} · 本機存檔`;
   timing.loaded=performance.now()-timing.started;bridge.loaded();frame=requestAnimationFrame(tick);

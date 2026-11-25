@@ -24,3 +24,9 @@ test('empty decoration batches return without adding an undefined scene object',
  const root=new T.Group();root.add=()=>{throw Error('empty batch must not call add');};
  SceneView.prototype.bakeStatic.call({},root);assert.equal(root.children.length,0);
 });
+
+test('owned upload prefixes survive the renderer clear cycle without replacing array/range storage',async()=>{
+ const {prepareUploadRange,uploadRange}=await import('../../../public/games/hollow-crown/rigid-batch.js'),attribute=new T.BufferAttribute(new Float32Array(8192),16),range=prepareUploadRange(attribute),ranges=attribute.updateRanges;
+ for(let i=0;i<100;i++){uploadRange(attribute,(i%5+1)*16);assert.equal(attribute.updateRanges,ranges);assert.equal(ranges.length,1);assert.equal(ranges[0],range);assert.equal(range.count,(i%5+1)*16);attribute.clearUpdateRanges();assert.equal(ranges.length,1);}
+ assert.equal(attribute.version,100);assert.equal(range.start,0);
+});

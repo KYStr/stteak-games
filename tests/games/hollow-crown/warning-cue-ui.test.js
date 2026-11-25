@@ -43,3 +43,48 @@ test('owned root bounds refresh after mutation and resize invalidation, clearing
 test('animated owned roots cannot reuse static cached mask bounds',()=>{
  const f=fixture(),mask=f.nodes.get('action-feedback');mask.hidden=false;mask.box={left:28,right:258,top:100,bottom:170,width:230,height:70};mask.getAnimations=()=>[];assert.equal(f.present(),'扇形提示：蓄勢');mask.getAnimations=()=>[{}];assert.equal(f.present(),'觀察場上動作');
 });
+
+test('fixed-size meter writes retain rectangle generation while moving panels invalidate it',()=>{
+ const f=fixture(),mask=f.nodes.get('action-feedback');mask.hidden=false;mask.box={left:28,right:258,top:100,bottom:170,width:230,height:70};
+ assert.equal(f.present(),'扇形提示：蓄勢');const version=f.ui.boundsVersion;
+ const meter=f.nodes.get('charge-fill');meter.attrs.style='width: 25%;';const update={type:'attributes',target:meter,attributeName:'style'};
+ assert.equal(f.ui.boundsChanged(update),false);f.ui.consume([update]);assert.equal(f.present(),'扇形提示：蓄勢');assert.equal(f.ui.boundsVersion,version);
+ mask.box={left:400,right:900,top:150,bottom:400,width:500,height:250};const moved={type:'attributes',target:mask,attributeName:'class'};assert.equal(f.ui.boundsChanged(moved),true);f.ui.consume([moved]);assert.equal(f.present(),'觀察場上動作');assert.ok(f.ui.boundsVersion>version);
+});
+test('typed private projection has the same UI semantics as object fixtures',()=>{
+ const f=fixture();f.candidate.rect=new Float64Array([-.1,.1,-.3,-.1]);assert.equal(f.present(),'扇形提示：蓄勢');
+});
+test('a completed animation cannot restore stale pre-animation bounds',()=>{
+ const f=fixture(),mask=f.nodes.get('action-feedback');mask.hidden=false;mask.box={left:28,right:258,top:100,bottom:170,width:230,height:70};mask.getAnimations=()=>[];assert.equal(f.present(),'扇形提示：蓄勢');
+ mask.getAnimations=()=>[{}];assert.equal(f.present(),'觀察場上動作');mask.box={left:400,right:900,top:150,bottom:400,width:500,height:250};mask.getAnimations=()=>[];assert.equal(f.present(),'觀察場上動作');
+});
+
+test('allowed text changes clear immediately if they can move a mask',()=>{
+ const f=fixture(),mask=f.nodes.get('action-feedback');mask.hidden=false;mask.box={left:28,right:258,top:100,bottom:170,width:230,height:70};assert.equal(f.present(),'扇形提示：蓄勢');
+ mask.box={left:400,right:900,top:150,bottom:400,width:500,height:250};f.ui.consume([{type:'childList',target:f.nodes.get('action-label')}]);assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');assert.equal(f.present(),'觀察場上動作');
+});
+
+test('one fresh document animation inventory catches starts and finishes without DOM mutations',()=>{
+ const f=fixture(),mask=f.nodes.get('action-feedback');mask.hidden=false;mask.box={left:28,right:258,top:100,bottom:170,width:230,height:70};let active=false,calls=0;
+ f.document.getAnimations=()=>{calls++;return active?[{effect:{target:mask}}]:[];};assert.equal(f.present(),'扇形提示：蓄勢');assert.equal(calls,1);active=true;assert.equal(f.present(),'觀察場上動作');assert.equal(calls,2);
+ mask.box={left:400,right:900,top:150,bottom:400,width:500,height:250};active=false;assert.equal(f.present(),'觀察場上動作');assert.equal(calls,3);
+});
+test('source touch translations are checked without capture arrays and reject unknown transforms',()=>{
+ const f=fixture(),nub=f.nodes.get('aim-stick');f.ui.nubs.add(nub);
+ for(const text of ['transform: translate(-1.25px, 2e+0px);','transform:translate(+0px, -27px)','transform: translate(.5px, 1px);']){nub.attrs.style=text;assert.equal(f.ui.attributeSafe({target:nub,attributeName:'style'}),true,text);}
+ for(const text of ['transform: translate(28px, 0px);','transform: translate(NaNpx, 0px);','transform: translate(1px, 0px) rotate(1deg);','transform: translate(1e+px, 0px);']){nub.attrs.style=text;assert.equal(f.ui.attributeSafe({target:nub,attributeName:'style'}),false,text);}
+});
+
+test('root animations invalidate canvas rectangles even when they finish without a mutation',()=>{
+ const f=fixture(),canvas=f.nodes.get('world');let moving=false;f.document.getAnimations=()=>moving?[{effect:{target:canvas}}]:[];
+ assert.equal(f.present(),'扇形提示：蓄勢');moving=true;assert.equal(f.present(),'觀察場上動作');canvas.box={left:50,right:1330,top:0,bottom:720,width:1280,height:720};moving=false;assert.equal(f.present(),'觀察場上動作');
+});
+
+test('settled neutral presentation avoids empty mutation arrays and retains root validation',()=>{
+ const f=fixture();f.ui.present(null,true);f.ui.observer.takeRecords=()=>{throw Error('neutral frame must not request an empty array');};f.ui.present(null,true);assert.equal(f.nodes.get('warning-cue').style.visibility,'visible');f.document.body.children.push({id:'unknown',tagName:'DIV'});f.ui.present(null,true);assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');
+});
+
+test('bounded source nub arithmetic retains hypot decisions at the exact radius boundary',()=>{
+ const f=fixture(),nub=f.nodes.get('aim-stick');f.ui.nubs.add(nub);
+ for(const [x,y] of [[27,0],[0,-27],[27.000001,0],[27.000001,1e-7],[27.000002,0],[19.091883799,19.091883799],[1e100,0]]){nub.attrs.style=`transform: translate(${x}px, ${y}px);`;const actual=f.ui.attributeSafe({target:nub,attributeName:'style'});const parsed=f.ui.translationWork;assert.equal(actual,Math.hypot(parsed[0],parsed[1])<=27.000001);}
+});

@@ -1,8 +1,23 @@
+function isCssSpace(c){return c===32||c>=9&&c<=13||c===160||c===5760||c>=8192&&c<=8202||c===8232||c===8233||c===8239||c===8287||c===12288||c===65279;}
+const PSEUDOS=Object.freeze(['::before','::after']);
+const SUBTREE_ANIMATIONS=Object.freeze({subtree:true});
+function emptyAttribute(element,name){const value=element.getAttribute(name);return value===null||value==='';}
+function zeroTransitions(text){
+  if(typeof text!=='string'||text.length>128)return false;let i=0;
+  for(;;){while(i<text.length&&isCssSpace(text.charCodeAt(i)))i++;if(text.charCodeAt(i++)!==48||text.charCodeAt(i++)!==115)return false;while(i<text.length&&isCssSpace(text.charCodeAt(i)))i++;if(i===text.length)return true;if(text.charCodeAt(i++)!==44)return false;}
+}
+
 const MASK_IDS = ['hud', 'boss-hud', 'tutorial', 'loadout', 'combat-tip', 'touch-controls', 'toast', 'save-notice', 'build-label', 'journey', 'action-feedback']; // 固定十一個正常玩家介面遮罩。
 const ROOT_IDS = ['world', 'vignette', ...MASK_IDS, 'overlay']; // 僅此原頁面固定根，不掃未知大DOM樹。
+const SHAPE_CLASSES=Object.freeze({none:'warning-cue-shape cue-none',windup:'warning-cue-shape cue-windup',strike:'warning-cue-shape cue-strike'});
 const WORDS = Object.freeze({ none: '觀察場上動作', windup: '扇形提示：蓄勢', strike: '扇形提示：出招' }); // 三態全是玩家可見文字，不洩露倒數或最佳按鍵。
 const plain = style => style && style.opacity === '1' && style.filter === 'none' && (!style.backdropFilter || style.backdropFilter === 'none') && style.mixBlendMode === 'normal' && style.transform === 'none' && style.clipPath === 'none'; // 未知全頁效果不能推定可見。
-const still = element => typeof element.getAnimations !== 'function' || element.getAnimations().length === 0;
+function still(element,animations){
+  if(animations&&!Object.hasOwn(element,'getAnimations')){
+    for(let i=0;i<animations.length;i++){const effect=animations[i].effect;if(!effect)return false;const target=effect.target;if(!target)return false;if(target===element||target.element===element)return false;}return true;
+  }
+  return typeof element.getAnimations!=='function'||element.getAnimations().length===0;
+}
 const effectsOkay = style => style && style.filter === 'none' && (!style.backdropFilter || style.backdropFilter === 'none') && style.clipPath === 'none' && style.mixBlendMode === 'normal' && style.boxShadow === 'none' && style.textShadow === 'none' && style.outlineStyle === 'none' && (!style.perspective || style.perspective === 'none'); // 未知外伸filter/陰影/outline不得只看layout框。
 const transformCache=new WeakMap();
 const CENTERED=Object.freeze(['tutorial','boss-hud','toast','save-notice','action-feedback','room-label']);
@@ -16,7 +31,7 @@ function maskStyleOkay(element, style, box, role=element.id) { // 有限CSSOM平
   if(role==='toast'&&!menu || role==='action-feedback'&&training)return style.transform==='none';
   if(!CENTERED.includes(role))return style.transform==='none';
   let cached=transformCache.get(element);
-  if(!cached||cached.width!==box.width||cached.transform!==style.transform){const value=style.transform,prefix='matrix(1, 0, 0, 1, ',suffix=', 0)';const translation=value.startsWith(prefix)&&value.endsWith(suffix)?Number(value.slice(prefix.length,-suffix.length)):NaN;cached={width:box.width,transform:value,valid:Number.isFinite(translation)&&Math.abs(translation+box.width/2)<.01};transformCache.set(element,cached);}
+  if(!cached||cached.width!==box[4]||cached.transform!==style.transform){const value=style.transform,prefix='matrix(1, 0, 0, 1, ',suffix=', 0)';const translation=value.startsWith(prefix)&&value.endsWith(suffix)?Number(value.slice(prefix.length,-suffix.length)):NaN;cached={width:box[4],transform:value,valid:Number.isFinite(translation)&&Math.abs(translation+box[4]/2)<.01};transformCache.set(element,cached);}
   return cached.valid;
 
 } // 結束固定樣式守門。
@@ -27,31 +42,54 @@ function meterStyle(text){
   for(;i<text.length;i++){const c=text.charCodeAt(i);if(c===46&&!dot){dot=true;fraction=1;continue;}if(c<48||c>57)break;digits++;if(dot){fraction*=10;value+=(c-48)/fraction;}else value=value*10+c-48;}
   if(!digits||text.charCodeAt(i++)!==37||value>100)return false;if(text.charCodeAt(i)===59)i++;return i===text.length;
 }
+function withinNubRadius(out){
+  const x=out[0],y=out[1],limit=27.000001;
+  if(x< -limit||x>limit||y< -limit||y>limit)return false;
+  const delta=x*x+y*y-limit*limit;
+  if(delta< -1e-10)return true;if(delta>1e-10)return false;
+  // Preserve Math.hypot's rounding at the exact compatibility boundary. Normal
+  // source sticks stop at radius 27 and never enter this exceptional band.
+  return Math.hypot(x,y)<=limit;
+}
+function nubStyle(text,out){
+  if(!text.startsWith('transform:'))return false;let i=10;while(text.charCodeAt(i)===32)i++;
+  if(!text.startsWith('translate(',i))return false;i+=10;
+  for(let axis=0;axis<2;axis++){
+    while(text.charCodeAt(i)===32)i++;let sign=1;if(text.charCodeAt(i)===45){sign=-1;i++;}else if(text.charCodeAt(i)===43)i++;
+    let value=0,denominator=1,digits=0,dot=false;
+    for(;i<text.length;i++){const c=text.charCodeAt(i);if(c===46&&!dot){dot=true;continue;}if(c<48||c>57)break;digits++;value=value*10+c-48;if(dot)denominator*=10;}
+    if(!digits)return false;value=value/denominator*sign;
+    if(text.charCodeAt(i)===101){i++;let exponentSign=1;if(text.charCodeAt(i)===45){exponentSign=-1;i++;}else if(text.charCodeAt(i)===43)i++;let exponent=0,count=0;while(text.charCodeAt(i)>=48&&text.charCodeAt(i)<=57){count++;exponent=exponent*10+text.charCodeAt(i++)-48;}if(!count)return false;value*=10**(exponentSign*exponent);}
+    if(!Number.isFinite(value)||!text.startsWith('px',i))return false;i+=2;out[axis]=value;
+    if(axis===0){if(text.charCodeAt(i++)!==44)return false;}else if(text.charCodeAt(i++)!==41)return false;
+  }
+  if(text.charCodeAt(i)===59)i++;return i===text.length&&withinNubRadius(out);
+}
 const shown = style => style && style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0; // pointer-events完全不參與可見性判斷。
-const validRect = r => !!r&&Number.isFinite(r.left)&&Number.isFinite(r.right)&&Number.isFinite(r.top)&&Number.isFinite(r.bottom)&&Number.isFinite(r.width)&&Number.isFinite(r.height)&&r.width>0&&r.height>0; // 空框及非有限框不放行。
-const overlap = (a, b) => a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top; // 相觸亦保守抑制。
-const unite = (a,b,out) => {out.left=Math.min(a.left,b.left);out.right=Math.max(a.right,b.right);out.top=Math.min(a.top,b.top);out.bottom=Math.max(a.bottom,b.bottom);return out;}; // 合併已知外伸子框，不漏手機絕對定位。
+function validRect(r){return !!r&&r[0]-r[0]===0&&r[1]-r[1]===0&&r[2]-r[2]===0&&r[3]-r[3]===0&&r[4]-r[4]===0&&r[5]-r[5]===0&&r[4]>0&&r[5]>0;} // 空框及非有限框不放行。
+function overlap(a,b){return a[0]<=b[1]&&a[1]>=b[0]&&a[2]<=b[3]&&a[3]>=b[2];} // 相觸亦保守抑制。
+function unite(a,b,out){out[0]=a[0]<b[0]?a[0]:b[0];out[1]=a[1]>b[1]?a[1]:b[1];out[2]=a[2]<b[2]?a[2]:b[2];out[3]=a[3]>b[3]?a[3]:b[3];return out;} // 合併已知外伸子框，不漏手機絕對定位。
 export const CUE_UI_LIMITS = Object.freeze({ rectangles: 14, rootElements: 19, auxiliaryRoots: 4, auxiliaryComputed: 12, auxiliaryGeometry: 8, auxiliaryAnimations: 4 }); // 十四個正常根、一個boot及最多四個窄附屬根；固定十四次矩形預算。
 function auxiliaryKind(element, document, window) { // 只判本次body直接附屬根是否為兩種窄非繪製形狀，不修改它。
-  if (!element || element.parentElement !== document.body || element.ownerDocument !== document || element.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !['SCRIPT', 'IFRAME'].includes(element.tagName) || element.id || element.className || element.hidden || element.childElementCount !== 0 || element.shadowRoot) return null; // 不是任意hidden根或來源白名單，未知子樹也拒。
-  const empty = name => element.getAttribute(name) === null || element.getAttribute(name) === ''; // 觀測absent包含缺失或空字串，不猜它從未載入。
-  if (!empty('src') || element.hasAttribute('srcdoc') || element.tagName === 'SCRIPT' && !empty('type') || typeof element.getAnimations !== 'function') return null; // 不取script文字、frame文件或動畫時間。
-  const animations = element.getAnimations({ subtree: true }); if (!Array.isArray(animations) || animations.length !== 0) return null; // 包含pseudo的當前動畫必為零；不遍歷任何動畫物件，也不停止它。
+  if (!element || element.parentElement !== document.body || element.ownerDocument !== document || element.namespaceURI !== 'http://www.w3.org/1999/xhtml' || element.tagName!=='SCRIPT'&&element.tagName!=='IFRAME' || element.id || element.className || element.hidden || element.childElementCount !== 0 || element.shadowRoot) return null; // 不是任意hidden根或來源白名單，未知子樹也拒。
+  if (!emptyAttribute(element,'src') || element.hasAttribute('srcdoc') || element.tagName === 'SCRIPT' && !emptyAttribute(element,'type') || typeof element.getAnimations !== 'function') return null; // 不取script文字、frame文件或動畫時間。
+  const animations = element.getAnimations(SUBTREE_ANIMATIONS); if (!Array.isArray(animations) || animations.length !== 0) return null; // 包含pseudo的當前動畫必為零；不遍歷任何動畫物件，也不停止它。
   const style = window.getComputedStyle(element), script = element.tagName === 'SCRIPT', visibility = script ? 'visible' : 'hidden'; // 一次本體CSSOM，另兩次pseudo，沒有全頁動畫掃描。
-  if (!plain(style) || !effectsOkay(style) || style.contentVisibility !== 'visible' || style.display !== (script ? 'none' : 'block') || style.visibility !== visibility || style.position !== (script ? 'static' : 'absolute') || style.backgroundImage !== 'none' || !/^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$|^transparent$/.test(style.backgroundColor) || !['Top','Right','Bottom','Left'].every(side => style['border' + side + 'Width'] === '0px') || style.animationName !== 'none' || typeof style.transitionDuration !== 'string' || style.transitionDuration.length > 128 || !style.transitionDuration.split(',').every(value => value.trim() === '0s')) return null; // 非原形狀或外伸樣式立即拒，不用透明/位置小當藉口。
-  for (const pseudo of ['::before', '::after']) { const value = window.getComputedStyle(element, pseudo); if (!['none','normal'].includes(value.content) || value.display !== 'inline' || value.visibility !== visibility || value.backgroundImage !== 'none' || value.boxShadow !== 'none') return null; } // 只判不生成pseudo內容，不讀其文字或圖網址。
-  const rects = element.getClientRects(), box = element.getBoundingClientRect(); if (rects.length !== (script ? 0 : 1) || !box || !['left','top','right','bottom','width','height'].every(key => Number.isFinite(box[key]))) return null; // 每根只兩次幾何API，非finite一律拒。
-  return script ? ['left','top','right','bottom','width','height'].every(key => box[key] === 0) ? 'script-nonpaint' : null : box.left === 0 && box.top === 0 && box.right === 1 && box.bottom === 1 && box.width === 1 && box.height === 1 ? 'iframe-hidden-1px' : null; // 嚴格原角落1px及hidden，移動或放大不容差救援。
+  if (!plain(style) || !effectsOkay(style) || style.contentVisibility !== 'visible' || style.display !== (script ? 'none' : 'block') || style.visibility !== visibility || style.position !== (script ? 'static' : 'absolute') || style.backgroundImage !== 'none' || !/^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$|^transparent$/.test(style.backgroundColor) || (style.borderTopWidth!=='0px'||style.borderRightWidth!=='0px'||style.borderBottomWidth!=='0px'||style.borderLeftWidth!=='0px') || style.animationName !== 'none' || !zeroTransitions(style.transitionDuration)) return null; // 非原形狀或外伸樣式立即拒，不用透明/位置小當藉口。
+  for (let i=0;i<PSEUDOS.length;i++) { const value = window.getComputedStyle(element, PSEUDOS[i]); if (value.content!=='none'&&value.content!=='normal' || value.display !== 'inline' || value.visibility !== visibility || value.backgroundImage !== 'none' || value.boxShadow !== 'none') return null; } // 只判不生成pseudo內容，不讀其文字或圖網址。
+  const rects = element.getClientRects(), box = element.getBoundingClientRect(); if (rects.length !== (script ? 0 : 1) || !box || !Number.isFinite(box.left)||!Number.isFinite(box.top)||!Number.isFinite(box.right)||!Number.isFinite(box.bottom)||!Number.isFinite(box.width)||!Number.isFinite(box.height)) return null; // 每根只兩次幾何API，非finite一律拒。
+  return script ? (box.left===0&&box.top===0&&box.right===0&&box.bottom===0&&box.width===0&&box.height===0) ? 'script-nonpaint' : null : box.left === 0 && box.top === 0 && box.right === 1 && box.bottom === 1 && box.width === 1 && box.height === 1 ? 'iframe-hidden-1px' : null; // 嚴格原角落1px及hidden，移動或放大不容差救援。
 } // 不讀frame內部、不移除停用附屬節點、不攔截任何網路。
 export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA專用方法或window接口。
   constructor(document, window) { // DOM依賴可用純mock測，正式由main傳真頁面。
     this.document = document; this.window = window; this.disposed = false; this.dirty = true; this.headChanged = false; this.rootsOkay = false; this.lastKind = null; this.structureUncertain = false; // 不保存遊戲資料或上一招倒數。
     this.bounds=new WeakMap();this.boundsVersion=1;this.boundsDirty=true;this.invalidateBounds=()=>{this.boundsDirty=true;this.clear();};
     this.bodyChildren=document.body.children;
-    this.rootSnapshot={valid:false,auxiliaries:new Set()};this.styleCache=new WeakMap();this.style=element=>{let value=this.styleCache.get(element);if(!value){value=this.window.getComputedStyle(element);this.styleCache.set(element,value);}return value;};this.target={left:0,right:0,top:0,bottom:0};this.maskBox={left:0,right:0,top:0,bottom:0};
+    this.rootSnapshot={valid:false,auxiliaries:new Set()};this.styleCache=new WeakMap();this.style=element=>{let value=this.styleCache.get(element);if(!value){value=this.window.getComputedStyle(element);this.styleCache.set(element,value);}return value;};this.translationWork=new Float64Array(2);this.target=new Float64Array(4);this.maskBox=new Float64Array(4);
     this.canvas = document.getElementById('world'); this.element = document.getElementById('warning-cue'); this.text = document.getElementById('warning-cue-text'); this.shape = document.getElementById('warning-cue-shape'); // 全為一般玩家看得到的節點。
     this.primaryElements=[document.documentElement,document.body,this.canvas];this.overlay = document.getElementById('overlay'); this.vignette = document.getElementById('vignette'); this.masks = MASK_IDS.map(id => document.getElementById(id)); // 固定引用避免每幀query整棵樹。
-    this.extensions = [document.querySelector('.room-label'), document.getElementById('aim-stick')]; // 只有source已證兩個外伸子框。
+    this.extensions = [document.querySelector('.room-label'), document.getElementById('aim-stick')];
+    const bounded=[this.canvas,...this.masks,...this.extensions];for(let i=0;i<bounded.length;i++)if(bounded[i])this.bounds.set(bounded[i],{version:0,values:new Float64Array(6)}); // 只有source已證兩個外伸子框。
     this.allowedMutations = new Set(['hp-text', 'energy-text', 'room-name', 'chapter', 'room-status', 'boss-name', 'boss-move', 'tutorial-copy', 'loadout', 'toast', 'save-notice', 'build-label', 'warning-cue-text', 'combat-tip', 'journey', 'action-label'].map(id => document.getElementById(id))); // 僅原正常文字更新不視為新遮罩。
     this.rootById = new Map(ROOT_IDS.map(id => [id, document.getElementById(id)])); // 同ID替換也不是原已核根，不可借舊引用漏遮罩。
     this.rootNodes = new Set([document.body, document.documentElement, ...ROOT_IDS.map(id => document.getElementById(id)), ...this.extensions]); // 固定可重驗樣式集合，不掃全DOM。
@@ -64,33 +102,46 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
   } // 結束有限DOM初始化。
   attributeSafe(record) { // 只豁免正常程式自己會寫的固定可見屬性。
     const element = record.target, name = record.attributeName, inline = (element.getAttribute('style') || '').trim(); // 僅固定字串，不讀遊戲狀態。
-    if (element === this.element) return name === 'style' && /^visibility:\s*(?:visible|hidden);?$/.test(inline) && !element.hidden; // 本元件只改visibility，其他屬性不豁免。
-    if (element === this.shape) return name === 'class' && element.className === `warning-cue-shape cue-${this.lastKind}` && noInline(element) && !element.hidden; // 只有與當前公開文字同義的形狀class。
+    if (element === this.element) return name === 'style' && (inline==='visibility: visible;'||inline==='visibility: hidden;'||inline==='visibility: visible'||inline==='visibility: hidden') && !element.hidden; // 本元件只改visibility，其他屬性不豁免。
+    if (element === this.shape) return name === 'class' && element.className === SHAPE_CLASSES[this.lastKind] && noInline(element) && !element.hidden; // 只有與當前公開文字同義的形狀class。
     if(this.meterFills.has(element)&&name==='style')return meterStyle(inline);
     if(element===this.chargeTrack)return name==='hidden'&&element.className==='meter'&&noInline(element);
-    if (this.actionButtons.has(element)) return name === 'class' && ['', 'held'].includes(element.className) && noInline(element); // 原觸控held只改背景，不能自改transform。
-    if (this.nubs.has(element) && name === 'style') { if (!inline) return true; const value = /^transform:\s*translate\(([-\d.e+]+)px,\s*([-\d.e+]+)px\);?$/.exec(inline); return !!value && value.slice(1).map(Number).every(Number.isFinite) && Math.hypot(Number(value[1]), Number(value[2])) <= 27.000001; } // source正規化後半徑27px，超界不放行。
+    if (this.actionButtons.has(element)) return name === 'class' && (element.className===''||element.className==='held') && noInline(element); // 原觸控held只改背景，不能自改transform。
+    if(this.nubs.has(element)&&name==='style')return !inline||nubStyle(inline,this.translationWork);
+
     return false; // 所有其他內層style/class/hidden都未知抑制。
   } // 結束固定屬性白名單。
-  consume(records, validating=false, snapshot=null) { // callback與present共用一次當前有限快照，最多32筆，不借延時追認。
-    if(records.length)this.boundsDirty=true;
-    let changed = records.length > 32; if (changed) this.structureUncertain = true; const current = snapshot || this.inspectRoots(); // 超量仍永久拒；每批最多一次body快照，不按record倍增。
-    for(let i=0;i<Math.min(records.length,32);i++){const record=records[i]; // 固定資料工作上限。
+  boundsChanged(record) {
+    // Only fixed-size source-owned meter writes and our own reserved cue row
+    // leave root rectangles unchanged. Unknown mutations always invalidate.
+    if(record.type==='attributes'){
+      const element=record.target;
+      if(this.meterFills.has(element)&&record.attributeName==='style'&&meterStyle((element.getAttribute('style')||'').trim()))return false;
+      if(element===this.element&&this.attributeSafe(record)||element===this.shape&&this.attributeSafe(record))return false;
+    }
+    if(record.type==='childList'&&record.target===this.text)return false;
+    return true;
+  }
+  consume(records, validating, snapshot) { // callback與present共用一次當前有限快照，最多32筆，不借延時追認。
+    if(records.length>32)this.boundsDirty=true;
+    let changed = records.length > 32, boundsChanged=changed; if (changed) this.structureUncertain = true; const current = snapshot || this.inspectRoots(); // 超量仍永久拒；每批最多一次body快照，不按record倍增。
+    for(let i=0;i<Math.min(records.length,32);i++){const record=records[i];if(this.boundsChanged(record)){this.boundsDirty=true;boundsChanged=true;} // 固定資料工作上限。
       if (record.target === this.document.head) { this.headChanged = true; changed = true; continue; } // head政策原文保留，連非繪製script也無例外。
-      if (current.valid && current.auxiliaries.has(record.target) && ['attributes', 'childList'].includes(record.type)) continue; // 只當次驗得的直接body同根例外；未知後代或element子樹不會進集合。
+      if (current.valid && current.auxiliaries.has(record.target) && (record.type==='attributes'||record.type==='childList')) continue; // 只當次驗得的直接body同根例外；未知後代或element子樹不會進集合。
       if (record.type === 'attributes') { if (this.rootNodes.has(record.target)) changed = true; else if (!this.attributeSafe(record) && !this.overlay.contains(record.target)) { this.structureUncertain = true; changed = true; } continue; } // 根樣式下次重驗，未知內層保守鎖住。
       if (record.target === this.document.body) changed = true; else if (!this.allowedMutations.has(record.target) && !this.overlay.contains(record.target)) { this.structureUncertain = true; changed = true; } // 正常文字不造成自清循環。
     } // 結束有界mutation分類。
-    if (changed) { this.dirty = true; if(!validating)this.clear(); } // callback在呈現後遇新遮罩會立即移除動態語義。
+    if (changed) this.dirty = true; if(!validating&&(changed||boundsChanged))this.clear(); // callback在呈現後遇新遮罩會立即移除動態語義。
   } // 結束mutation處理。
   setKind(kind) { // 只在語義改變時寫同一可見文字。
     if (!Object.hasOwn(WORDS, kind)) kind = 'none'; if (kind === this.lastKind) return; // 未知語義只能中性。
-    this.lastKind = kind; if (this.text) this.text.textContent = WORDS[kind]; if (this.shape) this.shape.className = `warning-cue-shape cue-${kind}`; // class只控制公開形狀，無額外隱藏資料。
+    this.lastKind = kind; if (this.text) this.text.textContent = WORDS[kind]; if (this.shape) this.shape.className = SHAPE_CLASSES[kind]; // class只控制公開形狀，無額外隱藏資料。
   } // 結束三態UI更新。
   clear() { this.setKind('none'); if (this.element && this.element.style.visibility !== 'hidden') this.element.style.visibility = 'hidden'; } // 清舊語義且保留固定行高，避免反覆顯示改變遮罩尺寸。
   dispose() { this.disposed = true; this.observer?.disconnect();this.resizeObserver?.disconnect();this.window.removeEventListener?.('resize',this.invalidateBounds);this.window.removeEventListener?.('scroll',this.invalidateBounds,true); this.clear(); } // pagehide後永不恢復。
   boundsFor(element){
-    let rect=this.bounds.get(element);if(!rect){rect={version:0,left:0.1,right:0.1,top:0.1,bottom:0.1,width:0.1,height:0.1};this.bounds.set(element,rect);}if(rect.version!==this.boundsVersion){const r=element.getBoundingClientRect();rect.left=r.left;rect.right=r.right;rect.top=r.top;rect.bottom=r.bottom;rect.width=r.width;rect.height=r.height;rect.version=this.boundsVersion;}return rect;
+    const entry=this.bounds.get(element);if(!entry)return null;
+    const out=entry.values;if(entry.version!==this.boundsVersion){const r=element.getBoundingClientRect();out[0]=r.left;out[1]=r.right;out[2]=r.top;out[3]=r.bottom;out[4]=r.width;out[5]=r.height;entry.version=this.boundsVersion;}return out;
   }
   inspectRoots() { // 每次present或observer批次重新核原根與最多四附屬根，不跨幀用cache。
     const snapshot=this.rootSnapshot;snapshot.valid=false;if(snapshot.auxiliaries.size)snapshot.auxiliaries.clear();
@@ -105,30 +156,34 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
   rootsValid(snapshot) { this.dirty = false; this.rootsOkay = !this.headChanged && !this.structureUncertain && snapshot?.valid === true; return this.rootsOkay; } // 不再有跨present的dirty早退；既有永久旗標絕不清空。
   present(candidate, enabled) { // 在本幀HUD與main render之後同步完成，不排延時工作。
     if(this.disposed||!enabled||this.document.hidden){this.clear();return;}
+    const hasCandidate=!!candidate&&(candidate.kind==='windup'||candidate.kind==='strike');
     let result = 'none', visible = false; // 統一在finally一次寫語義，避免同幀none再windup造成ARIA重播。
     try { // 提示計算錯誤可降級，不吞renderer錯誤。
-      const snapshot = this.inspectRoots(); if (this.observer) this.consume(this.observer.takeRecords(), true, snapshot); // 同步吸收本幀HUD並只共用本次快照；下一present必重新核CSS/幾何/動畫。
+      const snapshot = this.inspectRoots(); if (this.observer&&(hasCandidate||this.dirty)) this.consume(this.observer.takeRecords(), true, snapshot); // 同步吸收本幀HUD並只共用本次快照；下一present必重新核CSS/幾何/動畫。
       if (this.disposed || !enabled || this.document.hidden || !this.rootsValid(snapshot) || !this.observer || this.overlay.children.length || this.overlay.textContent.trim()) { this.clear(); return; } // overlay/hidden/未知根不播動態字。
       if(this.boundsDirty){this.boundsVersion++;this.boundsDirty=false;}
       const style = this.style; // 固定次數樣式讀取，非全DOM搜尋。
       if (style(this.overlay).display !== 'none') { this.clear(); return; } // 空文字overlay也可能有背景，必須真正display:none才放行。
-      for(let i=0;i<this.primaryElements.length;i++){const element=this.primaryElements[i];if(!still(element)||!shown(style(element))||!plain(style(element))||!effectsOkay(style(element))||!noInline(element)||element.className){this.clear();return;}} // 全頁裁剪、透明、filter未知拒絕。
+      // One current document inventory replaces many per-element empty arrays.
+      // It is never cached across renders: WAAPI can start without a DOM mutation.
+      const animations=hasCandidate&&typeof this.document.getAnimations==='function'?this.document.getAnimations():null;if(animations&&!Array.isArray(animations))return;
+      for(let i=0;i<this.primaryElements.length;i++){const element=this.primaryElements[i];if(hasCandidate&&!still(element,animations)||!shown(style(element))||!plain(style(element))||!effectsOkay(style(element))||!noInline(element)||element.className){this.boundsDirty=true;this.clear();return;}} // 全頁裁剪、透明、filter未知拒絕。
       const vignette = style(this.vignette), gradient = vignette.backgroundImage; // 僅允許原exact裝飾，不能把任意覆蓋層列白名單。
-      if (!still(this.vignette)||!shown(vignette) || !plain(vignette) || !effectsOkay(vignette) || !noInline(this.vignette) || this.vignette.className || !GRADIENTS.includes(gradient)) { this.clear(); return; } // 原最大alpha.6只保不完全遮去，不宣稱對比達標。
+      if (hasCandidate&&!still(this.vignette,animations)||!shown(vignette) || !plain(vignette) || !effectsOkay(vignette) || !noInline(this.vignette) || this.vignette.className || !GRADIENTS.includes(gradient)) { this.boundsDirty=true;this.clear(); return; } // 原最大alpha.6只保不完全遮去，不宣稱對比達標。
       if (this.element.style.visibility !== 'visible') this.element.style.visibility = 'visible'; visible = true; // 中性列占相同行高；本幀不合格也不保留上一招。
-      if (!candidate || !['windup', 'strike'].includes(candidate.kind)) return; // 無當幀main receipt只有中性提示。
+      if (!hasCandidate) return; // 無當幀main receipt只有中性提示。
       const canvas = this.boundsFor(this.canvas), width = this.window.innerWidth, height = this.window.innerHeight; // 第一次有限rect讀。
-      if (!validRect(canvas) || !Number.isFinite(width) || !Number.isFinite(height) || canvas.left !== 0 || canvas.top !== 0 || Math.abs(canvas.right - width) > .5 || Math.abs(canvas.bottom - height) > .5 || this.window.scrollX || this.window.scrollY) return; // 未知canvas裁剪或捲動不猜測。
-      const r = candidate.rect; if (!r || !Number.isFinite(r.left)||!Number.isFinite(r.right)||!Number.isFinite(r.top)||!Number.isFinite(r.bottom)) return; // 只消費有限呈現矩形。
-      const target=this.target;target.left=canvas.left+(r.left+1)*canvas.width/2;target.right=canvas.left+(r.right+1)*canvas.width/2;target.top=canvas.top+(r.top+1)*canvas.height/2;target.bottom=canvas.top+(r.bottom+1)*canvas.height/2; // 正交NDC轉CSS像素。
-      if (target.left < 2 || target.top < 2 || target.right > width - 2 || target.bottom > height - 2 || target.right - target.left < 24 || target.bottom - target.top < 12) return; // 全入viewport加最小可辨投影門檻。
+      if (!validRect(canvas) || !Number.isFinite(width) || !Number.isFinite(height) || canvas[0] !== 0 || canvas[2] !== 0 || Math.abs(canvas[1] - width) > .5 || Math.abs(canvas[3] - height) > .5 || this.window.scrollX || this.window.scrollY) return; // 未知canvas裁剪或捲動不猜測。
+      const r=candidate.rect;if(!r)return;const typed=ArrayBuffer.isView(r),left=typed?r[0]:r.left,right=typed?r[1]:r.right,top=typed?r[2]:r.top,bottom=typed?r[3]:r.bottom;if(!Number.isFinite(left)||!Number.isFinite(right)||!Number.isFinite(top)||!Number.isFinite(bottom))return; // 只消費有限呈現矩形。
+      const target=this.target;target[0]=canvas[0]+(left+1)*canvas[4]/2;target[1]=canvas[0]+(right+1)*canvas[4]/2;target[2]=canvas[2]+(top+1)*canvas[5]/2;target[3]=canvas[2]+(bottom+1)*canvas[5]/2; // 正交NDC轉CSS像素。
+      if (target[0] < 2 || target[2] < 2 || target[1] > width - 2 || target[3] > height - 2 || target[1] - target[0] < 24 || target[3] - target[2] < 12) return; // 全入viewport加最小可辨投影門檻。
       for (let i = 0; i < this.masks.length; i++) { // 最多九根及兩已知外伸框。
         const mask = this.masks[i], maskStyle = style(mask); if (mask.hidden || !shown(maskStyle)) continue; // hidden不畫，pointer-events:none仍照常檢查。
-        if(!still(mask))return;
+        if(!still(mask,animations)){this.boundsDirty=true;return;}
         let box = this.boundsFor(mask); if (!validRect(box) || !maskStyleOkay(mask, maskStyle, box)) return; // 不把未知遮罩當空。
-        if (mask.id === 'hud' || mask.id === 'touch-controls') { const extension = this.extensions[mask.id === 'hud' ? 0 : 1]; const extensionStyle=style(extension); if (!extension.hidden && shown(extensionStyle)) { if(!still(extension))return;const child = this.boundsFor(extension); if (!validRect(child) || !maskStyleOkay(extension, extensionStyle, child, mask.id === 'hud' ? 'room-label' : 'aim-stick')) return; box = unite(box, child,this.maskBox); } } // 手機外伸room-label及aim-stick不能漏掉。
+        if (mask.id === 'hud' || mask.id === 'touch-controls') { const extension = this.extensions[mask.id === 'hud' ? 0 : 1]; const extensionStyle=style(extension); if (!extension.hidden && shown(extensionStyle)) { if(!still(extension,animations)){this.boundsDirty=true;return;}const child = this.boundsFor(extension); if (!validRect(child) || !maskStyleOkay(extension, extensionStyle, child, mask.id === 'hud' ? 'room-label' : 'aim-stick')) return; box = unite(box, child,this.maskBox); } } // 手機外伸room-label及aim-stick不能漏掉。
         else if (mask.scrollWidth > mask.clientWidth + 1 || mask.scrollHeight > mask.clientHeight + 1) return; // 其他未知overflow先拒，絕不擴DOM掃描。
-        if (mask.id === 'touch-controls') {const out=this.maskBox;out.left=box.left-49;out.right=box.right+49;out.top=box.top-49;out.bottom=box.bottom+49;box=out;} // 原nub半徑22加位移27，保守擴49px而不讀更多DOM。
+        if (mask.id === 'touch-controls') {const out=this.maskBox;out[0]=box[0]-49;out[1]=box[1]+49;out[2]=box[2]-49;out[3]=box[3]+49;box=out;} // 原nub半徑22加位移27，保守擴49px而不讀更多DOM。
         if (overlap(target, box)) return; // DOM遮罩包含新提示所在tutorial卡，重疊則中性。
       } // 結束最多十二rect的有限觀察。
       result = candidate.kind; // 所有可見充分條件過後才顯示同義文字。

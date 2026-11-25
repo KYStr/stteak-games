@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {join} from 'node:path';
 import {writeFile,mkdir} from 'node:fs/promises';
 import {createRun,step,chooseReward,chooseStory,enterRoom,TALENTS,ENEMIES} from '../../public/games/hollow-crown/rules.js';
 import {DIFFICULTIES} from '../../public/games/hollow-crown/content.js';
 import {publicView,VisibleController} from './visible-controller.js';
-const folder=process.env.HOLLOW_ARTIFACT_DIR||'/tmp/hollow-r3-matrix';await mkdir(folder,{recursive:true});
+const folder=join(process.env.HOLLOW_ARTIFACT_DIR||'/tmp/hollow-r3-matrix',`matrix-${Date.now()}-${randomUUID()}`);await mkdir(folder,{recursive:true});
 const report={mode:'fixed-step rules supplement; browser evidence required separately',decisionMs:200,seeds:[72,4837,271828],cases:[],errors:[]};
 const schoolStart={mobility:'fleet-ash',counter:'wide-oath',burn:'kindling'};
 for(const difficulty of ['pilgrim','standard'])for(const seed of report.seeds)for(const strategy of Object.keys(schoolStart)){
