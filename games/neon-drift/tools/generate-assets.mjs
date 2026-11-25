@@ -46,5 +46,6 @@ for(const [id,source,description] of [
   ['neon-drift.presentation','games/neon-drift/src/presentation.js','Shared data-driven menu/theme and exact distance-culling contract; not GPU measurements.'], // 保留新共享契約的來源hash。
   ['neon-drift.vehicle-kit','assets/games/neon-drift/sources/models.js','Three original rigid vehicle bodies, wheel mounts, light modules, material slots and three geometric decal patterns.']
 ]){const bytes=await fs.readFile(path.join(repo,source));manifest.proceduralSources.push({id,source,sha256:sha(bytes),bytes:bytes.length,description,provenance});}
-await fs.writeFile(path.join(assets,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
+// Keep generated provenance with generated runtime assets; source recipes stay read-only.
+await fs.writeFile(path.join(out,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
 console.log(JSON.stringify({assets:records.length,bytes:records.reduce((sum,r)=>sum+r.budget.runtimeBytes,0),output:out},null,2));

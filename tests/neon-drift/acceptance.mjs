@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {chromium} from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium,browserExecutable} from './browser-env.mjs';
 import {build} from '../../games/neon-drift/node_modules/esbuild/lib/main.js';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const port=Number(process.env.NEON_PORT||8105);
@@ -137,7 +137,7 @@ async function schoolSuccess(fromTour=false){
       else{key('KeyW',false);key('KeyA',false);key('Space',false);brakingAt??=s.elapsed;key('KeyS',s.elapsed-brakingAt<.8);if(s.tutorial.exit){key('KeyS',false);key('KeyR',true);key('KeyR',false);return;}}
       requestAnimationFrame(school);
     }requestAnimationFrame(school);
-  });await waitFor(()=>Object.values(neonDrift.snapshot().tutorial).every(Boolean),null,90000);await page.locator('#finish-school').click();assert.equal((await snap()).result.success,true);assert.ok((await snap()).result.time<90);assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('stteak:neon-drift:save')).tutorialComplete),true);if(fromTour){const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('stteak:neon-drift:save')));assert.equal(Object.keys(saved.tourRecords).length,0);assert.equal(Object.keys(saved.tourBests).length,0);assert.equal(saved.unlocks.medals,0);await pass('r4 Tour Help -> disclosed standalone school -> exact reload/Continue -> Finish, no Tour awards');}await garage();await reload();await waitFor(()=>window.neonDrift?.snapshot().phase==='menu');assert.match(await page.locator('#tutorial-progress').textContent(),/已完成/);await pass('documented keyboard school sequence; early Finish persists');
+  });await waitFor(()=>Object.values(neonDrift.snapshot().tutorial).every(Boolean),null,90000);await page.locator('#finish-school').click();assert.equal((await snap()).result.success,true);assert.match(await page.locator('#modal-content').textContent(),/五項練習已完成。返回車庫，開始自由挑戰或午夜巡迴。/);await shot('tutorial-success-next-step');assert.ok((await snap()).result.time<90);assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('stteak:neon-drift:save')).tutorialComplete),true);if(fromTour){const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('stteak:neon-drift:save')));assert.equal(Object.keys(saved.tourRecords).length,0);assert.equal(Object.keys(saved.tourBests).length,0);assert.equal(saved.unlocks.medals,0);await pass('r4 Tour Help -> disclosed standalone school -> exact reload/Continue -> Finish, no Tour awards');}await garage();await reload();await waitFor(()=>window.neonDrift?.snapshot().phase==='menu');assert.match(await page.locator('#tutorial-progress').textContent(),/已完成/);await pass('documented keyboard school sequence; early Finish persists');
 }
 async function eventExpiry(motion){
   await garage();await page.emulateMedia({reducedMotion:motion==='system'?'reduce':'no-preference'});await settings();await page.locator('[data-setting="reducedMotion"]').setChecked(motion==='app');await page.keyboard.press('Escape');await page.locator('#launch').click();assert.equal(await page.locator('#race-event').textContent(),'');await page.evaluate(()=>__pilot=true);await waitFor(()=>document.querySelector('#race-event').classList.contains('show'),null,45000);const text=await page.locator('#race-event').textContent();assert.ok(text);await page.evaluate(()=>__pilot=false);await page.keyboard.press('Escape');await waitFor(()=>document.querySelector('#race-event').textContent==='',null,10000);assert.equal(await page.locator('#race-event').textContent(),'');await page.keyboard.press('Escape');assert.equal(await page.locator('#race-event').textContent(),'');await pass(`F07 checkpoint expiry and pause/resume: ${motion}`);
@@ -145,7 +145,7 @@ async function eventExpiry(motion){
 async function schoolFailure(){
   await garage();await clearAll();await page.emulateMedia({reducedMotion:'reduce'});await page.locator('#tutorial-button').click();
   for(let i=0;i<240&&(await snap()).phase!=='result';i++)await idle(1000);
-  const s=await snap();assert.equal(s.phase,'result');assert.equal(s.result.success,false);assert.notEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem('stteak:neon-drift:save')||'{}').tutorialComplete),true);await page.keyboard.press('Escape');assert.equal((await snap()).phase,'result');await shot('tutorial-loss');await page.locator('[data-action="retry"]').click();assert.ok((await snap()).countdown>0);assert.equal((await snap()).elapsed,0);assert.equal(await page.locator('#race-event').textContent(),'');await garage();await page.setViewportSize({width:390,height:844});await page.locator('#launch').click();assert.equal(await page.locator('#race-event').textContent(),'');await shot('mobile-clean-countdown');await garage();await page.setViewportSize({width:1280,height:720});await pass('idle 90-second loss; result Escape locked; Retry fresh; F07 clean mobile countdown');
+  const s=await snap();assert.equal(s.phase,'result');assert.equal(s.result.success,false);assert.match(await page.locator('#modal-content').textContent(),/下次目標：按住 W／油門，加速到 40 km\/h，完成第一項任務。/);assert.doesNotMatch(await page.locator('#modal-content').textContent(),/幽靈車/);assert.notEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem('stteak:neon-drift:save')||'{}').tutorialComplete),true);await page.keyboard.press('Escape');assert.equal((await snap()).phase,'result');await shot('tutorial-loss');await page.locator('[data-action="retry"]').click();assert.ok((await snap()).countdown>0);assert.equal((await snap()).elapsed,0);assert.equal(await page.locator('#race-event').textContent(),'');await garage();await page.setViewportSize({width:390,height:844});await page.locator('#launch').click();assert.equal(await page.locator('#race-event').textContent(),'');await shot('mobile-clean-countdown');await garage();await page.setViewportSize({width:1280,height:720});await pass('idle 90-second loss; result Escape locked; Retry fresh; F07 clean mobile countdown');
 }
 function frameMetrics(frames){const f=frames.toSorted((a,b)=>a-b);return {frames:f.length,avgMs:f.reduce((a,b)=>a+b,0)/f.length,p95Ms:f[Math.floor(f.length*.95)],maxMs:f.at(-1),over100ms:f.filter(x=>x>100).length};}
 async function benchmarkMatrix(){
@@ -204,12 +204,12 @@ try{
     }
   }
   report.testContract=contract;await pass('deterministic asset regeneration + independent rebuild twice');
-  server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.1','--directory',root+'public'],{stdio:'ignore'});await sleep(500);assert.equal(server.exitCode,null,`Port ${port} must be free`);assert.equal((await fetch(url)).status,200);
-  browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',args:['--use-angle=swiftshader','--enable-unsafe-swiftshader','--autoplay-policy=no-user-gesture-required']});await newPage();await shot('menu-720');report.firstLoadBytes=await page.evaluate(()=>performance.getEntriesByType('resource').reduce((n,r)=>n+r.transferSize,0));assert.ok(report.firstLoadBytes<=30*1024*1024);
+  server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.1','--directory',root+'public'],{stdio:['ignore','ignore','pipe']});server.stderr.on('data',chunk=>{report.serverOutput=((report.serverOutput||'')+chunk).slice(-10000);});await sleep(500);assert.equal(server.exitCode,null,`Port ${port} server failed: ${report.serverOutput||''}`);assert.equal((await fetch(url)).status,200);
+  browser=await chromium.launch({executablePath:browserExecutable,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader','--autoplay-policy=no-user-gesture-required']});await newPage();await shot('menu-720');report.firstLoadBytes=await page.evaluate(()=>performance.getEntriesByType('resource').reduce((n,r)=>n+r.transferSize,0));assert.ok(report.firstLoadBytes<=30*1024*1024);
   const cases=process.env.NEON_CASES||'all';
   if(cases==='feedback'){await garageNavigationChecks();await controlFeedbackChecks();}
   if(cases==='school'){await schoolSuccess();await schoolSuccess(true);}
-  if((cases==='all'||cases==='core')&&!report.completedPhases?.includes('core')){await garageNavigationChecks();await focusChecks();await resetChecks();await audioAndLifecycle();await controlFeedbackChecks();await seedRangeRestore();await schoolSuccess();await schoolSuccess(true);for(const motion of ['normal','system','app'])await eventExpiry(motion);await round3();await schoolFailure();await checkpointPhase('core');}
+  if((cases==='all'||cases==='core')&&!report.completedPhases?.includes('core')){await garageNavigationChecks();await focusChecks();await resetChecks();await audioAndLifecycle();await controlFeedbackChecks();await seedRangeRestore();await sessionWriteFailures();await schoolSuccess();await schoolSuccess(true);for(const motion of ['normal','system','app'])await eventExpiry(motion);await round3();await schoolFailure();await checkpointPhase('core');}
   if((cases==='all'||cases==='tour')&&!report.completedPhases?.includes('tour')){await tourCompletion();await checkpointPhase('tour');}
   if(cases==='all'||cases==='matrix'){if(!report.completedPhases?.includes('matrix')){await benchmarkMatrix();await checkpointPhase('matrix');}if(!report.completedPhases?.includes('drift')){await driftAndRestore();await checkpointPhase('drift');}if(!report.completedPhases?.includes('context')){await contextAndProfile();await checkpointPhase('context');}}
   report.policyViolations.push(...await page.evaluate(()=>__policy));assert.deepEqual(report.consoleErrors,[]);assert.deepEqual(report.failedRequests,[]);assert.deepEqual(report.policyViolations,[]);report.complete=true;
@@ -315,4 +315,34 @@ async function controlFeedbackChecks(){
   await page.keyboard.down('KeyW');const starts=await page.evaluate(()=>__feedback.starts);await page.evaluate(()=>window.dispatchEvent(new Event('blur')));assert.equal(await page.evaluate(()=>__feedback.starts),starts);await page.keyboard.up('KeyW');await page.keyboard.press('KeyW');await page.waitForTimeout(150);assert.equal(await page.evaluate(()=>__feedback.starts),starts);
   await garage();await settings();await volume(.3);for(const [key,value] of [['touchControls',false],['autoThrottle',true]])await page.locator(`[data-setting="${key}"]`).evaluate((el,v)=>{el.checked=v;el.dispatchEvent(new Event('input',{bubbles:true}));},value);await page.keyboard.press('Escape');
   await pass('r5 30 sequential press/release trials (60 real pedal edges): HUD <=50ms / source scheduling <=100ms; touch/pad/mute/blur');
+}
+
+async function sessionWriteFailures(){
+  const raceKey='stteak:neon-drift:race';
+  const stored=()=>page.evaluate(key=>localStorage.getItem(key),raceKey);
+  async function deny(){await page.evaluate(()=>{window.__sessionSetItem=Storage.prototype.setItem;window.__sessionAttempts=0;Storage.prototype.setItem=function(key,value){if(key==='stteak:neon-drift:race'){__sessionAttempts++;throw new DOMException('session-only test denial','QuotaExceededError');}return __sessionSetItem.call(this,key,value);};});}
+  async function restore(){await page.evaluate(()=>{if(window.__sessionSetItem){Storage.prototype.setItem=__sessionSetItem;delete window.__sessionSetItem;}});}
+  async function failed(name){assert.equal(await page.locator('#modal-notice').isVisible(),true);assert.match(await page.locator('#modal-notice').textContent(),/本次暫停的進度未能保存/);assert.doesNotMatch(await page.locator('#modal-content').textContent(),/已自動保存|本局已暫存/);await shot(name);}
+  await garage();await clearAll();await page.locator('#launch').click();await page.keyboard.press('Escape');
+  assert.ok((await snap()).countdown>0);assert.equal(await stored(),null);assert.match(await page.locator('#modal-content').textContent(),/倒數尚未結束，本次倒數尚未暫存/);assert.doesNotMatch(await page.locator('#modal-content').textContent(),/已自動保存/);await shot('countdown-pause-unsaved');await garage();
+  // Failure before any autosave must remain visible after the dialog opens.
+  await page.locator('#launch').click();await deny();
+  try{await waitFor(()=>neonDrift.snapshot().elapsed>1);await page.keyboard.press('Escape');assert.ok((await snap()).elapsed<5);assert.equal(await stored(),null);await failed('session-write-failure-pause');}finally{await restore();}
+  await garage();await page.locator('#launch').click();await waitFor(()=>neonDrift.snapshot().elapsed>1);await page.keyboard.press('Escape');
+  const previous=await stored();assert.ok(previous);await page.locator('[data-action="resume"]').click();await deny();
+  try{
+    await waitFor(()=>__sessionAttempts>=1);assert.equal(await stored(),previous);
+    const attempts=await page.evaluate(()=>__sessionAttempts);await page.waitForTimeout(700);assert.equal(await page.evaluate(()=>__sessionAttempts),attempts,'failed autosave is throttled');
+    await page.keyboard.press('Escape');await failed('autosave-failure-then-pause');assert.equal(await stored(),previous);
+  }finally{await restore();}
+  await page.locator('[data-action="resume"]').click();await waitFor(()=>neonDrift.snapshot().elapsed>7);await page.keyboard.press('Escape');
+  const exact=(await snap()).elapsed;assert.match(await page.locator('#modal-content').textContent(),/已自動保存/);assert.equal(await page.locator('#modal-notice').isVisible(),false);assert.notEqual(await stored(),previous);
+  await reload();await waitFor(()=>window.neonDrift?.snapshot().resumable);await page.locator('#continue-race').click();assert.equal((await snap()).elapsed,exact);
+  await page.locator('[data-action="resume"]').click();const beforeContext=await stored();await deny();
+  try{
+    await page.evaluate(()=>(window.__sessionLoss=document.querySelector('#world').getContext('webgl2').getExtension('WEBGL_lose_context')).loseContext());
+    await waitFor(()=>document.querySelector('#modal-title').textContent.includes('顯示裝置'));await failed('session-write-failure-context-loss');assert.equal(await stored(),beforeContext);
+    await page.evaluate(()=>__sessionLoss.restoreContext());await waitFor(()=>document.querySelector('[data-action="resume"]'));await failed('session-write-failure-context-restored');
+  }finally{await restore();}
+  assert.deepEqual(report.consoleErrors,[]);await garage();await pass('r6 session-only write denial: early pause, autosave retry cadence, preserved snapshot, exact successful reload, context restore, countdown copy');
 }

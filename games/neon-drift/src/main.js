@@ -1,9 +1,9 @@
 import {readClock,clockReadCount} from './clock.js';
 import {createTour,recordStageResult,retryStage,advanceStage,abandonTour,tourSummary} from './tour.js';
 import {saveSession,loadSession,clearSession,SESSION_KEY} from './session.js';
-import {trackMenuLabel} from './presentation.js'; // 純資料標籤保持插入與重排後的選單正確。
+import {trackMenuLabel,resultNextStep} from './presentation.js'; // 純資料標籤保持插入與重排後的選單正確。
 import { TRACKS,CARS,COLORS,DECALS,sampleTrack,sampleTrackInto,TOUR_STAGES,resolveTourTrack,PHYSICS_VERSION } from './content.js';
-import { createRace,stepRaceFrom,resetCar,getGhostPose,finishTutorial,getRaceNumericView,RACE_VALUE as N } from './physics.js';
+import { createRace,stepRaceFrom,resetCar,getGhostPoseFrom,finishTutorial,getRaceNumericView,RACE_VALUE as N } from './physics.js';
 import { loadSave,saveRace,saveSettings,saveTourStage,saveTourBest,SAVE_KEY,BACKUP_KEY } from './storage.js';
 import { createRenderer,RENDER_VALUE as R } from './renderer.js';
 import { createInput,getControlsNumericView,CONTROL_VALUE as I } from './input.js';
@@ -13,7 +13,7 @@ import { createFrameProfiler,FRAME_PHASE } from './profiler.js';
 import { createFrameHistory } from './frame-history.js';
 import { createNotifications } from './notifications.js';
 
-const BUILD='neon-drift-rebuild-r5',VERSION='1.5.0'; // 教學進度提示使用獨立候選身分，不沿用0014的驗收證據或分數。
+const BUILD='neon-drift-rebuild-r6',VERSION='1.6.0'; // 教學進度提示使用獨立候選身分，不沿用0014的驗收證據或分數。
 const $=s=>document.querySelector(s);
 const fmt=t=>`${String(Math.floor(Math.max(0,t)/60)).padStart(2,'0')}:${(Math.max(0,t)%60).toFixed(2).padStart(5,'0')}`;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -24,7 +24,7 @@ motionPreference.addEventListener('change',applyMotion);
 let tour=null,tourReward='',hudDirty=true;const hudSample={},mapSample={};
 let save=loadSave(),settings={...save.settings};
 let trackId=settings.trackId||'harbor',carId=settings.carId||'comet',mode=settings.mode==='drift'?'drift':'time';
-let pendingSession=loadSession(),lastSessionSave=0,contextLost=false,contextResultModal=null,lastRaceEvent=0,raceEventUntil=0;
+let pendingSession=loadSession(),lastSessionAttempt=0,lastSessionSave=0,lastCheckpointResult={kind:'not-started',elapsed:0},contextLost=false,contextResultModal=null,lastRaceEvent=0,raceEventUntil=0;
 let phase='menu',race=null,raceNumbers=null,renderer=null,rendererTiming=null,resultSaved=false,modalKind='',previousFocus=null;
 const notifications=createNotifications({dialog:$('#modal'),modalNotice:$('#modal-notice'),toast:$('#toast')});
 const updateSamples=createFrameHistory(4096);
@@ -111,7 +111,17 @@ function deleteAllLocalProgress(){
   applySettings();menu();toast('本機紀錄與未完成比賽已清除。');
 }
 function selectedGhost(){if(tour)return null;return settings.ghost===false?null:save.records?.[`${trackId}:time`]?.ghost||null;}
-function checkpointSession(){if(race&&!race.finished&&(race.elapsed>0||tour)){const ok=saveSession(race,undefined,tour);if(!ok)toast('本場進度暫存失敗；已結算紀錄不受影響。');lastSessionSave=race.elapsed;}}
+function checkpointSession(){
+  if(!race||race.finished||(race.elapsed<=0&&!tour))return lastCheckpointResult={kind:'not-started',elapsed:race?.elapsed??0};
+  lastSessionAttempt=race.elapsed;const ok=saveSession(race,undefined,tour);if(ok)lastSessionSave=race.elapsed;
+  return lastCheckpointResult={kind:ok?'saved':'failed',elapsed:race.elapsed};
+}
+function checkpointCopy(result){
+  if(result.kind==='failed')return '本次暫停的進度未能保存。重新載入可能遺失本次進度；請先恢復儲存空間或權限，再繼續遊玩並暫停重試。';
+  if(result.kind==='not-started')return '比賽與聲音已暫停。倒數尚未結束，本次倒數尚未暫存；重新載入會回到車庫。';
+  return '比賽與聲音已暫停。已自動保存本場進度，可重新載入後繼續。返回車庫或重新挑戰會放棄這一場。';
+}
+
 function continueRace(){if(!pendingSession)return;if(pendingSession.tour){tour=pendingSession.tour;carId=tour.carId;if(tour.status!=='running'){showTourStage();return;}}else tour=null;const restored=pendingSession.race;trackId=restored.mode==='tutorial'?settings.trackId:restored.trackId;carId=restored.carId;mode=restored.mode==='tutorial'?mode:restored.mode;startRace(restored.mode,restored);pauseRace(true,'restored');}
 function startSchool(){
   if(tour)abandonTour(tour);
@@ -119,7 +129,7 @@ function startSchool(){
 }
 function startRace(selectedMode=mode,restored=null){
   audio.resetSuccess();audio.resetControls();audio.lastHit=-1;
-  if(contextLost)return;if(restored)restored.ghost=selectedGhost();clearSession();pendingSession=null;lastSessionSave=0;clearRaceFeedback();
+  if(contextLost)return;if(restored)restored.ghost=selectedGhost();if(!restored)clearSession();pendingSession=null;lastSessionAttempt=lastSessionSave=restored?.elapsed??0;lastCheckpointResult={kind:restored?'saved':'not-started',elapsed:lastSessionSave};clearRaceFeedback();
   preserveCompletedRun();if(profileActive)observedRun.end=performance.now();completedFrameProfile=null;profileCompleted=false;profileStartedAt=performance.now();profileEndedAt=Infinity;profileActive=profilingEnabled;browserTiming=newBrowserTiming();observedRun={start:profileStartedAt,end:profileEndedAt,timing:browserTiming};observedRuns.push(observedRun);if(observedRuns.length>2)observedRuns.shift();
   profiler.reset({buildId:BUILD,startedAt:Date.now(),performanceTimeOrigin:performance.timeOrigin,mode:selectedMode,trackId,carId,viewport:[innerWidth,innerHeight],dpr:devicePixelRatio,notes:'Every callback entered while running, including countdown rows (elapsed=0). totalCpuMs excludes the final profiler record and export. outsideCallbackMs includes browser rendering, scheduling, other tasks and idle time, not a measured GPU or scheduler duration. Long-gap rows are retained even when physics pauses.'});
   closeModal();phase='running';resultSaved=false;input.clear();input.setEnabled(true);
@@ -136,8 +146,8 @@ function startRace(selectedMode=mode,restored=null){
 function recover(){if(phase==='running'&&resetCar(race)){toast('已回正到合法檢查點 · +2.00 秒，連段清除');audio.tone(220,.18,.14);}}
 function openModal(title,content,kind){if(!$('#modal').open)previousFocus=document.activeElement;notifications.open(kind);$('#modal-title').textContent=title;$('#modal-content').innerHTML=content;modalKind=kind;$('#close-modal').hidden=kind==='result'||kind==='error';if(!$('#modal').open)$('#modal').showModal();if(kind==='result'||!document.activeElement?.isConnected||document.activeElement===$('#modal')||!$('#modal').contains(document.activeElement))$('#modal-content button, #modal-content input, #modal-content select')?.focus({preventScroll:true});}
 function closeModal(){notifications.close();if($('#modal').open)$('#modal').close();modalKind='';if(previousFocus?.isConnected)previousFocus.focus();}
-function pauseRace(show=true,reason='manual',details={}){if(phase!=='running')return;checkpointSession();recordEvent('pause',{reason,...details,elapsed:race?.elapsed,visibility:document.visibilityState,hasFocus:document.hasFocus()});phase='paused';input.setEnabled(false);audio.pause();$('#touch-controls').hidden=true;bridge.state('paused');if(show)showPause();}
-function showPause(){openModal('讓午夜等一下',`<p>比賽與聲音已暫停。已自動保存本場進度，可重新載入後繼續。返回車庫或重新挑戰會放棄這一場。</p><div class="modal-buttons"><button class="primary" data-action="resume">繼續疾行</button><button data-action="retry">重新挑戰</button><button data-action="garage">放棄並回車庫</button></div>`,'pause');}
+function pauseRace(show=true,reason='manual',details={}){if(phase!=='running')return;const checkpoint=checkpointSession();recordEvent('pause',{reason,...details,elapsed:race?.elapsed,visibility:document.visibilityState,hasFocus:document.hasFocus()});phase='paused';input.setEnabled(false);audio.pause();$('#touch-controls').hidden=true;bridge.state('paused');if(show)showPause(checkpoint);}
+function showPause(result=lastCheckpointResult){openModal('讓午夜等一下',`<p>${esc(checkpointCopy(result))}</p><div class="modal-buttons"><button class="primary" data-action="resume">繼續疾行</button><button data-action="retry">重新挑戰</button><button data-action="garage">放棄並回車庫</button></div>`,'pause');if(result.kind==='failed')toast(checkpointCopy(result));}
 function resumeRace(){if(phase!=='paused'||contextLost)return;closeModal();phase='running';input.clear();input.setEnabled(true);applySettings();audio.unlock();bridge.state('running');timing[2]=performance.now();recordEvent('resume',{elapsed:race?.elapsed,visibility:document.visibilityState,hasFocus:document.hasFocus()});}
 function help(){if(phase==='running')pauseRace(false,'help');openModal('讀懂下一個彎',`<p>計時賽按順序通過檢查點、300 秒內完成兩圈，逾時失敗；漂移挑戰在 120 秒內入袋至少銅牌目標分數才算勝利。黃色支線是更窄、抓地較低的風險捷徑。</p><div class="help-grid"><div><kbd>W / ↑</kbd>油門，加速到 40 km/h 以上</div><div><kbd>S / ↓</kbd>煞車；停止後繼續按會倒車</div><div><kbd>A D / ← →</kbd>轉向；按住越久，車頭轉得越多</div><div><kbd>Space</kbd>配合轉向入彎，穩住側滑後再放開</div><div><kbd>R</kbd>回到最後合法點，+2 秒並清連段</div><div><kbd>手把</kbd>左搖桿轉向 · RT 油門 · LT 煞車 · A 漂移 · Y 回正 · Start 暫停</div><div><kbd>Esc</kbd>暫停／繼續，離開分頁自動暫停</div></div><h3>第一個左彎 · COMET／中靈敏度示範</h3><p>從全新教學開始，使用鍵盤與手動油門；以下時間從倒數結束的 GO 算起。</p><ol><li>先按住 W 約 4 秒。</li><li>保持 W，加按 A＋Space 約 0.8 秒。</li><li>放開 A，續按 W＋Space 約 2.5 秒，確認兩秒維持目標完成。</li><li>放開 W／Space，按 S 約 0.8 秒後放開，再按 R 完成回正。</li></ol><p>其他車型、靈敏度與觸控操作要依彎道調整持鍵時間。觀察教學的「當段乾淨漂移」進度，先穩住側滑，再收束出彎。</p><p>一般賽道先煞車準備入彎。漂移需要速度與側滑角，乾淨側滑最高 ×4；撞牆會中斷並折損本段。回頭繞圈、倒車和低速原地轉不能刷分。</p><p>手機預設自動油門，左側左右轉向、右側煞車／手煞車。設定可切手動油門及顯示觸控鍵。直式可玩，橫式視野更寬。</p><div class="modal-buttons"><button class="primary" data-action="close">了解，回到遊戲</button><button data-action="tutorial">${tour?'放棄巡迴並開始 90 秒學堂':'開始 90 秒教學'}</button>${tour?'<p>開始學堂會放棄目前巡迴；學堂使用獨立練習場。</p>':''}</div>`,'help');}
 function showSettings(){if(phase==='running')pauseRace(false,'settings');const check=(v)=>v?'checked':'';openModal('把手感調成你的',`
@@ -166,7 +176,7 @@ function finishRace(){
   const improvement=race.mode==='time'&&previous?.bestTime?(r.time-previous.bestTime):race.mode==='drift'&&previous?.bestScore?(r.score-previous.bestScore):null;
   const tutorialList=race.mode==='tutorial'?`<p>${Object.entries({accelerate:'40 km/h 加速',entry:'入彎側滑',control:'連續 2 秒乾淨漂移',exit:'收束出彎',recover:'按 R 回正'}).map(([k,v])=>`${r.tutorial[k]?'✓':'○'} ${v}`).join('<br>')}</p>`:'';
   const sectorRows=(r.sectors||[]).slice(-8).map((s,i)=>{const best=previous?.sectors?.find(v=>v.sector===s.sector);return `<div class="result-sector"><span>扇區 ${s.sector||i+1}</span><span>${fmt(s.time)}${best?` / ${s.time-best.time>=0?'+':''}${(s.time-best.time).toFixed(2)}s`:''}</span></div>`;}).join('');
-  openModal(title,`<div class="result-medal">${medal}</div><div class="result-value">${race.mode==='time'?fmt(r.time):Math.floor(r.score).toLocaleString()+'<small style="font-size:15px"> 分</small>'}</div><p>${result.newBest?'新本機最佳紀錄。':improvement!==null?`與上一個最佳${race.mode==='time'?`差 ${improvement>=0?'+':''}${improvement.toFixed(2)} 秒`:`差 ${improvement>=0?'+':''}${improvement} 分`}。`:'這次路線已成為下一局的參考。'} ${r.success?'':'結果未達目標，不會覆蓋較佳紀錄。'}</p><div class="result-grid"><div>最快合法圈<strong>${r.bestLap?fmt(r.bestLap):'—'}</strong></div><div>碰撞 / 回正<strong>${r.collisions} / ${r.resets}</strong></div><div>回正罰時<strong>+${r.penalty.toFixed(0)} s</strong></div></div>${tutorialList}${sectorRows?`<details><summary style="margin-top:16px;font-size:12px;cursor:pointer">檢視最後一圈扇區</summary>${sectorRows}</details>`:''}<p>${r.collisions>0?'下次目標：彎前先鬆油煞車，減少護欄碰撞，保住出彎速度。':race.mode==='drift'?'下次目標：延長乾淨側滑至 ×4，試試內側黃色支線。':'下次目標：觀察幽靈車，在慢扇區更早準備出彎。'}</p>${medalCount()>oldMedals?`<p class="unlock">${result.ok?'新獎牌已保存 · 到塗裝工坊查看新外觀。':'本次已取得新獎牌 · 尚未保存，重新載入後可能遺失。'}</p>`:''}<p class="subtle">${esc(result.notice||'結算已保存至此瀏覽器。')}${result.ok&&race.mode==='time'&&r.success&&save.records?.[`${race.trackId}:time`]?.ghost?' 已保存的最佳合法圈可作為下次的無碰撞幽靈車。':''}</p><div class="modal-buttons"><button class="primary" data-action="retry">同配置再跑一場 ↗</button><button data-action="garage">返回車庫</button></div>`,'result');
+  openModal(title,`<div class="result-medal">${medal}</div><div class="result-value">${race.mode==='time'?fmt(r.time):Math.floor(r.score).toLocaleString()+'<small style="font-size:15px"> 分</small>'}</div><p>${result.newBest?'新本機最佳紀錄。':improvement!==null?`與上一個最佳${race.mode==='time'?`差 ${improvement>=0?'+':''}${improvement.toFixed(2)} 秒`:`差 ${improvement>=0?'+':''}${improvement} 分`}。`:'這次路線已成為下一局的參考。'} ${r.success?'':'結果未達目標，不會覆蓋較佳紀錄。'}</p><div class="result-grid"><div>最快合法圈<strong>${r.bestLap?fmt(r.bestLap):'—'}</strong></div><div>碰撞 / 回正<strong>${r.collisions} / ${r.resets}</strong></div><div>回正罰時<strong>+${r.penalty.toFixed(0)} s</strong></div></div>${tutorialList}${sectorRows?`<details><summary style="margin-top:16px;font-size:12px;cursor:pointer">檢視最後一圈扇區</summary>${sectorRows}</details>`:''}<p>${esc(resultNextStep(r))}</p>${medalCount()>oldMedals?`<p class="unlock">${result.ok?'新獎牌已保存 · 到塗裝工坊查看新外觀。':'本次已取得新獎牌 · 尚未保存，重新載入後可能遺失。'}</p>`:''}<p class="subtle">${esc(result.notice||'結算已保存至此瀏覽器。')}${result.ok&&race.mode==='time'&&r.success&&save.records?.[`${race.trackId}:time`]?.ghost?' 已保存的最佳合法圈可作為下次的無碰撞幽靈車。':''}</p><div class="modal-buttons"><button class="primary" data-action="retry">同配置再跑一場 ↗</button><button data-action="garage">返回車庫</button></div>`,'result');
   if(tour){const rewards=[...save.unlocks.colors.filter(id=>!COLORS.filter(c=>c.unlock<=oldMedals).some(c=>c.id===id)).map(id=>COLORS.find(c=>c.id===id).name),...save.unlocks.decals.filter(id=>!DECALS.filter(d=>d.unlock<=oldMedals).some(d=>d.id===id)).map(id=>DECALS.find(d=>d.id===id).name)];tourReward=medalCount()>oldMedals?`${result.ok?'新獎牌已保存':'新獎牌本次取得，尚未保存'} · ${medalCount()}/6 張挑戰卡。${rewards.length?'新外觀：'+rewards.join('、'):'外觀已全數解鎖，繼續挑戰金牌。'}`:'';if(tour.status==='complete'){const saved=saveTourBest(save,tourSummary(tour));save=saved.save;if(!saved.ok)toast(saved.notice);}saveSession(null,undefined,tour);showTourStage();}
   recordEvent('finish',{result:r});
 }
@@ -266,29 +276,29 @@ addEventListener('blur',()=>{if(phase==='running')pauseRace(true,'window-blur');
 document.addEventListener('visibilitychange',()=>{if(document.hidden){if(phase==='running')pauseRace(true,'document-hidden');else{input.clear();audio.pause();}}});
 addEventListener('resize',()=>renderer?.resize());
 addEventListener('pagehide',()=>{if(phase==='running'||phase==='paused')checkpointSession();audio.pause();});
-$('#world').addEventListener('webglcontextlost',e=>{e.preventDefault();if(phase==='result'&&$('#modal').open)contextResultModal={title:$('#modal-title').textContent,content:$('#modal-content').innerHTML,kind:modalKind};contextLost=true;input.setEnabled(false);audio.pause();pauseRace(false,'webgl-context-lost');openModal('顯示裝置暫時中斷','<p>本局已暫存。顯示裝置恢復後可繼續；也可以重新載入，在車庫繼續這場比賽。</p><div class="modal-buttons"><button id="reload-context">重新載入</button></div>','error');$('#reload-context').onclick=()=>location.reload();recordEvent('context-lost');});
+$('#world').addEventListener('webglcontextlost',e=>{e.preventDefault();if(phase==='result'&&$('#modal').open)contextResultModal={title:$('#modal-title').textContent,content:$('#modal-content').innerHTML,kind:modalKind};contextLost=true;input.setEnabled(false);audio.pause();pauseRace(false,'webgl-context-lost');openModal('顯示裝置暫時中斷',`<p>${esc(phase==='paused'?checkpointCopy(lastCheckpointResult):'顯示裝置恢復後可繼續操作。')}</p><div class="modal-buttons"><button id="reload-context">重新載入</button></div>`,'error');if(phase==='paused'&&lastCheckpointResult.kind==='failed')toast(checkpointCopy(lastCheckpointResult));$('#reload-context').onclick=()=>location.reload();recordEvent('context-lost');});
 $('#world').addEventListener('webglcontextrestored',()=>{contextLost=false;renderer.resetAutoQuality();renderer.setRace(race.track,car(),COLORS.find(c=>c.id===settings.colorId)||COLORS[0],settings.decalId||'none');timing[2]=performance.now();recordEvent('context-restored');if(phase==='paused')showPause();else if(phase==='result'&&contextResultModal){const previous=contextResultModal;contextResultModal=null;openModal(previous.title,previous.content,previous.kind);}else closeModal();});
 function tutorialChanged(){if(race.mode!=='tutorial')return false;const t=race.tutorial;return Number(t.accelerate)+Number(t.entry)*2+Number(t.control)*4+Number(t.exit)*8+Number(t.recover)*16!==lastTutorial;}
 function updateSimulation(){
       if(profileActive)readClock(timing,18);
       if(timing[10]>2){const rs=renderer.summary,gap={ms:timing[10]*1000,countdown:raceNumbers[N.countdown],elapsed:raceNumbers[N.elapsed],visibility:document.visibilityState,hasFocus:document.hasFocus(),renderer:{adapter:rs.adapter,quality:rs.quality,drawingBufferSize:rs.drawingBufferSize,resizeCount:rs.resizeCount,renderSubmitMs:rs.renderSubmitMs,renderSubmitMaxMs:rs.renderSubmitMaxMs},at:Date.now()};frameGaps.push(gap);if(frameGaps.length>60)frameGaps.shift();pauseRace(true,'frame-gap',{frameGapMs:gap.ms});toast('畫面停頓超過 2 秒，比賽已自動暫停。可降低畫質後繼續。');}
-      else{timing[22]=timing[10];const controls=input.sample();while(timing[22]>1e-9&&!race.finished){timing[19]=Math.min(.2,timing[22]);stepRaceFrom(race,controls,timing,19);timing[22]-=timing[19];}}
+      else{timing[22]=timing[10];const controls=input.controls;while(timing[22]>1e-9&&!race.finished){timing[19]=timing[22];if(timing[19]>.2)timing[19]=.2;stepRaceFrom(race,controls,timing,19);timing[22]-=timing[19];}}
       if(profileActive){readClock(timing,21);timing[13]=timing[21]-timing[18];}
       if(phase==='running'&&timing[10]>0&&raceNumbers[N.countdown]<=0){timing[0]=timing[10]*1000;frameSamples.pushFrom(timing,0);runFrames++;}
-      if(phase==='running'&&raceNumbers[N.elapsed]-lastSessionSave>=5)checkpointSession();
+      if(phase==='running'&&raceNumbers[N.elapsed]-lastSessionAttempt>=5){const checkpoint=checkpointSession();if(checkpoint.kind==='failed')toast('本場進度暫存失敗；已結算紀錄不受影響。');}
       if(race.finished){if(profileActive)readClock(timing,18);finishRace();if(profileActive){readClock(timing,21);timing[17]=timing[21]-timing[18];}}
 }
 function updatePresentation(){
     if(profileActive)readClock(timing,18);audio.update(race,phase==='running'&&raceNumbers[N.countdown]===0,raceNumbers);if(profileActive){readClock(timing,21);timing[15]=timing[21]-timing[18];}
     if(phase!=='menu'&&(hudDirty||race.lastEvent?.id!==lastRaceEvent||tutorialChanged()||timing[23]-timing[3]>=100)){if(profileActive)readClock(timing,18);updateHUD();timing[3]=timing[23];hudDirty=false;if(profileActive){readClock(timing,21);timing[16]=timing[21]-timing[18];}}
     race.preview=phase==='menu';renderContext.phase=phase;renderContext.frameSeq=frameSeq;renderContext.numbers=raceNumbers;
-    if(profileActive)readClock(timing,18);renderer.render(race,phase==='menu'||!race.ghost?null:getGhostPose(race.ghost,raceNumbers[N.ghostTime]),timing,11,renderContext);if(profileActive){readClock(timing,21);timing[14]=timing[21]-timing[18];}
+    if(profileActive)readClock(timing,18);renderer.render(race,phase==='menu'||!race.ghost?null:getGhostPoseFrom(race.ghost,raceNumbers,N.ghostTime),timing,11,renderContext);if(profileActive){readClock(timing,21);timing[14]=timing[21]-timing[18];}
 }
 function frame(now){
   timing[23]=now;
   readClock(timing,8);input.pollGamepad();if(profileActive){readClock(timing,21);timing[9]=timing[21]-timing[8];}
-  const phaseAtStart=phase;timing[10]=Math.max(0,(timing[23]-timing[2])/1000);timing[11]=Math.min(.1,timing[10]);
-  timing[12]=0;if(timing[4]===timing[4])timing[12]=Math.max(0,timing[8]-timing[4]);timing[2]=timing[23];frameSeq++;
+  const phaseAtStart=phase;timing[10]=(timing[23]-timing[2])/1000;if(timing[10]<0)timing[10]=0;timing[11]=timing[10];if(timing[11]>.1)timing[11]=.1;
+  timing[12]=0;if(timing[4]===timing[4]){timing[12]=timing[8]-timing[4];if(timing[12]<0)timing[12]=0;}timing[2]=timing[23];frameSeq++;
   timing[13]=timing[14]=timing[15]=timing[16]=timing[17]=0;
   if(renderer&&race&&!contextLost){
     if(phase==='running')updateSimulation();

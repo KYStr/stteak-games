@@ -281,16 +281,28 @@ export function validGhost(ghost,trackId,layoutId=`${trackId}:original:v1`) {
     Number.isFinite(ghost.time)&&ghost.time>0&&Array.isArray(ghost.samples)&&ghost.samples.length>1&&ghost.samples.length<=7000&&
     ghost.samples.every(p=>Array.isArray(p)&&p.length===5&&p.every(Number.isFinite)));
 }
-export function getGhostPose(ghost,time) {
-  if(!ghost||time<0||time>ghost.time)return null;
-  if(!validatedGhosts.has(ghost)){if(!validGhost(ghost,ghost.trackId,ghost.layoutId))return null;validatedGhosts.add(ghost);ghostPoses.set(ghost,{sample:{},pose:{},track:ghost.layoutId?.includes(':mirrored:')?resolveTourTrack(ghost.trackId,7):TRACKS.find(x=>x.id===ghost.trackId)});}
-  const samples=ghost.samples;let lo=0,hi=samples.length-1;
-  while(lo+1<hi){const mid=(lo+hi)>>1;if(samples[mid][0]<=time)lo=mid;else hi=mid;}
-  const a=samples[lo],b=samples[hi],t=clamp((time-a[0])/(b[0]-a[0]||1),0,1),track=ghostPoses.get(ghost).track;
-  if(!track)return null;
-  let distance=b[1]-a[1];if(distance<-track.length/2)distance+=track.length;
-  const s=a[1]+distance*t,lateral=a[2]+(b[2]-a[2])*t,yaw=a[3]+angle(b[3]-a[3])*t,p=sampleTrackInto(track,s,ghostPoses.get(ghost).sample);
-  const out=ghostPoses.get(ghost).pose;out.x=p.x+Math.cos(p.heading)*lateral;out.y=p.y;out.z=p.z-Math.sin(p.heading)*lateral;out.heading=p.heading+yaw;out.pitch=Math.atan(p.slope);out.s=s;out.lateral=lateral;out.yaw=yaw;out.speed=a[4]+(b[4]-a[4])*t;out.carId=ghost.carId;return out;
+export const GHOST_VALUE=Object.freeze({x:0,y:1,z:2,heading:3,pitch:4,s:5,lateral:6,yaw:7,speed:8});
+const ghostNumeric=new WeakMap(),ghostTime=new Float64Array(1);
+const ghostDescriptors=Object.fromEntries(Object.entries(GHOST_VALUE).map(([key,index])=>[key,{enumerable:true,get(){return ghostNumeric.get(this)[index];}}]));
+export function getGhostNumericView(pose){return ghostNumeric.get(pose);}
+export function getGhostPose(ghost,time){ghostTime[0]=typeof time==='number'?time:NaN;return getGhostPoseFrom(ghost,ghostTime,0);}
+export function getGhostPoseFrom(ghost,timeBuffer,timeIndex){
+  if(!ghost||!Number.isFinite(timeBuffer[timeIndex])||timeBuffer[timeIndex]<0||timeBuffer[timeIndex]>ghost.time)return null;
+  if(!validatedGhosts.has(ghost)){
+    if(!validGhost(ghost,ghost.trackId,ghost.layoutId))return null;
+    const numbers=new Float64Array(9),pose=Object.defineProperties({},ghostDescriptors);pose.carId=ghost.carId;
+    ghostNumeric.set(pose,numbers);ghostPoses.set(ghost,{numbers,pose,sample:new Float64Array(8),work:new Float64Array(3),track:ghost.layoutId?.includes(':mirrored:')?resolveTourTrack(ghost.trackId,7):TRACKS.find(x=>x.id===ghost.trackId)});validatedGhosts.add(ghost);
+  }
+  const record=ghostPoses.get(ghost),track=record.track;if(!track)return null;
+  const samples=ghost.samples,n=record.numbers,w=record.work,p=record.sample;let lo=0,hi=samples.length-1;
+  while(lo+1<hi){const mid=(lo+hi)>>1;if(samples[mid][0]<=timeBuffer[timeIndex])lo=mid;else hi=mid;}
+  const a=samples[lo],b=samples[hi];
+  w[0]=(timeBuffer[timeIndex]-a[0])/(b[0]-a[0]||1);if(w[0]<0)w[0]=0;else if(w[0]>1)w[0]=1;
+  w[1]=b[1]-a[1];if(w[1]<-track.length/2)w[1]+=track.length;
+  n[5]=a[1]+w[1]*w[0];n[6]=a[2]+(b[2]-a[2])*w[0];
+  w[2]=b[3]-a[3];n[7]=a[3]+Math.atan2(Math.sin(w[2]),Math.cos(w[2]))*w[0];
+  sampleTrackBufferAt(track,n,5,p);
+  n[0]=p[0]+Math.cos(p[3])*n[6];n[1]=p[1];n[2]=p[2]-Math.sin(p[3])*n[6];n[3]=p[3]+n[7];n[4]=Math.atan(p[6]);n[8]=a[4]+(b[4]-a[4])*w[0];record.pose.carId=ghost.carId;return record.pose;
 }
 
 /** Rows stay quantized while recording; only explicit save/result reads materialize decimals. */

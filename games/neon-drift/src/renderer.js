@@ -1,7 +1,7 @@
 export const RENDER_VALUE=Object.freeze({sceneUpdateMs:4,submitMs:5,gpuPollMs:15});
 import {readClock} from './clock.js';
-import {writeEulerRotation} from './transform.js';
-import {getRaceNumericView,RACE_VALUE as N} from './physics.js';
+import {writeEulerRotation,prepareVehicleMatrices,writeGhostMatrices} from './transform.js';
+import {getRaceNumericView,getGhostNumericView,GHOST_VALUE as G,RACE_VALUE as N} from './physics.js';
 import {createAutoQuality} from './quality.js';
 import {resolveTrackTheme,DISTRICT_LOD} from './presentation.js'; // 資料主題與資產配方共用契約，原場景佈局不變。
 import * as THREE from 'three';
@@ -96,7 +96,7 @@ export function createRenderer(canvas,initialOptions={}){
   const warm=new THREE.DirectionalLight(0xff7396,1.1);warm.position.set(80,45,-40);scene.add(warm);
   const world=new THREE.Group();world.name='race-environment';scene.add(world);
   const carAnchor=new THREE.Group();scene.add(carAnchor);
-  const ghostAnchor=new THREE.Group();scene.add(ghostAnchor);ghostAnchor.visible=false;
+  const ghostAnchor=new THREE.Group();ghostAnchor.matrix.elements=Float64Array.from(ghostAnchor.matrix.elements);scene.add(ghostAnchor);ghostAnchor.visible=false;
   const headlight=new THREE.SpotLight(0xa4e4ff,55,48,Math.PI*.19,.6,1.2);headlight.position.set(0,1.3,1.7);headlight.target.position.set(0,.1,20);carAnchor.add(headlight,headlight.target);
   const carLight=new THREE.PointLight(0x14ddd1,4,7,2);carLight.position.set(0,.55,0);carAnchor.add(carLight);
   if(software){headlight.visible=false;carLight.visible=false;}
@@ -295,11 +295,11 @@ export function createRenderer(canvas,initialOptions={}){
   }
   function installPlayerModel(model){
     if(carModel)carAnchor.remove(carModel);disposeObjects([carModel],true);
-    carModel=model;prepareVehicleMaterial(carModel);carModel.userData.wheels=[];carModel.traverse(o=>{if(o.name.startsWith('wheel-'))carModel.userData.wheels.push(o);});carAnchor.add(carModel);carModel.matrix.elements=Float64Array.from(carModel.matrix.elements);for(const wheel of carModel.userData.wheels)wheel.matrix.elements=Float64Array.from(wheel.matrix.elements);
+    carModel=model;prepareVehicleMaterial(carModel);carModel.userData.wheels=[];carModel.traverse(o=>{if(o.name.startsWith('wheel-'))carModel.userData.wheels.push(o);});carAnchor.add(carModel);prepareVehicleMatrices(carModel);
   }
   function installGhostModel(model){
     if(ghostModel)ghostAnchor.remove(ghostModel);disposeObjects([ghostModel],true);
-    ghostModel=model;prepareVehicleMaterial(ghostModel,true);ghostModel.userData.wheels=[];ghostModel.traverse(o=>{if(o.name.startsWith('wheel-'))ghostModel.userData.wheels.push(o);});ghostAnchor.add(ghostModel);
+    ghostModel=model;prepareVehicleMaterial(ghostModel,true);ghostModel.userData.wheels=[];ghostModel.traverse(o=>{if(o.name.startsWith('wheel-'))ghostModel.userData.wheels.push(o);});ghostAnchor.add(ghostModel);prepareVehicleMatrices(ghostModel);
   }
   function clearGhostModel(){
     ghostGeneration++;if(ghostModel)ghostAnchor.remove(ghostModel);disposeObjects([ghostModel],true);
@@ -332,18 +332,18 @@ export function createRenderer(canvas,initialOptions={}){
   }
   let numericRace=null,playerNumbers=null;
   const poseAngles=new Float64Array(9),previewNumbers=new Float64Array(Object.keys(N).length);
-  // Unit-scale player transforms write retained matrices; preview/ghosts keep
-  // their independent Object3D path. No per-frame scalar setter arguments.
+  // Running vehicles write retained matrices; the garage preview uses Object3D.
   function posePlayer(anchor,model,n){
     if(!model)return;
     anchor.matrixAutoUpdate=model.matrixAutoUpdate=false;
     const e=anchor.matrix.elements;e[12]=n[N.x];e[13]=n[N.y]+.025;e[14]=n[N.z];
     poseAngles[0]=0;poseAngles[1]=n[N.heading];poseAngles[2]=0;writeEulerRotation(e,poseAngles);
-    poseAngles[3]=-n[N.pitch];poseAngles[4]=0;poseAngles[5]=Math.max(-.075,Math.min(.075,n[N.steer]*Math.abs(n[N.speed])*-.0018));writeEulerRotation(model.matrix.elements,poseAngles,3);
+    poseAngles[3]=-n[N.pitch];poseAngles[4]=0;poseAngles[5]=n[N.steer]*Math.abs(n[N.speed])*-.0018;if(poseAngles[5]<-.075)poseAngles[5]=-.075;else if(poseAngles[5]>.075)poseAngles[5]=.075;writeEulerRotation(model.matrix.elements,poseAngles,3);
     anchor.matrixWorldNeedsUpdate=model.matrixWorldNeedsUpdate=true;
     poseAngles[6]=renderNumbers[2];poseAngles[8]=0;
-    for(let i=0;i<model.userData.wheels.length;i++){const o=model.userData.wheels[i];o.matrixAutoUpdate=false;poseAngles[7]=0;if(o.name.includes('front'))poseAngles[7]=-Math.max(-1,Math.min(1,n[N.steer]))*.38;writeEulerRotation(o.matrix.elements,poseAngles,6);o.matrixWorldNeedsUpdate=true;}
+    for(let i=0;i<model.userData.wheels.length;i++){const o=model.userData.wheels[i];o.matrixAutoUpdate=false;poseAngles[7]=0;if(model.userData.frontWheels[i]){poseAngles[7]=n[N.steer];if(poseAngles[7]<-1)poseAngles[7]=-1;else if(poseAngles[7]>1)poseAngles[7]=1;poseAngles[7]*=-.38;}writeEulerRotation(o.matrix.elements,poseAngles,6);o.matrixWorldNeedsUpdate=true;}
   }
+  function poseGhostFrom(anchor,model,numericPose){writeGhostMatrices(anchor,model,numericPose,renderNumbers,3,poseAngles);}
   function poseModel(anchor,model,pose,dt,isGhost=false){if(!pose||!model)return;anchor.matrixAutoUpdate=model.matrixAutoUpdate=true;for(const o of model.userData.wheels)o.matrixAutoUpdate=true;anchor.position.set(pose.x||0,(pose.y||0)+.025,pose.z||0);anchor.rotation.y=pose.heading||0;model.rotation.x=-(pose.pitch||0);model.rotation.z=isGhost?0:clamp((pose.steer||0)*Math.abs(pose.speed||0)*-.0018,-.075,.075);for(const o of model.userData.wheels){o.rotation.x=isGhost?renderNumbers[3]:renderNumbers[2];if(o.name.includes('front'))o.rotation.y=-clamp(pose.steer||0,-1,1)*.38;}}
   function updateLod(){
     const multiplier=autoQuality.tier?.75:1;
@@ -380,7 +380,7 @@ export function createRenderer(canvas,initialOptions={}){
     renderNumbers[16]=Math.abs(n[N.speed]);
     renderNumbers[2]-=(n[N.speed])*renderNumbers[7]/.35;contactShadow.matrixAutoUpdate=false;poseAngles[0]=-n[N.pitch];poseAngles[1]=poseAngles[2]=0;writeEulerRotation(contactShadow.matrix.elements,poseAngles);contactShadow.matrixWorldNeedsUpdate=true;
     if(preview)poseModel(carAnchor,carModel,state,renderNumbers[7]);else posePlayer(carAnchor,carModel,n);ghostAnchor.visible=!!ghostPose&&options.ghost!==false&&ensureGhostModel(ghostPose);
-    if(ghostAnchor.visible){renderNumbers[3]-=(ghostPose.speed||0)*renderNumbers[7]/.35;poseModel(ghostAnchor,ghostModel,ghostPose,renderNumbers[7],true);}
+    if(ghostAnchor.visible){const g=getGhostNumericView(ghostPose);renderNumbers[3]-=g[G.speed]*renderNumbers[7]/.35;poseGhostFrom(ghostAnchor,ghostModel,g);}
     aheadSample[T.s]=n[N.s]+15+renderNumbers[16]*.17;behindSample[T.s]=n[N.s]-12;centerSample[T.s]=n[N.s];const pAhead=sampleTrackBufferAt(track,aheadSample,T.s,aheadSample),pBehind=sampleTrackBufferAt(track,behindSample,T.s,behindSample);sampleTrackBufferAt(track,centerSample,T.s,centerSample);
     renderNumbers[17]=centerSample[T.heading]+n[N.velocityYaw];
     // Route-height clamping and generous scenery exclusion keep the chase camera above ramps and clear of buildings.

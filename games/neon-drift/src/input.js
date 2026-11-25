@@ -25,15 +25,24 @@ export function createInput({onPause,onReset,onGesture,onChange=()=>{}}){
   function sample(){
     previousValues[0]=values[0];previousValues[1]=values[1];previousValues[2]=values[2];const oldHandbrake=controls.handbrake;
     const left=keys.has('KeyA')||keys.has('ArrowLeft')||counts.left>0,right=keys.has('KeyD')||keys.has('ArrowRight')||counts.right>0;
-    sampleAxes[1]=sampleAxes[2]=0;
-    if(pad){const throttle=pad.buttons[7]?.value,brake=pad.buttons[6]?.value;if(typeof throttle==='number'&&throttle===throttle&&throttle!==Infinity&&throttle!==-Infinity)sampleAxes[1]=throttle;if(typeof brake==='number'&&brake===brake&&brake!==Infinity&&brake!==-Infinity)sampleAxes[2]=brake;}
-    values[0]=values[1]=0;
-    if(enabled){values[0]=Math.max(keys.has('KeyW')||keys.has('ArrowUp')||counts.throttle>0||(touch&&autoThrottle)?1:0,sampleAxes[1]);values[1]=Math.max(keys.has('KeyS')||keys.has('ArrowDown')||counts.brake>0?1:0,sampleAxes[2]);}
-    const axis=pad?.axes[0];sampleAxes[0]=0;if(typeof axis==='number'&&axis===axis&&axis!==Infinity&&axis!==-Infinity)sampleAxes[0]=axis;
-    if(!enabled)values[2]=0;else if(left||right)values[2]=Number(right)-Number(left);else if(Math.abs(sampleAxes[0])<.14)values[2]=0;else values[2]=Math.sign(sampleAxes[0])*Math.min(1,(Math.abs(sampleAxes[0])-.14)/.86);
+    // Reject non-number device properties before typed-array coercion.
+    sampleAxes[0]=typeof pad?.axes[0]==='number'?pad.axes[0]:0;
+    sampleAxes[1]=typeof pad?.buttons[7]?.value==='number'?pad.buttons[7].value:0;
+    sampleAxes[2]=typeof pad?.buttons[6]?.value==='number'?pad.buttons[6].value:0;
+    for(let i=0;i<3;i++)if(!Number.isFinite(sampleAxes[i]))sampleAxes[i]=0;
+    values[0]=values[1]=values[2]=0;
+    if(enabled){
+      if(keys.has('KeyW')||keys.has('ArrowUp')||counts.throttle>0||(touch&&autoThrottle))values[0]=1;
+      if(sampleAxes[1]>values[0])values[0]=sampleAxes[1];
+      if(keys.has('KeyS')||keys.has('ArrowDown')||counts.brake>0)values[1]=1;
+      if(sampleAxes[2]>values[1])values[1]=sampleAxes[2];
+      if(left||right)values[2]=Number(right)-Number(left);
+      else if(sampleAxes[0]<-.14){values[2]=(sampleAxes[0]+.14)/.86;if(values[2]<-1)values[2]=-1;}
+      else if(sampleAxes[0]>.14){values[2]=(sampleAxes[0]-.14)/.86;if(values[2]>1)values[2]=1;}
+    }
     controls.handbrake=enabled&&(keys.has('Space')||counts.handbrake>0||!!pad?.buttons[0]?.pressed);
     if(previousValues[0]!==values[0]||previousValues[1]!==values[1]||previousValues[2]!==values[2]||oldHandbrake!==controls.handbrake)onChange(controls);
     return controls;
   }
-  return {clear,pollGamepad,setEnabled(value){enabled=value;if(!value)clear();},setOptions(o){autoThrottle=o.autoThrottle;touch=o.touch??touch;document.body.classList.toggle('touch',touch);document.querySelector('#touch-throttle').hidden=autoThrottle;},get touch(){return touch;},sample,dispose(){clear();for(const remove of listeners)remove();}};
+  return {get controls(){return controls;},clear,pollGamepad,setEnabled(value){enabled=value;if(!value)clear();},setOptions(o){autoThrottle=o.autoThrottle;touch=o.touch??touch;document.body.classList.toggle('touch',touch);document.querySelector('#touch-throttle').hidden=autoThrottle;},get touch(){return touch;},sample,dispose(){clear();for(const remove of listeners)remove();}};
 }
