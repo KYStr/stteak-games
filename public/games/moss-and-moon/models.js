@@ -1935,27 +1935,6 @@ export function createDiscovery(id = "dew") {
   );
 }
 
-/** Optional batching for distant/repeated static objects. All transforms are world
- * matrices. Each batch shares one geometry/material and costs one draw call. */
-export function createPlantInstances(id, stage, transforms) {
-  const sample = createPlant(id, stage),
-    base = sample.children[0],
-    mesh = new THREE.InstancedMesh(
-      base.geometry,
-      base.material,
-      transforms.length,
-    );
-  transforms.forEach((matrix, i) => mesh.setMatrixAt(i, matrix));
-  mesh.instanceMatrix.needsUpdate = true;
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  mesh.userData = {
-    assetId: sample.userData.assetId,
-    instanceCount: transforms.length,
-  };
-  mesh.computeBoundingSphere();
-  return mesh;
-}
 export function getModelStats(object) {
   let triangles = 0,
     meshes = 0,
@@ -1992,15 +1971,6 @@ export function getModelStats(object) {
     })),
   };
 }
-export function disposeModelCache() {
-  for (const g of geometryCache.values()) g.dispose();
-  for (const g of modelCache.values()) g.dispose();
-  solidMaterial.dispose();
-  glowMaterial.dispose();
-  geometryCache.clear();
-  modelCache.clear();
-}
-
 // Quality variants own their colors and material; authored high-quality assets stay intact.
 const lightweightCache = new WeakMap();
 export function lightweightVariant(geometry, material) {

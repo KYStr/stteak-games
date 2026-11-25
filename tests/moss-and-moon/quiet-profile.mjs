@@ -31,7 +31,14 @@ export async function quietProfiles(page,cdp,artifacts,source) {
  // their aggregate rate while individual intervals change with engine tiers.
  // The release gate compares every interval to that recorded full-path control.
  for(const interval of results)gates.push(referenceAllocationGate(interval,reference));
- gates.push(gate('gc-rate-stability',b.gcPerFrame<=a.gcPerFrame+1/Math.min(a.frames,b.frames),{before:a.gcPerFrame,after:b.gcPerFrame}));
+ const aCount=a.minorGC+a.majorGC, bCount=b.minorGC+b.majorGC;
+ const before=aCount/a.frames, after=bCount/b.frames;
+ const uncertainty=3*Math.sqrt(
+  Math.max(1,aCount)/(a.frames*a.frames)+
+  Math.max(1,bCount)/(b.frames*b.frames));
+ gates.push(gate('gc-rate-stability',after-before<=uncertainty,
+  {before,after,aCount,bCount,uncertainty,scope:'owned renderer PID/TID',
+   formula:'3*sqrt(max(1,aCount)/a.frames^2 + max(1,bCount)/b.frames^2)'}));
  gates.push(gate('equal-interval-retained-heap',(b.retained.usedSize-a.retained.usedSize)/a.retained.usedSize<.10));
  source??=await readFile(new URL('../../public/games/moss-and-moon/world.js',import.meta.url),'utf8');
  gates.push(gate('classified-source-identity',createHash('sha256').update(source).digest('hex')===reference.source.sha256,

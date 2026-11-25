@@ -1,5 +1,5 @@
 // Diagnostic response variants only. This entry point never modifies shipped modules.
-import {chromium,executablePath} from './browser.mjs';
+import {openBrowser} from './browser.mjs';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
@@ -35,7 +35,7 @@ for(const name of names){
 }
 let browser,server;const report={diagnosticOnly:true,fixture:process.env.MOSS_FIXTURE||'/workspace/stteak8/work/moss-and-moon/rounds/r2/qa-stress/fixture.json',variants:[]};
 try {
- server=await ensureServer();browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ server=await ensureServer();browser=await openBrowser({args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  report.browserVersion=browser.version();
  for(const variant of variants){
   const context=await browser.newContext({viewport:{width:1280,height:720},deviceScaleFactor:3});const page=await context.newPage();
@@ -43,7 +43,7 @@ try {
   page.on('pageerror',e=>result.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')result.errors.push(m.text());});page.on('requestfailed',r=>result.failed.push(r.url()));
   try {
    await page.route('**/world.js',route=>route.fulfill({contentType:'text/javascript',body:variant.source}));
-   await page.goto(base);await page.locator('#new-mode').selectOption('free');await page.locator('#start').click();await page.keyboard.press('Escape');
+   assert.equal((await page.goto(base)).status(),200,'game response is HTTP 200');await page.locator('#new-mode').selectOption('free');await page.locator('#start').click();await page.keyboard.press('Escape');
    await page.locator('[data-open="settings"]').click();await page.locator('#import-file').setInputFiles(report.fixture);await page.waitForFunction(()=>window.mossDiagnostics().day===31);await page.locator('[data-resume]').click();
    // Same fixed camera as the failed profile. Low locks the same .75 lightweight
    // framebuffer: omitting rendering otherwise makes auto quality increase.

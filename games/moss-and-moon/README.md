@@ -64,3 +64,9 @@ All successful actions save atomically with a checksum and previous valid snapsh
 ## Original assets and notices
 
 Procedural models and PCM music/SFX are original. Editable kits/manifests/provenance remain in `assets/games/moss-and-moon/`. Journey's original procedural beacons/shade use pooled torus/octahedron/cone geometry authored in `world.js`; encounter source is `campaign-content.js`/`campaign.js`. No external assets were added. Three.js's MIT notice remains in `public/games/moss-and-moon/vendor/THREE-LICENSE.txt`. Historical handoff screenshots are not claimed as current verification evidence.
+
+Remote PC testing: set `MOSS_CDP_URL=http://127.0.0.1:9222` and
+`MOSS_BASE_URL=http://127.0.0.1:8122/games/moss-and-moon/`.
+Tests connect to shared Chrome, close only their own contexts, and disconnect;
+no local executable or HTTP server is started. `MOSS_ARTIFACTS` selects output.
+Without remote variables the usual local launch/server fallback remains available.

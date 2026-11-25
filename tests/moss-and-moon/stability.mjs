@@ -1,6 +1,6 @@
 import {installGeometryTracker,residencyDelta} from './geometry-tracker.mjs';
 import {activate,settledTravel} from './interactions.mjs';
-import {chromium,executablePath} from './browser.mjs';
+import {openBrowser} from './browser.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, access, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -22,7 +22,7 @@ report.harnessSha256=createHash('sha256').update(harnessSource).digest('hex');
 await writeFile(artifacts+'/stability-source.mjs',harnessSource);
 try {
   server = await ensureServer();
-  browser = await chromium.launch({executablePath,args:[
+  browser = await openBrowser({args:[
     '--use-angle=swiftshader','--enable-unsafe-swiftshader',
   ]});
   const page = await browser.newPage({viewport:{width:1280,height:720}});
@@ -52,7 +52,7 @@ try {
   page.on('requestfailed',r=>failed.push(r.url()+': '+r.failure()?.errorText));
   page.on('response',r=>{if(r.status()>=400) failed.push(r.status()+' '+r.url());});
   await installGeometryTracker(page);
-  await page.goto(base);
+  assert.equal((await page.goto(base)).status(),200,'game response is HTTP 200');
   await page.locator('#start').click();
   await page.keyboard.press('Escape');
   await page.locator('.hud [data-open="settings"]').click();

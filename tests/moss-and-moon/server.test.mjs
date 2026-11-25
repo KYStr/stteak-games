@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 const modulePath = new URL('./server.mjs',import.meta.url).href;
 const probe = value => spawnSync(process.execPath,['--input-type=module','-e',
   `const {port,base}=await import(${JSON.stringify(modulePath)}); console.log(JSON.stringify({port,base}));`],
-  {encoding:'utf8',env:{...process.env,MOSS_PORT:value}});
+  {encoding:'utf8',env:{...process.env,MOSS_PORT:value,MOSS_BASE_URL:''}});
 test('Moss browser harness rejects invalid explicit ports before startup',()=>{
   for(const value of ['', '0','65536','-1','3.5',' 8104','abc']) {
     const result=probe(value);

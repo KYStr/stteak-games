@@ -1,11 +1,10 @@
 // Performance fixture and routed controls never count as earned gameplay.
 import {quietProfiles} from './quiet-profile.mjs';
-import {chromium,executablePath} from './browser.mjs';
+import {openBrowser} from './browser.mjs';
 import {mkdir,writeFile,readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {performance} from 'node:perf_hooks';
 import {base,ensureServer} from './server.mjs';
 import {measureMovement} from './performance.mjs';
 import {resourceGates,gate} from './allocation-gates.mjs';
@@ -29,7 +28,7 @@ await writeFile(artifacts+'/source-manifest.json',JSON.stringify(manifest,null,2
 let browser,server;const gates=[],report={errors:[],failed:[],views:[],referenceOnly:true,fixture,control:negative?'negative':'unchanged',source:manifest};
 const add=(name,pass,details)=>gates.push(gate(name,pass,details));
 try {
- server=await ensureServer();browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ server=await ensureServer();browser=await openBrowser({args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  report.browserVersion=browser.version();
  const page=await browser.newPage({viewport:{width:1280,height:720},deviceScaleFactor:3});page.setDefaultTimeout(90000);
  page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});page.on('requestfailed',r=>report.failed.push(r.url()));
@@ -40,13 +39,27 @@ try {
  await cdp.send('HeapProfiler.startSampling',{samplingInterval:512,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true});
  report.movement=await measureMovement(page,18000);
  const {profile}=await cdp.send('HeapProfiler.stopSampling');await writeFile(artifacts+'/allocation.json',JSON.stringify(profile));
- await page.locator('[data-open="settings"]').click();await page.locator('[data-setting="quality"]').selectOption('low');await page.locator('[data-setting="quality"]').selectOption('auto');await page.locator('[data-resume]').click();
- report.fixedBefore=await page.evaluate(()=>window.mossDiagnostics());
- await cdp.send('HeapProfiler.startSampling',{samplingInterval:512,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true});
- await page.locator('#world').focus();await page.keyboard.down('d');const adaptStart=performance.now();
- while((await page.evaluate(()=>window.mossDiagnostics({summary:true}).world.renderScale))>.7501&&performance.now()-adaptStart<90000)await page.waitForTimeout(1000);
- await page.keyboard.up('d');report.fixedAfter=await page.evaluate(()=>window.mossDiagnostics());
- const {profile:fixedProfile}=await cdp.send('HeapProfiler.stopSampling');await writeFile(artifacts+'/allocation-fixed.json',JSON.stringify(fixedProfile));
+ // Deliberately slow cadence exercises fallback; these frames are not normal-device evidence.
+ let fixedProfile;
+ await page.evaluate(()=>{const request=window.requestAnimationFrame;window.__qaOriginalRAF=request;
+  window.requestAnimationFrame=fn=>request.call(window,()=>setTimeout(()=>fn(performance.now()),50));});
+ try {
+  await page.locator('[data-open="settings"]').click();await page.locator('[data-setting="quality"]').selectOption('low');await page.locator('[data-setting="quality"]').selectOption('auto');await page.locator('[data-resume]').click();
+  report.fixedBefore=await page.evaluate(()=>window.mossDiagnostics());
+  await cdp.send('HeapProfiler.startSampling',{samplingInterval:512,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true});
+  await page.locator('#world').focus();await page.keyboard.down('d');
+  await page.waitForFunction(()=>window.mossDiagnostics({summary:true}).world.renderScale<=.7501,{}, {timeout:40000});
+  report.fixedAfter=await page.evaluate(()=>window.mossDiagnostics());
+ } finally {
+  try {
+   await page.keyboard.up('d');
+   ({profile:fixedProfile}=await cdp.send('HeapProfiler.stopSampling'));
+  } finally {
+   await page.evaluate(()=>{window.requestAnimationFrame=window.__qaOriginalRAF;delete window.__qaOriginalRAF;});
+  }
+ }
+ report.adaptiveMethod='50 ms RAF scheduling delay; real timestamps; unchanged quality thresholds; excluded from normal-device performance';
+ await writeFile(artifacts+'/allocation-fixed.json',JSON.stringify(fixedProfile));
  add('framebuffer-static-stage',report.fixedBefore.world.staticStageRebuilds===report.fixedAfter.world.staticStageRebuilds);
  add('framebuffer-auto-adaptation',report.fixedAfter.world.renderScale<=.7501);
  report.fixedAllocation=[];

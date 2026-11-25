@@ -38,7 +38,6 @@ export function createCampaign(seed=12345,difficulty='standard') {
     resources:{moss:2,plants:2},carried:0,pattern:0,eventHash:2166136261,events:0,reason:'',resultRecorded:false};
   prepareStage(c); return c;
 }
-export function stageGoal(c) {return STAGES[c.stage];}
 function finish(c,status,reason='') {
   if(c.status!=='playing')return;
   c.status=status; c.reason=reason;

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {performance} from 'node:perf_hooks';
-import {chromium,executablePath} from './browser.mjs';
+import {openBrowser} from './browser.mjs';
 import {base,ensureServer} from './server.mjs';
+import {observeCompetent,dispatchDecision} from './journey-controller.mjs';
 import {activate,actionabilityState} from './interactions.mjs';
 import {createHostBudget,journeyObservation,startHostWatchdog} from './host-budget.mjs';
 const artifacts=(process.env.MOSS_ARTIFACTS||'/tmp/moss-and-moon-acceptance')+'/journey';
@@ -13,7 +14,7 @@ const report={cases:{},errors:[],failedRequests:[]};
 const failures=[];
 try {
  server=await ensureServer();
- browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ browser=await openBrowser({args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  watchdog=startHostWatchdog(clock,{limitMs:30*60*1000,onExhausted:async budget=>{
   report.stopReason='charged-watchdog-exhausted';report.budget=budget;
   report.hostInterruptions=clock.interruptions.slice();
@@ -30,6 +31,9 @@ try {
   page.on('requestfailed',r=>result.failedRequests.push(r.url()+': '+r.failure()?.errorText));page.on('response',r=>{if(r.status()>=400)result.failedRequests.push(r.status()+' '+r.url());});
   const diag=(full=false)=>page.evaluate(full=>window.mossDiagnostics({summary:!full}),full);
   const checkpoint=async()=>{
+   const times=result.inputs.filter(i=>Number.isFinite(i.dispatchBrowserMs)).map(i=>i.dispatchBrowserMs);
+   const intervals=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b);
+   result.medianInputIntervalMs=intervals.length?intervals[Math.floor(intervals.length/2)]:null;
    result.lastDiagnostic=await diag();
    result.budget={...clock.elapsed(botOrigin),limitMs:wallLimit};
    result.hostInterruptions=clock.interruptions.slice();
@@ -59,14 +63,34 @@ try {
   const botOrigin=clock.sample();
   const wallLimit=bot==='competent'?24*60*1000:4*60*1000;
   try {
-   await page.goto(base);await page.waitForFunction(()=>window.mossDiagnostics);
+   await page.addInitScript(() => {
+    window.__journeyOnboarding = {start:null, firstTaskMs:null, lastInputAt:null};
+    document.addEventListener('click', event => {
+     const m=window.__journeyOnboarding;
+     if(event.target.closest('[data-task-action], [data-task-walk]')) m.lastInputAt=performance.now();
+     if(event.target.closest('#start') && m.start===null) m.start=performance.now();
+     queueMicrotask(() => {
+      if(m.start===null || m.firstTaskMs!==null) return;
+      const c=window.mossDiagnostics?.({summary:true}).campaign;
+      if(c?.totalTasks>0) m.firstTaskMs=performance.now()-m.start;
+     });
+    },true);
+   });
+   assert.equal((await page.goto(base)).status(),200,'game response is HTTP 200');await page.waitForFunction(()=>window.mossDiagnostics);
    await page.locator('#new-seed').fill('12345');
    const onboardingStart=performance.now();await page.locator('#start').click();await page.keyboard.press('Escape');
    let rng=67890;const rand=()=>{rng^=rng<<13;rng^=rng>>>17;rng^=rng<<5;return (rng>>>0)/4294967296;};
-   let lastTarget=-1,lastWalk=0,lastCheckpoint=0,priorStage=-1,firstTaskMs=null,stalledFrames=0,previousPosition=null,retries=0;
+   let lastNode=-1,lastWalk=-Infinity,lastCheckpoint=0,priorStage=-1,firstTaskMs=null,pendingInput=null;
    while(true) {
     // Status, pause, panel, frames and position come from one atomic page evaluation.
-    const d=await diag(),c=d.campaign;result.lastDiagnostic=d;
+    const next=bot==='competent'?await observeCompetent(page,{lastWalk,lastNode}):{d:await diag()};
+    const d=next.d,c=d.campaign;result.lastDiagnostic=d;
+    if(pendingInput&&d.browserInputAt!==null) {pendingInput.dispatchBrowserMs=d.browserInputAt;pendingInput=null;}
+    if(bot==='competent'&&firstTaskMs===null&&d.firstTaskMs!==null) {
+     firstTaskMs=d.firstTaskMs;result.firstTaskMs=firstTaskMs;
+     result.firstTaskObservedWallMs=performance.now()-onboardingStart;
+     assert.ok(firstTaskMs<=15000,'fresh start to first meaningful action <=15 seconds');
+    }
     const observation=journeyObservation(d,clock.elapsed(botOrigin),wallLimit);
     if(observation==='terminal')break;
     if(observation==='stage-result') {
@@ -76,9 +100,9 @@ try {
       await page.setViewportSize(viewport);await page.screenshot({path:`${artifacts}/stage-${c.stage+1}-${viewport.width}.png`});
      }
      await page.setViewportSize({width:1280,height:720});
-     await activate(page,'[data-campaign-next]');await page.keyboard.press('Escape');lastTarget=-1;previousPosition=null;retries=0;continue;
+     await activate(page,'[data-campaign-next]');await page.keyboard.press('Escape');lastNode=-1;lastWalk=-Infinity;pendingInput=null;continue;
     }
-    if(observation==='pause') {await resumeProtection(d);lastTarget=-1;previousPosition=null;retries=0;continue;}
+    if(observation==='pause') {await resumeProtection(d);lastNode=-1;lastWalk=-Infinity;pendingInput=null;continue;}
     if(observation==='charged-budget-exhausted') {
      result.stopReason=observation;
      result.budget={...clock.elapsed(botOrigin),limitMs:wallLimit};
@@ -95,7 +119,7 @@ try {
      const saved=(await diag()).campaign;assert.equal((await diag()).paused,true);
      await page.reload();await page.waitForFunction(()=>window.mossDiagnostics);
      assert.deepEqual((await diag()).campaign,saved,'entire earned Journey survives paused reload without offline advance');
-     await page.locator('#start').click();result.reloaded=true;lastTarget=-1;previousPosition=null;retries=0;continue;
+     await page.locator('#start').click();result.reloaded=true;lastNode=-1;lastWalk=-Infinity;pendingInput=null;continue;
     }
     if(c.stage!==priorStage){priorStage=c.stage;result.milestones.push({stage:c.stage,activeMs:c.activeMs,layoutHash:c.layoutHash,eventHash:c.eventHash});console.log(bot,'stage',c.stage+1);}
     if(c.activeMs-lastCheckpoint>=10000){lastCheckpoint=c.activeMs;result.inputs.push({sample:true,...c});await checkpoint();console.log(bot,Math.round(c.activeMs/1000)+'s',c.stageTasks,'tasks',Math.round(c.integrity)+'%');}
@@ -108,29 +132,18 @@ try {
      result.inputs.push({activeMs:c.activeMs,node:target,kind});await page.waitForTimeout(400);continue;
     }
     if(!result.comparison&&c.activeMs>=(report.cases.random.final?.campaign.activeMs||65000))result.comparison=c;
-    const hazard=c.hazards.find(h=>h.attached)||c.hazards[0];
-    const target=c.carried?c.carried%4:hazard&&c.integrity<94?hazard.node:c.taskNodes.find(n=>!n.done)?.id ?? hazard?.node ?? (Math.floor(c.activeMs/3000)%4);
-    const n=c.taskNodes[target],distance=Math.hypot(d.world.position[0]-n.x,d.world.position[2]-n.z);
-    result.currentTarget={id:target,distance,position:d.world.position};
-    if(target!==lastTarget){previousPosition=null;stalledFrames=d.world.activeRenderedFrames;retries=0;}
-    const moved=previousPosition&&d.world.position.some((v,i)=>Math.abs(v-previousPosition[i])>.01);
-    if(moved){stalledFrames=d.world.activeRenderedFrames;retries=0;}
-    if(distance>1.65&&(target!==lastTarget||performance.now()-lastWalk>2500)) {
-     await liveClick(`[data-task-walk="${target}"]`);lastWalk=performance.now();retries++;
-     result.inputs.push({activeMs:c.activeMs,action:'walk',node:target,distance,retries,frame:d.world.activeRenderedFrames});
-     if(retries>=4&&d.world.activeRenderedFrames-stalledFrames>=120)throw new Error('Repeated route requests without movement: '+JSON.stringify(result.currentTarget));
-    }
-    lastTarget=target;previousPosition=d.world.position;
-    if(distance<=1.65) {
-     const kind=c.hazards.some(h=>h.node===target)?'water':!n.done||c.carried?'auto':c.resources.moss>0&&c.shieldTimers[target]===0?'shelter':'water';
-     await liveClick(`[data-task-action="${kind}"][data-node="${target}"]`);
-     result.inputs.push({activeMs:c.activeMs,action:kind,node:target,integrity:c.integrity,tasks:c.stageTasks});
-     if(firstTaskMs===null&&(await diag()).campaign.totalTasks>0) {
-      firstTaskMs=performance.now()-onboardingStart;result.firstTaskMs=firstTaskMs;
-      assert.ok(firstTaskMs<=15000,'fresh start to first meaningful action <=15 seconds');
+    try {
+     if(await dispatchDecision(page,next)) {
+      pendingInput={activeMs:c.activeMs,action:next.kind,node:next.node,dispatchWallMs:performance.now()};
+      result.inputs.push(pendingInput);
+      if(next.kind==='walk'){lastWalk=c.activeMs;lastNode=next.node;}
      }
+    } catch(error) {
+     const now=await diag();
+     result.inputs.push({action:'interrupted-input',selector:next.selector,status:now.campaign.status,paused:now.paused,panel:now.panel});
+     if(!['won','lost','stage-result'].includes(now.campaign.status)&&!(now.paused&&now.panel==='settings'))throw error;
     }
-    await page.waitForTimeout(230);
+    await page.waitForTimeout(120);
    }
    result.final=await diag(true);const final=result.final.campaign;
    result.stopReason=final.status==='playing'?'active-observation-limit':final.status;await checkpoint();

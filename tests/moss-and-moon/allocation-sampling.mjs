@@ -1,4 +1,5 @@
 import {writeFile} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 export const samplingOptions={samplingInterval:512,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true};
 // Sampling and tracing stay in CDP. No page polling within the measured interval.
@@ -9,9 +10,11 @@ export async function sampleQuietInterval(page,cdp,artifacts,interval) {
  const heapBefore=await cdp.send('Runtime.getHeapUsage');
  const trace=[];const collect=event=>trace.push(...event.value);
  cdp.on('Tracing.dataCollected',collect);
+ const markerName='__chunk_c_owned_renderer__'+randomUUID();
  let profile,elapsedMs;
  try {
-  await cdp.send('Tracing.start',{categories:'v8,devtools.timeline,disabled-by-default-v8.gc',transferMode:'ReportEvents'});
+  await cdp.send('Tracing.start',{categories:'v8,devtools.timeline,disabled-by-default-v8.gc,blink.user_timing',transferMode:'ReportEvents'});
+  await page.evaluate(name=>performance.mark(name),markerName);
   await cdp.send('HeapProfiler.startSampling',samplingOptions);
   const start=performance.now();await page.waitForTimeout(30000);
   ({profile}=await cdp.send('HeapProfiler.stopSampling'));elapsedMs=performance.now()-start;
@@ -38,10 +41,12 @@ export async function sampleQuietInterval(page,cdp,artifacts,interval) {
  const app=allocations.filter(r=>r.frame.url.includes('/moss-and-moon/')&&!r.frame.url.includes('/vendor/'));
  const directFrame=app.filter(r=>directIds.has(r.nodeId));
  const directSamples=profile.samples.filter(s=>directIds.has(s.nodeId));
- const minorGC=trace.filter(e=>e.name==='MinorGC'&&['X','B'].includes(e.ph)).length;
- const majorGC=trace.filter(e=>e.name==='MajorGC'&&['X','B'].includes(e.ph)).length;
- const gcEventNames={};for(const e of trace)if(/GC/.test(e.name))gcEventNames[e.name]=(gcEventNames[e.name]||0)+1;
- const result={interval,elapsedMs,frames,before,after,heapBefore,heapEnd,retained,allocations,app,directFrame,
+ const marker=trace.find(e=>e.name===markerName);if(!marker)throw Error('Missing owned renderer trace marker');
+ const ownedTrace=trace.filter(e=>e.pid===marker.pid&&e.tid===marker.tid);
+ const minorGC=ownedTrace.filter(e=>e.name==='MinorGC'&&['X','B'].includes(e.ph)).length;
+ const majorGC=ownedTrace.filter(e=>e.name==='MajorGC'&&['X','B'].includes(e.ph)).length;
+ const gcEventNames={};for(const e of ownedTrace)if(/GC/.test(e.name))gcEventNames[e.name]=(gcEventNames[e.name]||0)+1;
+ const result={traceScope:{pid:marker.pid,tid:marker.tid,marker:marker.name,totalEvents:trace.length,ownedEvents:ownedTrace.length},interval,elapsedMs,frames,before,after,heapBefore,heapEnd,retained,allocations,app,directFrame,
   sampledAppBytes:total(app),frameBytesPerFrame:total(directFrame)/frames,
   directSampleCount:directSamples.length,directSampleSquaredBytes:directSamples.reduce((n,s)=>n+s.size*s.size,0),
   // Standard error of the compound Poisson sample sum, normalized by actual frames.

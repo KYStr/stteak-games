@@ -9,7 +9,7 @@ import {
   DISCOVERIES,
   PUZZLES,
 } from "../../public/games/moss-and-moon/content.js";
-import {chromium,executablePath} from './browser.mjs';
+import {openBrowser} from './browser.mjs';
 import { base, ensureServer } from "./server.mjs";
 const artifacts = process.env.MOSS_ARTIFACTS || "/tmp/moss-and-moon-acceptance";
 await mkdir(artifacts, { recursive: true });
@@ -19,8 +19,7 @@ const errors = [],
   report = {};
 try {
   server = await ensureServer();
-  browser = await chromium.launch({
-    executablePath,
+  browser = await openBrowser({
     args: [
       "--use-angle=swiftshader",
       "--enable-unsafe-swiftshader",
@@ -143,7 +142,7 @@ try {
     await use(index);
     await p.locator("[data-confirm-place]").click();
   };
-  await p.goto(base);
+  assert.equal((await p.goto(base)).status(),200,'game response is HTTP 200');
   await p.waitForFunction(() => !!window.mossDiagnostics);
   assert.equal((await diagnostic()).audio.state, "locked");
   await p.screenshot({ path: artifacts + "/welcome-1280.png" });
@@ -333,12 +332,23 @@ try {
   await p.locator('[data-resume]').click();
   const beforeHistory = await snapshot();
   await p.goto(new URL('__qa-away.html',base).href);
-  await p.goBack();
-  await p.waitForFunction(()=>!!window.mossDiagnostics);
+  await p.goBack({waitUntil:'commit'});
+  await p.waitForURL(base, {waitUntil:'commit'});
+  await p.waitForFunction(() => document.readyState==='complete' &&
+    typeof window.mossDiagnostics==='function');
   report.history = await p.evaluate(()=>({pageshows:window.__pageShows,navigation:performance.getEntriesByType('navigation').map(n=>n.type)}));
   if (!(await diagnostic()).started) { if(await p.locator('#new-game-options').isVisible()) await p.locator('#new-mode').selectOption('free'); await p.locator('#start').click(); }
   else if ((await diagnostic()).paused) await p.locator('[data-resume]').click();
   assert.deepEqual(await snapshot(),beforeHistory);
+  await p.waitForFunction(()=>window.mossDiagnostics().audio.state==='running');
+  await p.locator('#world').focus();
+  const beforeMove=(await diagnostic()).world.position;
+  await p.keyboard.down('d');
+  try {
+    await p.waitForFunction(before => window.mossDiagnostics().world.position
+      .some((v,i)=>Math.abs(v-before[i])>.05), beforeMove, {timeout:5000});
+  } finally { await p.keyboard.up('d'); }
+  assert.equal((await diagnostic()).world.heldKeyCount,0);
   report.regressions = 'paused selection/cancel/confirm/unpaused placement; audio canvas/WASD/tool + 20 recoveries; modal transitions/60 Tabs; canvas plant/water; movement/key release/Q/R; synthetic visibility; real history';
   console.log('PASS round 2 interaction regressions');
   // Explore every area, record all discoveries and solve all three puzzles through the actual UI.

@@ -2,12 +2,12 @@ import {activate,settledTravel,movementProbe} from './interactions.mjs';
 import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-import {chromium,executablePath} from './browser.mjs';
+import {openBrowser} from './browser.mjs';
 import {base,ensureServer} from './server.mjs';
 const artifacts=(process.env.MOSS_ARTIFACTS||'/tmp/moss-and-moon-acceptance')+'/regressions';await mkdir(artifacts,{recursive:true});
 let browser,server;const report={errors:[],failed:[],escape:[],feedback:[]};
 try {
- server=await ensureServer();browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ server=await ensureServer();browser=await openBrowser({args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  const page=await browser.newPage({viewport:{width:1280,height:720}});
  // Add a read-only observation at the actual assignment, without changing the
  // action result, save path, render work or any game state/time/input.
@@ -50,7 +50,7 @@ try {
    }});
    new MutationObserver(records=>{for(const r of records)if(r.target.id==='toast'||r.target.id==='travel-status')window.__feedback.push({kind:'status',id:r.target.id,at:performance.now(),latency:performance.now()-input,text:r.target.textContent});}).observe(document,{subtree:true,childList:true});
  });
- await page.goto(base);await page.waitForFunction(()=>window.mossDiagnostics);
+ assert.equal((await page.goto(base)).status(),200,'game response is HTTP 200');await page.waitForFunction(()=>window.mossDiagnostics);
  const diag=()=>page.evaluate(()=>window.mossDiagnostics());
  await page.locator('#switch-slot').click();
  for(let i=0;i<5;i++)await page.keyboard.down('Escape');await page.keyboard.up('Escape');assert.equal(await page.locator('#panel').evaluate(el=>el.open),false);assert.equal((await diag()).started,false);
