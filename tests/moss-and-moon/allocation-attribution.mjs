@@ -1,5 +1,5 @@
 // Diagnostic response variants only. This entry point never modifies shipped modules.
-import {chromium} from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium,executablePath} from './browser.mjs';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
@@ -35,7 +35,7 @@ for(const name of names){
 }
 let browser,server;const report={diagnosticOnly:true,fixture:process.env.MOSS_FIXTURE||'/workspace/stteak8/work/moss-and-moon/rounds/r2/qa-stress/fixture.json',variants:[]};
 try {
- server=await ensureServer();browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ server=await ensureServer();browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  report.browserVersion=browser.version();
  for(const variant of variants){
   const context=await browser.newContext({viewport:{width:1280,height:720},deviceScaleFactor:3});const page=await context.newPage();

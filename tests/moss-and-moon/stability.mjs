@@ -1,6 +1,6 @@
 import {installGeometryTracker,residencyDelta} from './geometry-tracker.mjs';
 import {activate,settledTravel} from './interactions.mjs';
-import { chromium } from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium,executablePath} from './browser.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, access, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -22,7 +22,7 @@ report.harnessSha256=createHash('sha256').update(harnessSource).digest('hex');
 await writeFile(artifacts+'/stability-source.mjs',harnessSource);
 try {
   server = await ensureServer();
-  browser = await chromium.launch({executablePath:'/usr/bin/google-chrome',args:[
+  browser = await chromium.launch({executablePath,args:[
     '--use-angle=swiftshader','--enable-unsafe-swiftshader',
   ]});
   const page = await browser.newPage({viewport:{width:1280,height:720}});

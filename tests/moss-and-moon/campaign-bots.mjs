@@ -1,18 +1,26 @@
 import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {performance} from 'node:perf_hooks';
-import {chromium} from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium,executablePath} from './browser.mjs';
 import {base,ensureServer} from './server.mjs';
 import {activate,actionabilityState} from './interactions.mjs';
+import {createHostBudget,journeyObservation,startHostWatchdog} from './host-budget.mjs';
 const artifacts=(process.env.MOSS_ARTIFACTS||'/tmp/moss-and-moon-acceptance')+'/journey';
 await mkdir(artifacts,{recursive:true});
-let browser,server,deadline;
+let browser,server,watchdog;
+const clock=createHostBudget();
 const report={cases:{},errors:[],failedRequests:[]};
 const failures=[];
 try {
  server=await ensureServer();
- browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
- deadline=setTimeout(()=>void browser?.close(),30*60*1000);
+ browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ watchdog=startHostWatchdog(clock,{limitMs:30*60*1000,onExhausted:async budget=>{
+  report.stopReason='charged-watchdog-exhausted';report.budget=budget;
+  report.hostInterruptions=clock.interruptions.slice();
+  try {await writeFile(artifacts+'/watchdog-failure.json',JSON.stringify(report,null,2));}
+  catch(error) {report.watchdogReportError=String(error);}
+  await browser?.close().catch(error=>{report.watchdogCloseError=String(error);});
+ }});
  // Separate contexts/test cases: idle and random still run if another UI assertion fails.
  for(const bot of ['idle','random','competent']) {
   const context=await browser.newContext({viewport:{width:1280,height:720}}),page=await context.newPage();
@@ -23,6 +31,8 @@ try {
   const diag=(full=false)=>page.evaluate(full=>window.mossDiagnostics({summary:!full}),full);
   const checkpoint=async()=>{
    result.lastDiagnostic=await diag();
+   result.budget={...clock.elapsed(botOrigin),limitMs:wallLimit};
+   result.hostInterruptions=clock.interruptions.slice();
    result.storage=await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage)));
    await writeFile(`${artifacts}/${bot}-progress.json`,JSON.stringify(result,null,2));
   };
@@ -46,18 +56,20 @@ try {
    result.pauses.push({activeMs:fresh.campaign.activeMs,panel:fresh.panel,frames:fresh.world.activeRenderedFrames});
    await activate(page,'[data-resume]');return true;
   };
+  const botOrigin=clock.sample();
+  const wallLimit=bot==='competent'?24*60*1000:4*60*1000;
   try {
    await page.goto(base);await page.waitForFunction(()=>window.mossDiagnostics);
    await page.locator('#new-seed').fill('12345');
    const onboardingStart=performance.now();await page.locator('#start').click();await page.keyboard.press('Escape');
    let rng=67890;const rand=()=>{rng^=rng<<13;rng^=rng>>>17;rng^=rng<<5;return (rng>>>0)/4294967296;};
    let lastTarget=-1,lastWalk=0,lastCheckpoint=0,priorStage=-1,firstTaskMs=null,stalledFrames=0,previousPosition=null,retries=0;
-   const fullStart=performance.now(),wallLimit=bot==='competent'?24*60*1000:4*60*1000;
-   while(performance.now()-fullStart<wallLimit) {
+   while(true) {
     // Status, pause, panel, frames and position come from one atomic page evaluation.
     const d=await diag(),c=d.campaign;result.lastDiagnostic=d;
-    if(c.status==='won'||c.status==='lost')break;
-    if(c.status==='stage-result') {
+    const observation=journeyObservation(d,clock.elapsed(botOrigin),wallLimit);
+    if(observation==='terminal')break;
+    if(observation==='stage-result') {
      assert.equal(bot,'competent');
      result.stages.push({stage:c.stage,activeMs:c.activeMs,tasks:c.stageTasks,integrity:c.integrity,eventHash:c.eventHash});
      for(const viewport of [{width:1280,height:720},{width:1920,height:1080}]) {
@@ -66,7 +78,18 @@ try {
      await page.setViewportSize({width:1280,height:720});
      await activate(page,'[data-campaign-next]');await page.keyboard.press('Escape');lastTarget=-1;previousPosition=null;retries=0;continue;
     }
-    if(d.paused) {await resumeProtection(d);lastTarget=-1;previousPosition=null;retries=0;continue;}
+    if(observation==='pause') {await resumeProtection(d);lastTarget=-1;previousPosition=null;retries=0;continue;}
+    if(observation==='charged-budget-exhausted') {
+     result.stopReason=observation;
+     result.budget={...clock.elapsed(botOrigin),limitMs:wallLimit};
+     result.hostInterruptions=clock.interruptions.slice();
+     result.lastDiagnostic=await diag(true);
+     result.storage=await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage)));
+     await writeFile(`${artifacts}/${bot}-budget-failure.json`,JSON.stringify(result,null,2));
+     const last=result.lastDiagnostic;
+     throw new Error('Journey charged budget exhausted: '+JSON.stringify({...result.budget,
+      activeMs:last.campaign.activeMs,stage:last.campaign.stage,paused:last.paused,panel:last.panel,status:last.campaign.status}));
+    }
     if(bot==='competent'&&!result.reloaded&&c.activeMs>=15000) {
      await page.keyboard.press('Escape');
      const saved=(await diag()).campaign;assert.equal((await diag()).paused,true);
@@ -109,7 +132,8 @@ try {
     }
     await page.waitForTimeout(230);
    }
-   result.final=await diag(true);const final=result.final.campaign;await checkpoint();
+   result.final=await diag(true);const final=result.final.campaign;
+   result.stopReason=final.status==='playing'?'active-observation-limit':final.status;await checkpoint();
    if(bot==='idle'){assert.equal(final.status,'lost');assert.ok(final.activeMs<=90000);}
    if(bot==='random'){assert.ok(final.activeMs>=65000||final.status==='lost');assert.equal(final.stage,0);result.observation=final.status==='playing'?'budget-limited, still playing':final.status;}
    if(bot==='competent') {
@@ -136,10 +160,18 @@ try {
    result.failureState=await actionabilityState(page).catch(()=>null);await checkpoint().catch(()=>{});
    await page.screenshot({path:`${artifacts}/${bot}-failure.png`}).catch(()=>{});
    await writeFile(`${artifacts}/${bot}-failure.json`,JSON.stringify(result,null,2));
-  } finally {await context.close();}
+  } finally {
+   result.budget={...clock.elapsed(botOrigin),limitMs:wallLimit};
+   result.hostInterruptions=clock.interruptions.slice();
+   await context.close();
+  }
   await writeFile(artifacts+'/bots.json',JSON.stringify(report,null,2));
  }
+ report.budget={...clock.elapsed(watchdog.origin),limitMs:30*60*1000};
+ report.hostInterruptions=clock.interruptions.slice();
+ await writeFile(artifacts+'/bots.json',JSON.stringify(report,null,2));
+ assert.ok(!report.stopReason,'global charged watchdog must not expire');
  assert.deepEqual(failures,[],'all independent bot cases pass');
  console.log('PASS real-time Journey and independent idle/random cases',JSON.stringify(Object.fromEntries(Object.entries(report.cases).map(([k,v])=>[k,{activeMs:v.final?.campaign.activeMs,integrity:v.final?.campaign.integrity,tasks:v.final?.campaign.totalTasks,firstTaskMs:v.firstTaskMs}]))));
 } catch(error) {await writeFile(artifacts+'/bots-failure.json',JSON.stringify({...report,error:String(error)},null,2));throw error;}
-finally {clearTimeout(deadline);await browser?.close();server?.kill('SIGTERM');}
+finally {watchdog?.stop();await browser?.close();server?.kill('SIGTERM');}

@@ -1,6 +1,6 @@
 // Performance fixture and routed controls never count as earned gameplay.
 import {quietProfiles} from './quiet-profile.mjs';
-import {chromium} from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium,executablePath} from './browser.mjs';
 import {mkdir,writeFile,readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
@@ -29,7 +29,7 @@ await writeFile(artifacts+'/source-manifest.json',JSON.stringify(manifest,null,2
 let browser,server;const gates=[],report={errors:[],failed:[],views:[],referenceOnly:true,fixture,control:negative?'negative':'unchanged',source:manifest};
 const add=(name,pass,details)=>gates.push(gate(name,pass,details));
 try {
- server=await ensureServer();browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ server=await ensureServer();browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  report.browserVersion=browser.version();
  const page=await browser.newPage({viewport:{width:1280,height:720},deviceScaleFactor:3});page.setDefaultTimeout(90000);
  page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});page.on('requestfailed',r=>report.failed.push(r.url()));

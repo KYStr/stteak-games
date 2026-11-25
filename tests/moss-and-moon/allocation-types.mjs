@@ -1,7 +1,7 @@
 // Independent diagnostic: allocation-tracked heap snapshot without a debugger
 // breakpoint. Unlike sampling this identifies surviving allocated node types. It
 // cannot identify every object already collected; the raw snapshot is retained.
-import {chromium} from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import {chromium,executablePath} from './browser.mjs';
 import {mkdir,writeFile,readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {collectAllocationTypes} from './allocation-types-collector.mjs';
@@ -10,7 +10,7 @@ import {importPerformanceFixture} from './profile-fixture.mjs';
 const artifacts=(process.env.MOSS_ARTIFACTS||'/tmp/moss-and-moon-types')+'/types';await mkdir(artifacts,{recursive:true});
 let browser,server;const report={errors:[],limitation:'Live tracked allocations at a snapshot; already-collected types are not recoverable.'};
 try {
- server=await ensureServer();browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+ server=await ensureServer();browser=await chromium.launch({executablePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  const page=await browser.newPage({viewport:{width:1280,height:720},deviceScaleFactor:3});page.setDefaultTimeout(90000);
  page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});
  const source=await readFile(new URL('../../public/games/moss-and-moon/world.js',import.meta.url),'utf8');

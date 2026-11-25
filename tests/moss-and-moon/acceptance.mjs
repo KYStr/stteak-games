@@ -9,9 +9,7 @@ import {
   DISCOVERIES,
   PUZZLES,
 } from "../../public/games/moss-and-moon/content.js";
-const { chromium } = await import(
-  "/workspace/stteak8/tools/node_modules/playwright-core/index.mjs"
-);
+import {chromium,executablePath} from './browser.mjs';
 import { base, ensureServer } from "./server.mjs";
 const artifacts = process.env.MOSS_ARTIFACTS || "/tmp/moss-and-moon-acceptance";
 await mkdir(artifacts, { recursive: true });
@@ -22,7 +20,7 @@ const errors = [],
 try {
   server = await ensureServer();
   browser = await chromium.launch({
-    executablePath: "/usr/bin/google-chrome",
+    executablePath,
     args: [
       "--use-angle=swiftshader",
       "--enable-unsafe-swiftshader",
@@ -524,7 +522,7 @@ try {
   report.movement = [];
   for (const viewport of [{width:1280,height:720},{width:1920,height:1080}]) {
     await p.setViewportSize(viewport); await p.waitForTimeout(1000);
-    const measurement = await measureMovement(p,8000);
+    const measurement = await measureMovement(p,8000,{minFrames:120});
     report.movement.push(measurement);
     await writeFile(artifacts + '/movement.json',JSON.stringify(report.movement,null,2));
     console.log('Movement',viewport,measurement.raf,measurement.completion,measurement.update,measurement.submit);
