@@ -138,10 +138,10 @@ function begin(resume = false) {
     selectedModule = loaded.module;
   } else {
     sim.persisted = loaded;
-    sim.state.mode = $("#mode").value;
     sim.reset({
       seed: Number($("#seed").value) || 2718,
       module: selectedModule,
+      mode: $("#mode").value,
     });
   }
   if (terminal()) {
@@ -804,7 +804,9 @@ function drawMap() {
   ctx.fillText("N ↑", c.width - 24, 22);
 }
 function handleEvents() {
-  for (const e of sim.drainEvents()) {
+  const events = sim.drainEvents();
+  for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
+    const e = events[eventIndex];
     if (e.type === "save") persist();
     const eventStart = e.emittedAt || performance.now();
     if (e.type === 'glide') {
@@ -1046,7 +1048,7 @@ async function initialize() {
           debug = gl.getExtension("WEBGL_debug_renderer_info");
         return {
           ...scene.metrics,
-          simulationSteps, feedback: { ...feedback },
+          simulationSteps, totalEvents: sim.totalEvents, feedback: { ...feedback },
           phases: timing.summary(),
           camera: scene.inspectCamera(sim.player),
           frameCount,

@@ -91,11 +91,21 @@ export function summarize(frames) {
 // Profile collected allocations as well as survivors. Do not call snapshot() or
 // metrics() in this interval: instrumentation must not dominate application data.
 export async function sampleAllocations(cdp, page, durationMs = 15000) {
-  const counts=()=>page.evaluate(()=>({frames:__aetherwake.metrics().frames,steps:__aetherwake.metrics().simulationSteps,time:performance.now(),feedbackEvents:__aetherwake.metrics().feedback.eventCount}));
+  const counts=()=>page.evaluate(()=>{const m=__aetherwake.metrics();return {frames:m.frames,steps:m.simulationSteps,totalEvents:m.totalEvents,feedbackEvents:m.feedback.eventCount,musicBeats:m.audio.musicBeats,audioEvents:m.audio.events,time:performance.now()};});
+  const gc=[];
+  const onTrace=({value})=>{for(const e of value)if(/MinorGC|MajorGC/.test(e.name)&&e.ph==='X')gc.push({name:e.name,durationUs:e.dur,timestamp:e.ts});};
+  cdp.on('Tracing.dataCollected',onTrace);
+  await cdp.send('Tracing.start',{categories:'v8,disabled-by-default-v8.gc',options:'record-as-much-as-possible'});
   const before=await counts();
-  await cdp.send('HeapProfiler.startSampling',{samplingInterval:16384,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true});
-  await new Promise(resolve=>setTimeout(resolve,durationMs));
-  const {profile}=await cdp.send('HeapProfiler.stopSampling');
+  let profile;
+  try {
+    await cdp.send('HeapProfiler.startSampling',{samplingInterval:16384,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true});
+    await new Promise(resolve=>setTimeout(resolve,durationMs));
+    ({profile}=await cdp.send('HeapProfiler.stopSampling'));
+  } finally {
+    const complete=new Promise(resolve=>cdp.once('Tracing.tracingComplete',resolve));
+    await cdp.send('Tracing.end');await complete;cdp.off('Tracing.dataCollected',onTrace);
+  }
   const after=await counts();
-  return {profile,before,after,frames:after.frames-before.frames,steps:after.steps-before.steps,durationMs:after.time-before.time};
+  return {profile,before,after,frames:after.frames-before.frames,steps:after.steps-before.steps,events:after.totalEvents-before.totalEvents,feedbackEvents:after.feedbackEvents-before.feedbackEvents,musicBeats:after.musicBeats-before.musicBeats,audioEvents:after.audioEvents-before.audioEvents,durationMs:after.time-before.time,naturalGC:gc,naturalGCCount:gc.length,naturalGCTimeUs:gc.reduce((sum,e)=>sum+(e.durationUs||0),0)};
 }

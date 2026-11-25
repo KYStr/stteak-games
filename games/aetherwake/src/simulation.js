@@ -18,6 +18,7 @@ const normalizeSeed = (seed) => {
 export class FlightSimulation {
   constructor({ seed = 1, module = 'turn', save } = {}) {
     this.events = [];
+    this._totalEvents = 0;
     this.persisted = validateSave(save) || defaultSave();
     this._setup({ seed: save ? this.persisted.seed : seed, module: save ? this.persisted.module : module, resume: !!save });
   }
@@ -75,7 +76,8 @@ export class FlightSimulation {
   set assist(value) { this.setAssist(value); }
   get routeStyle() { return this.state.routeStyle; }
   set routeStyle(value) { this.setRouteStyle(value); }
-  emit(type, data = {}) { this.events.push({ type, emittedAt: performance.now(), ...data }); }
+  get totalEvents() { return this._totalEvents; }
+  emit(type, data = {}) { this._totalEvents++; this.events.push({ type, emittedAt: performance.now(), ...data }); }
   launch() {
     if (this.state.status === 'ready' || this.state.status === 'paused') {
       this.state.status = 'running'; this.emit('start'); return true;
@@ -88,8 +90,9 @@ export class FlightSimulation {
   }
   setAssist(enabled) { this.state.assist = !!enabled; this.state.usedAssist ||= !!enabled; this.emit('assist', { enabled: !!enabled }); }
   setRouteStyle(style) { this.state.routeStyle = style === 'shortcut' ? 'shortcut' : 'safe'; this._objective(); }
-  reset({ seed = this.state.seed, module = this.state.module } = {}) {
-    this.persisted = this.saveData();
+  reset({ seed = this.state.seed, module = this.state.module, mode = this.state.mode } = {}) {
+    const previous = this.saveData();
+    this.persisted = { ...previous, mode: mode === 'exploration' ? 'exploration' : 'expedition' };
     this._setup({ seed, module }); this.emit('reset');
   }
   snapshot() { return copy(this.state); }

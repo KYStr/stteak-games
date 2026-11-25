@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { chromium } from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import { chromium } from '/home/hatch/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { instrumentBrowser, summarize, sampleAllocations } from './browser-instrumentation.mjs';
-import {allocationMapper} from './allocation-attribution.mjs';
+import { instrumentBrowser, summarize } from './browser-instrumentation.mjs';
+import {allocationWindows,negativeAllocationControl} from './allocation-browser.mjs';
+import {verifyRankingTransitions} from './ranking-transitions.mjs';
 import { browserEnvironment } from './browser-environment.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const output = process.env.AETHERWAKE_EVIDENCE || '/tmp/aetherwake-acceptance';
@@ -259,6 +260,10 @@ async function verifyNavigationAnchors(page, expectBehind = false) {
   if(anchor.visible) assert.equal(anchor.overlap,false,'Visible navigation text must avoid course/telemetry cards');
   assert.equal(await page.locator('#map').isVisible(),true);
 }
+async function rankingModeTransitions(browser) {
+  await verifyRankingTransitions(browser,{watch,ready,snap});
+  check('exploration completion and live first delivery remain unranked across Start, persistence and reload');
+}
 async function measureStability(browser, run) {
   const soak = await browser.newContext({viewport:{width:1280,height:720}});
   await soak.addInitScript(instrumentBrowser);
@@ -386,14 +391,9 @@ async function measureStability(browser, run) {
     }
     check(`real-time stability ${run}: avg ${result.timing.averageMs.toFixed(2)}ms, p95 ${result.timing.p95Ms.toFixed(2)}ms; bounded heap, DOM, listeners and one game RAF`);
     if (run === 2) {
-      await page.evaluate(()=>{window.soakEnabled=false;});
-      await page.keyboard.press('Escape'); await page.getByRole('button',{name:'重新遠征',exact:true}).click(); await page.getByRole('button',{name:'重新遠征',exact:true}).click();
-      await page.keyboard.press('Space'); await page.keyboard.down('KeyW');
-      await page.waitForTimeout(10000);
-      const map=await allocationMapper(output),allocations=[];
-      for(let i=0;i<2;i++) allocations.push(map(await sampleAllocations(cdp,page,15000)));
-      await page.keyboard.up('KeyW');
-      await writeFile(path.join(output,'flight-allocations.json'),JSON.stringify(allocations));
+      await soak.close();
+      await negativeAllocationControl(browser,{ready,watch,output});
+      await allocationWindows(browser,{ready,watch,output});
     }
     await writeFile(path.join(output,`stability-${run}.json`),JSON.stringify(result,null,2));
     return result;
@@ -418,7 +418,7 @@ try {
   }
   await validServer();
   await renewBrowser();
-  if(process.env.AETHERWAKE_SOAK_ONLY!=='1'){await preparationMenus(browser);await renewBrowser();}
+  if(process.env.AETHERWAKE_SOAK_ONLY!=='1'){await rankingModeTransitions(browser);await preparationMenus(browser);await renewBrowser();}
   if(process.env.AETHERWAKE_SOAK_ONLY==='1'){report.stabilityRuns=[];for(let run=Number(process.env.AETHERWAKE_SOAK_START||1);run<=Number(process.env.AETHERWAKE_SOAK_RUNS||2);run++)report.stabilityRuns.push(await measureStability(browser,run));} else if(process.env.AETHERWAKE_MENU_ONLY==='1'){report.stabilityRuns=[];} else if (process.env.AETHERWAKE_REGRESSION_ONLY === '1') {
     report.regressionOnly = true;
     for(let i=0;i<3;i++) await storageAndCourses(browser);

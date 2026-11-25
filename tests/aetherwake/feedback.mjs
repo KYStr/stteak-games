@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { chromium } from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import { chromium } from '/home/hatch/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
 import { browserEnvironment } from './browser-environment.mjs';
 const port=Number(process.env.AETHERWAKE_PORT||8101),url=`http://127.0.0.1:${port}/games/aetherwake/`,output=process.env.AETHERWAKE_EVIDENCE||'/tmp/aetherwake-acceptance';
 let server,browser,env;const report={inputs:[],errors:[],failures:[]};

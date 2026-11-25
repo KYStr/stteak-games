@@ -879,8 +879,14 @@ export class AetherScene {
     return entry.view;
   }
   updateCourse(state, world = WORLD) {
+    if (state.activeCampaignCircuit == null && !state.activeChallenge && this.courseVisual === null) return;
     let course = state.activeCampaignCircuit != null ? world.campaignCircuits[state.activeCampaignCircuit] : null;
-    if (!course) for (const c of world.challenges) if (c.id === state.activeChallenge) { course = c; break; }
+    if (!course) {
+      for (let i = 0; i < world.challenges.length; i++) {
+        const candidate = world.challenges[i];
+        if (candidate.id === state.activeChallenge) { course = candidate; break; }
+      }
+    }
     const visual = this.cachedCourse(course, state, world);
     if (this.courseVisual === visual) return;
     this.courseVisual = visual;
@@ -1206,7 +1212,10 @@ export class AetherScene {
   updateLabels(s) {
     const p=s.player,navigationView=this.navigationView,w=this.viewportWidth,h=this.viewportHeight,textTick=this.textTick;
     let route = null;
-    for (const r of WORLD.routes) if (r.id === s.objective?.routeId) { route = r; break; }
+    for (let i = 0; i < WORLD.routes.length; i++) {
+      const candidate = WORLD.routes[i];
+      if (candidate.id === s.objective?.routeId) { route = candidate; break; }
+    }
     let navigation = navigationView.target;
     if (!navigation && route) {
       let nearest = 0,

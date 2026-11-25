@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { chromium } from '/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import { chromium } from '/home/hatch/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
 import { defaultSave } from '../../games/aetherwake/src/storage.js';
 import {instrumentBrowser} from './browser-instrumentation.mjs';
 import { browserEnvironment } from './browser-environment.mjs';

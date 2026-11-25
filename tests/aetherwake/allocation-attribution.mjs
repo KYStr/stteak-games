@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 
 // An external map generated from exactly the shipped bytes, never a debug build.
-export async function allocationMapper(output) {
+export async function allocationMapper(output,{testOnlySources=[]}={}) {
   const contract=await auditAllocationContract();
   const root=fileURLToPath(new URL('../../',import.meta.url));
   const result=await build({entryPoints:[`${root}/games/aetherwake/src/main.js`],outfile:`${root}/public/games/aetherwake/game.js`,bundle:true,minify:true,format:'esm',target:'es2022',legalComments:'eof',sourcemap:'external',write:false});
@@ -17,23 +17,43 @@ export async function allocationMapper(output) {
   const vlq=s=>{let value=0,shift=0;const values=[];for(const c of s){const n=alpha.indexOf(c);value|=(n&31)<<shift;if(n&32)shift+=5;else{values.push(value&1?-(value>>1):value>>1);value=shift=0;}}return values;};
   const rows=map.mappings.split(';').map(row=>{let generated=0;return row.split(',').filter(Boolean).map(segment=>{const v=vlq(segment);generated+=v[0];if(v.length<4)return {generated};source+=v[1];line+=v[2];column+=v[3];return {generated,source:map.sources[source],line:line+1,column:column+1};});});
   return sample=>{
-    const totals={application:0,three:0,instrumentation:0,engine:0},sites={},auditClasses={numericOrNative:0,cachedDisplay:0,transitionsAndOther:0};
+    const totals={application:0,three:0,instrumentation:0,engine:0},sites={},siteSamples={},nodeSites=new Map(),siteContracts={},auditClasses={numericOrNative:0,cachedDisplay:0,transitionsAndOther:0};
     function walk(node){
       const f=node.callFrame;let category='engine',mapped;
-      if(f.url.endsWith('/games/aetherwake/game.js')){
+      if(testOnlySources.some(source=>f.url.endsWith('/'+source))){category='application';mapped={source:f.url,line:f.lineNumber+1};}
+      else if(f.url.endsWith('/games/aetherwake/game.js')){
         for(const item of rows[f.lineNumber]||[]){if(item.generated>f.columnNumber)break;if(item.source)mapped=item;}
         category=mapped?.source.includes('/src/')?'application':'three';
       }else if(f.url||f.functionName)category='instrumentation';
       totals[category]+=node.selfSize;
       if(node.selfSize&&category==='application'){
         const key=`${mapped.source}:${mapped.line}:${f.functionName}`;
-        sites[key]=(sites[key]||0)+node.selfSize;
+        sites[key]=(sites[key]||0)+node.selfSize;nodeSites.set(node.id,key);
         const audit=contract.find(item=>mapped.source.endsWith('/'+item.file)&&mapped.line>=item.line&&mapped.line<=item.endLine);
+        siteContracts[key]=audit?{...audit,mappedLine:mapped.line}:null;
         auditClasses[audit?.explicitAllocations===0?'numericOrNative':audit?.cachedDisplayStrings||audit?.transitionOnlyContainers?'cachedDisplay':'transitionsAndOther']+=node.selfSize;
       }
       for(const child of node.children||[])walk(child);
     }
     walk(sample.profile.head);
-    return {...sample,totals,sites,auditClasses,contract,classificationNote:'Sampling reports bytes and stacks, not allocated types. Numeric/native-call samples are retained in application totals. AST contracts separately reject explicit containers/strings in numeric loops and enforce label/HUD cache guards.',applicationBytesPerStep:totals.application/Math.max(1,sample.steps),applicationBytesPerFrame:totals.application/Math.max(1,sample.frames),applicationBytesPerSecond:totals.application/(sample.durationMs/1000)};
+    for(const item of sample.profile.samples||[]){const key=nodeSites.get(item.nodeId);if(key)siteSamples[key]=(siteSamples[key]||0)+1;}
+    return {...sample,totals,sites,siteSamples,siteContracts,auditClasses,contract,classificationNote:'Sampling reports bytes and stacks, not allocated types. Numeric/native-call samples are retained in application totals. AST contracts separately reject explicit containers/strings in numeric loops and enforce label/HUD cache guards.',applicationBytesPerStep:totals.application/Math.max(1,sample.steps),applicationBytesPerFrame:totals.application/Math.max(1,sample.frames),applicationBytesPerSecond:totals.application/(sample.durationMs/1000)};
   };
+}
+
+// No byte/frame allowance: recurring numeric/native sites remain application
+// evidence and fail pending an isolated mechanism reproduction. Cache contracts
+// permit only cadence/value-change display writes, never an every-frame string.
+export function assertRecurringAllocations(windows) {
+  const recurring=new Set();
+  for(const w of windows) {
+    assert.ok(w.frames>0 && w.steps>0,'Sampling requires running frames and steps');
+    for(const site of Object.keys(w.sites)) {
+      const contract=w.siteContracts[site];
+      const guardedDisplay=contract?.guardedAllocationLines?.includes(contract.mappedLine);
+      const discreteAudio=(contract?.discreteAudioOnly||contract?.guardedAudioLines?.includes(contract.mappedLine)) && (w.musicBeats>0||w.audioEvents>0);
+      if(!guardedDisplay && !discreteAudio && ((w.siteSamples[site]||0)>1 || windows.length>1 && windows.every(other=>(other.sites[site]||0)>0)))recurring.add(site);
+    }
+  }
+  assert.deepEqual([...recurring],[],'Recurring application allocation requires removal or isolated mechanism evidence');
 }
