@@ -453,7 +453,7 @@ dialog header button {
 }
 .note {
   font-size: 12px;
-  color: #617459;
+  color: #52664a;
 }
 .split {
   display: grid;
@@ -485,8 +485,8 @@ dialog header button {
   color: #637255;
 }
 .row .tags {
-  font-size: 10px;
-  color: #708363;
+  font-size: 12px;
+  color: #52664a;
 }
 .actions {
   display: flex;

@@ -21,7 +21,7 @@ import {
 } from "./rules.js";
 import {STAGES, STAGE_MS, taskLabel} from "./campaign-content.js";
 import {createCampaign, stepCampaign, campaignAction, campaignMetrics} from "./campaign.js";
-import { loadSlot, saveSlot, loadRecords, recordCampaign, migrateState } from "./storage.js";
+import { loadSlot, saveSlot, loadRecords, recordCampaign, migrateState, storageKeys } from "./storage.js";
 import { createWorld } from "./world.js";
 import { createAudio } from "./audio.js";
 import { bridge } from "./bridge.js";
@@ -69,8 +69,14 @@ let protectFallback = !!loaded.error && !loaded.recovered;
 const sound = createAudio((message) => notice(message));
 let connection,
   lastPanel = null;
-const systemReduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-if (state.revision === 0 && systemReduced) state.settings.reducedMotion = true;
+function initializeEmptySlotSettings() {
+  try {
+    const keys = storageKeys(slot);
+    if (!loaded.error && localStorage.getItem(keys.current) === null && localStorage.getItem(keys.backup) === null)
+      state.settings.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch {}
+}
+initializeEmptySlotSettings();
 let dialogueTimers = [];
 let transitionGeneration = 0, transitioning = false;
 function invalidateTransition() {
@@ -143,6 +149,7 @@ function newSeed() { return crypto.getRandomValues(new Uint32Array(1))[0] || 123
 function newJourney(seed,difficulty) {
   invalidateTransition();
   const fresh = createState(slot,{mode:'journey',seed,difficulty});
+  fresh.settings = { ...state.settings };
   campaignAction(fresh.campaign,{type:'begin'});fresh.revision=1;fresh.memo.tutorialStep=1;
   if(!persist(fresh))return;
   state=fresh;state.campaign.pendingMs=0;campaignSaveMs=0;selectedTask=0;
@@ -1011,6 +1018,7 @@ document.addEventListener("click", (e) => {
     loaded = loadSlot(slot);
     protectFallback = !!loaded.error && !loaded.recovered;
     state = loaded.state || createState(slot);
+    initializeEmptySlotSettings();
     selected = -1;
     movingFrom = null;
     world.select(-1);
@@ -1024,6 +1032,7 @@ document.addEventListener("click", (e) => {
   } else if ("resetConfirm" in d) {
     invalidateTransition();
     const fresh = createState(slot);
+    fresh.settings = { ...state.settings };
     if (!persist(fresh)) return;
     state = fresh;
     selected = -1;
