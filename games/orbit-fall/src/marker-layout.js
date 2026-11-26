@@ -96,31 +96,37 @@ export function layoutClampedDockingMarkers(target, crate, viewportWidth, obstac
 
 // Runtime workspace: reused projections and interval buffers, no per-frame arrays.
 // Public pure layout helpers above remain available to existing callers/tests.
-export function markerCandidateFits(items,index,x,y){
- const p=items[index];
+export const MARKER_STRIDE = 10;
+export const MARKER_FIELDS = ["x", "y", "anchorX", "width", "height", "avoidX", "endpointX", "endpointY", "lastX", "lastY"];
+export function markerCandidateFits(items,index,x,y,data){
+ if(!data){data=markerWorkspace(items)}
+ const p=items[index],pi=index*MARKER_STRIDE;
  for(let j=0;j<index;j++){
-  const q=items[j];if(q.hidden||y<=q.y-q.height-8||y-p.height>=q.y+8)continue;
-  if(Math.abs(x-q.x)<(p.width+q.width)/2+8-1e-7)return false;
+  const q=items[j],qi=j*MARKER_STRIDE;if(q.hidden||y<=data[qi+1]-data[qi+4]-8||y-data[pi+4]>=data[qi+1]+8)continue;
+  if(Math.abs(x-data[qi+0])<(data[pi+3]+data[qi+3])/2+8-1e-7)return false;
  }
  return true;
 }
-export function placeRuntimeMarkers(items,width){
+export function placeRuntimeMarkers(items,width,data){
+ if(!data){const workspace=markerWorkspace(items);placeRuntimeMarkers(items,width,workspace);for(let i=0;i<items.length;i++)for(let f=0;f<MARKER_FIELDS.length;f++)items[i][MARKER_FIELDS[f]]=workspace[i*MARKER_STRIDE+f];return}
  for(let i=0;i<items.length;i++){
-  const p=items[i];p.x=p.anchorX;p.displaced=false;p.crowded=false;if(p.hidden)continue;
-  const min=Math.max(55,p.width/2+8),max=Math.min(width-55,width-p.width/2-8);
+  const p=items[i],pi=i*MARKER_STRIDE;data[pi+0]=data[pi+2];p.displaced=false;p.crowded=false;if(p.hidden)continue;
+  const min=Math.max(55,data[pi+3]/2+8),max=Math.min(width-55,width-data[pi+3]/2-8);
   if(min>max){p.crowded=true;continue}
-  let preferred=p.anchorX;
-  if(Number.isFinite(p.avoidX)){for(let j=0;j<i;j++){const q=items[j];if(!q.hidden&&p.y>q.y-q.height-24&&p.y-p.height<q.y+24&&Math.abs(p.anchorX-q.x)<(p.width+q.width)/2+24){preferred=p.avoidX;break}}}
+  let preferred=data[pi+2];
+  if(Number.isFinite(data[pi+5])){for(let j=0;j<i;j++){const q=items[j],qi=j*MARKER_STRIDE;if(!q.hidden&&data[pi+1]>data[qi+1]-data[qi+4]-24&&data[pi+1]-data[pi+4]<data[qi+1]+24&&Math.abs(data[pi+2]-data[qi+0])<(data[pi+3]+data[qi+3])/2+24){preferred=data[pi+5];break}}}
   preferred=clamp(preferred,min,max);let best=NaN,distance=Infinity;
   // The nearest feasible point is the preference, a viewport edge or an
   // obstacle boundary. Check every boundary against every earlier label.
   for(let n=-3;n<i*2;n++){
    let candidate;
    if(n===-3)candidate=preferred;else if(n===-2)candidate=min;else if(n===-1)candidate=max;
-   else{const q=items[n>>1];if(q.hidden||p.y<=q.y-q.height-8||p.y-p.height>=q.y+8)continue;candidate=q.x+(n%2?1:-1)*((p.width+q.width)/2+8)}
-   if(candidate<min-1e-7||candidate>max+1e-7||!markerCandidateFits(items,i,candidate,p.y))continue;
+   else{const q=items[n>>1],qi=(n>>1)*MARKER_STRIDE;if(q.hidden||data[pi+1]<=data[qi+1]-data[qi+4]-8||data[pi+1]-data[pi+4]>=data[qi+1]+8)continue;candidate=data[qi+0]+(n%2?1:-1)*((data[pi+3]+data[qi+3])/2+8)}
+   if(candidate<min-1e-7||candidate>max+1e-7||!markerCandidateFits(items,i,candidate,data[pi+1],data))continue;
    const d=Math.abs(candidate-preferred);if(d<distance-1e-7||Math.abs(d-distance)<1e-7&&candidate<best){best=candidate;distance=d}
   }
-  p.crowded=!Number.isFinite(best);p.x=p.crowded?preferred:best;p.displaced=Math.abs(p.x-p.anchorX)>.1;p.avoidX=p.displaced?p.x:NaN;
+  p.crowded=!Number.isFinite(best);data[pi+0]=p.crowded?preferred:best;p.displaced=Math.abs(data[pi+0]-data[pi+2])>.1;data[pi+5]=p.displaced?data[pi+0]:NaN;
  }
 }
+
+function markerWorkspace(items){const data=new Float64Array(items.length*MARKER_STRIDE);for(let i=0;i<items.length;i++)for(let f=0;f<MARKER_FIELDS.length;f++)data[i*MARKER_STRIDE+f]=items[i][MARKER_FIELDS[f]]??NaN;return data}

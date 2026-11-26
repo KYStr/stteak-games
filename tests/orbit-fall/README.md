@@ -79,3 +79,68 @@ The controller resumes through the visible Resume button. Neither run state nor
 clocks are assigned. This prevents host scheduling gaps from leaving thrust held
 unattended. Paused time contributes no active/simulation time; all >=600s and
 <=180s assertions remain unchanged. The normal performance group has no watchdog.
+
+Round 6 transport and evidence:
+
+- `ORBIT_PLAYWRIGHT_CORE=/absolute/path/to/playwright-core/index.mjs` overrides
+  module discovery; fallback locations are the legacy `/workspace` tools path,
+  `stteak8/tools` relative to this worktree, and the VM ts-runtime installation.
+- `ORBIT_CDP_URL=http://127.0.0.1:9222` attaches to the PC Chrome bridge.
+  Each invocation owns only its newly created contexts. Cleanup closes those
+  contexts and disconnects; shared Chrome and unrelated contexts remain open.
+- `ORBIT_TEST_URL=http://127.0.0.1:8122/games/orbit-fall/` is the game URL as seen
+  by PC Chrome. It must serve this worktree's rebuilt public tree.
+- Without CDP, `ORBIT_CHROME_EXECUTABLE` selects local Chrome, defaulting to
+  `/usr/bin/google-chrome`. Existing launch arguments and assertions are unchanged.
+
+Run Node directly under a persistent terminal/process owner for final acceptance:
+
+```sh
+ORBIT_CDP_URL=http://127.0.0.1:9222 ORBIT_TEST_URL=http://127.0.0.1:8122/games/orbit-fall/ ORBIT_TEST_SKIP_BUILD=1 ORBIT_TEST_EVIDENCE=/absolute/fresh/evidence node tests/orbit-fall/run.mjs
+```
+
+Atomic `group-<name>.json` manifests record running/passed/failed/interrupted
+states. Every 15 wall seconds the current group and last read-only diagnostic
+snapshot are checkpointed. SIGINT/SIGTERM flush interruption evidence before
+owned-context/server cleanup. No controller heartbeat or progression is written
+by checkpoint reads. Keep failed/interrupted directories; use a fresh one to retry.
+The standalone campaign entry uses the same transport.
+
+Bypass route totals retain unprotected approach exposure. Each cargo phase
+requires activation and zero protected hits/exposure, measured against immutable
+completion records captured before the game's phase reset; a following phase's
+unprotected ticks cannot contaminate these deltas. Seed17 reachability and the
+cross-corridor bypass regression are fixture-labelled, separate from zero-progress
+challenge/campaign outcomes. All ten seeds/tier and nine route trials remain required.
+
+Flight observations call `__orbitDiagnostics.snapshot()` inside `page.evaluate`
+and return only compact controller fields over the bridge. Browser transport
+serves the original public files without route interception or module rewriting.
+The full snapshot still computes its telemetry in-page; renderer telemetry,
+screen projections and physics object snapshots are omitted from the returned
+payload. Phase predicates accept `solvedCount` or the full snapshot's
+solved-puzzle list. Thrust is pulsed for `round(horizon * 450)` ms, clamped to 50–300 ms using the
+simulation elapsed delta between observations, released before the next observation, then followed by a
+16 ms wait. Precision corrections while braking retain 50 ms pulses to avoid
+oscillating across small targets. Precision steering combines Space with thrust
+only at observation horizons <=0.5s. At longer horizons it brakes for 300ms,
+releases Space, then thrusts within the same decision. This precision thrust
+pulse is sized to the remaining gap and coast time (one physics tick to 300ms),
+using residual velocity after braking and vertical assist damping.
+Stop-distance, speed-cap and crate-approach brake decisions remain Space-only.
+Space remains held for Space-only brake decisions; precision brake pulses
+release before thrust and the next observation. CDP precision sequences run
+entirely on page timers, including the Space key-up. Flight helpers default to a 120 s leg simulation budget and factor 1, independent
+of the environment. `run.mjs` explicitly selects factor 2 and page-timed CDP
+pulses when `ORBIT_CDP_URL` is set (factor 1 and normal pulses otherwise), and
+passes these options to flight helpers through the runner's browser contexts.
+Recovery legs inherit the same factor; game deadlines, recovery bounds and all
+acceptance assertions remain intact.
+
+Remote Chrome over CDP can announce a download and its suggested filename but
+cancel both `saveAs` and `createReadStream`, even with `acceptDownloads:true`.
+Before the diagnostics export click, the harness captures the blob associated
+with the download anchor. If the artifact reports cancellation, it reads that
+same blob's text into `diagnostics-export.json`; all JSON assertions still run
+verbatim. Other artifact failures and missing blob captures remain failures.
+The temporary object-URL/anchor hooks are restored after the export.

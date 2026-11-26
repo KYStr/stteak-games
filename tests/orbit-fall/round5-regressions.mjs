@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {downloadDiagnostics} from './browser-transport.mjs';
 import {writeFile,readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {snapshot,device,fly,travel,press,pauseMenu,resumeGame,dismissInterruption} from './flight.mjs';
@@ -25,7 +26,7 @@ export async function round5Regressions(browser,url,evidence){
  const result={fixtureAssisted:'explicit saved-room setup; operations use real keyboard input',cases:[],failures:[]};
  const runCase=async(name,fn)=>{const context=await browser.newContext({viewport:{width:1280,height:720},acceptDownloads:true}),page=await context.newPage(),errors=[],requests=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text())});page.on('requestfailed',r=>requests.push(r.url()));const record={name};await page.addInitScript(()=>{const Native=window.AudioContext;window.testAudioContexts=[];window.AudioContext=new Proxy(Native,{construct(Target,args){const c=new Target(...args);window.testAudioContexts.push(c);return c}})});try{await page.goto(url);await page.locator('#story').waitFor({timeout:60000});await page.click('#preferences');await page.check('#reduced');await page.check('#low');await page.click('#preferences-back');await fn(page,context,record);assert.deepEqual(errors,[]);assert.deepEqual(requests,[]);record.passed=true}catch(error){record.failure=error.stack;record.controllerDiagnostics=error.controllerDiagnostics;record.lastSnapshot=await snapshot(page).catch(()=>null);result.failures.push(name);await page.screenshot({path:fileURLToPath(new URL(`r5-${name}-failure.png`,evidence))}).catch(()=>{})}finally{record.errors=errors;record.requests=requests;result.cases.push(record);await context.close();await writeFile(new URL('round5-regressions.json',evidence),JSON.stringify(result,null,2))}};
  await runCase('controller-watchdog',async(page,context,record)=>{
-  await page.addInitScript(controllerWatchdog);await page.reload();await page.locator('#story').waitFor({timeout:60000});await page.click('#story');await snapshot(page);await page.keyboard.down('w');await page.waitForTimeout(2300);const paused=await snapshot(page);await page.keyboard.up('w');assert.equal(paused.modal,'pause');assert.deepEqual(paused.input,[]);await page.waitForTimeout(200);assert.equal((await snapshot(page)).elapsed,paused.elapsed);assert.equal(await dismissInterruption(page),true);assert.equal((await snapshot(page)).modal,null);record.events=await page.evaluate(()=>testControllerWatchdog.events);assert.ok(record.events.length>0);
+  await page.addInitScript(controllerWatchdog);await page.reload();await page.locator('#story').waitFor({timeout:60000});await page.click('#story');await snapshot(page);await page.keyboard.down('w');await page.waitForTimeout(2300);const paused=await snapshot(page);await page.keyboard.up('w');assert.equal(paused.modal,'pause');assert.deepEqual(paused.input,[]);await page.waitForTimeout(200);assert.equal((await snapshot(page)).elapsed,paused.elapsed);assert.equal(await dismissInterruption(page),true);await resumeGame(page);await page.waitForFunction(()=>{window.testControllerHeartbeat?.();return window.__orbitDiagnostics.snapshot().modal===null},null,{timeout:5000});assert.equal((await snapshot(page)).modal,null);record.events=await page.evaluate(()=>testControllerWatchdog.events);assert.ok(record.events.length>0);
  });
  await runCase('pressure',async(page,context,record)=>{
   const room='room-d2-work-5';
@@ -33,6 +34,20 @@ export async function round5Regressions(browser,url,evidence){
   await pauseMenu(page);await page.reload();await page.click('#continue');assert.deepEqual((await snapshot(page)).sequence,[]);
   await pauseMenu(page);await roomFixture(page,{room,variantVersion:1,sequence:[0,1]});assert.deepEqual((await snapshot(page)).sequence,[0,1]);await pauseMenu(page);
   await roomFixture(page,{room});s=await snapshot(page);const vent=s.repair.valveLabels.findIndex(label=>label.includes('通風'));assert.equal(vent,1);await device(page,'valve-0');await device(page,`valve-${vent}`);assert.deepEqual((await snapshot(page)).sequence,[0,1]);assert.doesNotMatch(await page.locator('#toast').innerText(),/順序不符/);await solveRepair(page);assert.ok((await snapshot(page)).solvedPuzzles.includes(s.repair.id));record.semanticSequence=[0,1];record.recoveredOnlyCurrentPrefix=true;
+ });
+ await runCase('seed17-semantic-stop',async(page,context,record)=>{
+  // Distance-matched saved-state repro: r5 publishes the 2.267253m distance,
+  // but this VM contains no raw final-position artifact. Label the fixture.
+  record.fixture='seed17 phase2 prefix[0,1,2,0], 2.267253m valve-2 reachability';
+  await unlockFixture(page);
+  await page.evaluate(async()=>{
+   const rules=await import('./rules.js'),story=rules.createRun('story',{seed:17});story.endings=['beacon'];const {run:r}=rules.startChallenge('challenge-engineering',story,{seed:17,mode:'standard'});
+   r.roomId='room-d2-airlock';r.challengeTime=10;r.snapshots[r.roomId]={phaseIndex:2,sequence:[0,1,2,0],player:[-2.267253,1.5,1.65],objects:[]};
+   for(const suffix of ['',':pending',':backup'])localStorage.removeItem('stteak:orbit-fall:challenge'+suffix);
+   localStorage.setItem('stteak:orbit-fall:challenge',JSON.stringify(r));
+  });await page.reload();await page.locator('#challenge-continue').waitFor({timeout:60000});await page.click('#challenge-continue');
+  const before=await snapshot(page);assert.equal(before.seed,17);assert.equal(before.phaseIndex,2);assert.deepEqual(before.sequence,[0,1,2,0]);
+  await press(page,'f');const after=await snapshot(page);assert.ok(after.solvedPuzzles.includes(before.repair.id));assert.ok(after.challengeTime>0);assert.ok(Math.hypot(after.position.x-before.position.x,after.position.y-before.position.y,after.position.z-before.position.z)<.05);record.before=before;record.after=after;
  });
  await runCase('isolation',async(page,context,record)=>{
   await roomFixture(page,{room:'room-d3-work-3',seed:4019130972});let s=await snapshot(page);assert.equal(s.repair.requiresIsolation,true);const angles=s.angles;await device(page,'mirror-0');assert.deepEqual((await snapshot(page)).angles,angles);assert.match(await page.locator('#toast').innerText(),/先斷電/);
@@ -43,9 +58,17 @@ export async function round5Regressions(browser,url,evidence){
  await runCase('protected-exposure',async(page,context,record)=>{
   record.samples=[];for(const bypass of [false,true]){await roomFixture(page,{room:'room-d2-cargo',player:[0,3.5,-1],bypass});await page.keyboard.down('Space');try{const start=await snapshot(page);while((await snapshot(page)).elapsed-start.elapsed<.5){await dismissInterruption(page);await page.waitForTimeout(50)}const end=await snapshot(page);const exposure=end.stats.hazardExposureSeconds-start.stats.hazardExposureSeconds;assert.ok(bypass?exposure===0:Math.abs(exposure-(end.elapsed-start.elapsed))<1/60);if(bypass){assert.equal(end.health,100);assert.equal(end.stats.hazardHits,0)}record.samples.push({bypass,simulationSeconds:end.elapsed-start.elapsed,eligibleCorridorExposure:exposure,health:end.health,hits:end.stats.hazardHits})}finally{await page.keyboard.up('Space')}}
  });
+ await runCase('bypass-approach-boundary',async(page,context,record)=>{
+  // Previous phase socket is across the corridor from the next bypass switch.
+  await roomFixture(page,{room:'room-d2-cargo',phaseIndex:1,player:[-4,1.5,-3.35]});
+  const before=await snapshot(page),events=[];await solveRepair(page,{route:'bypass',log:events});const after=await snapshot(page);
+  const protectedEvents=events.filter(e=>e.event==='bypass-protection');assert.equal(protectedEvents.length,before.repair.phaseCount-before.phaseIndex);
+  assert.ok(after.solvedPuzzles.includes(before.repair.id));assert.ok(after.stats.hazardExposureSeconds>before.stats.hazardExposureSeconds,'Real unprotected corridor approach exposure remains measured');
+  assert.ok(protectedEvents.every(e=>e.protectedHits===0&&e.protectedExposure===0));record.events=events;record.totalExposure=after.stats.hazardExposureSeconds-before.stats.hazardExposureSeconds;
+ });
  await runCase('diagnostics',async(page,context,record)=>{
   await page.goto(url+'?diagnostics');await page.locator('#story').waitFor({timeout:60000});await page.click('#story');await page.getByRole('button',{name:'開始量測',exact:true}).click();const start=await snapshot(page);while((await snapshot(page)).activeBrowserSeconds-start.activeBrowserSeconds<2.5){await dismissInterruption(page);await page.waitForTimeout(200)}await page.getByRole('button',{name:'顯示量測報告',exact:true}).click();const report=JSON.parse(await page.locator('#measurement-report').innerText());assert.ok(report.samples>0);assert.ok(report.snapshotCount>=2&&report.snapshotCount<=1800);assert.ok(report.renderer.drawCalls>0);assert.equal(report.room,'room-d1-safe');assert.equal(await page.locator('#diagnostics').count(),0);
-  const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下載完整量測 JSON',exact:true}).click()]);const path=fileURLToPath(new URL('diagnostics-export.json',evidence));await download.saveAs(path);const raw=JSON.parse(await readFile(path,'utf8'));assert.ok(raw.frameMs.length>0);assert.ok(raw.snapshots.length>=2);assert.ok(raw.snapshots.every(s=>s.renderer&&s.room));record.report=report;
+  const path=fileURLToPath(new URL('diagnostics-export.json',evidence));await downloadDiagnostics(page,page.getByRole('button',{name:'下載完整量測 JSON',exact:true}),path);const raw=JSON.parse(await readFile(path,'utf8'));assert.ok(raw.frameMs.length>0);assert.ok(raw.snapshots.length>=2);assert.ok(raw.snapshots.every(s=>s.renderer&&s.room));record.report=report;
  });
  await runCase('presentation',async(page,context,record)=>{
   await page.click('#preferences');await page.uncheck('#low');await page.uncheck('#reduced');await page.click('#preferences-back');

@@ -8,7 +8,7 @@ import {solveRepair} from './campaign-bots.mjs';
 export async function round4Regressions(browser,url,evidence){
  const result={checks:[],fixtureAssisted:'story unlock and record fixtures; zero challenge progress',errors:[],requests:[]};const context=await browser.newContext({viewport:{width:1280,height:720}});const page=await context.newPage();
  page.on('pageerror',e=>result.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')result.errors.push(m.text())});page.on('requestfailed',r=>result.requests.push(r.url()));
- await context.tracing.start({screenshots:true,snapshots:true});
+ await context.tracing.start({screenshots:false,snapshots:false});
  try{
   await page.goto(url);await page.locator('#story').waitFor({timeout:60000});
   const records={};for(const [seed,mode,elapsed,oxygenUsed,thrustSeconds]of [[123,'standard',88,12,9],[456,'standard',77,0,0],[123,'story',66,8,7]])records[challengeRecordKey({campaignVersion:2,variantVersion:2,challengeId:'challenge-cargo',mode,seed})]={elapsed,oxygenUsed,thrustSeconds};
@@ -24,7 +24,9 @@ export async function round4Regressions(browser,url,evidence){
   };
   await page.click('#continue');await checkRecords();await page.screenshot({path:fileURLToPath(new URL('challenge-records-1280.png',evidence))});await page.reload();await page.click('#continue');await checkRecords();
   result.checks.push('matching seed/mode records refresh without replacing inputs, zero metrics/seed valid, invalid seed blocked, reload preserves records');
-  await page.fill('#challenge-seed','789');await page.click('[data-challenge=challenge-cargo]');assert.equal((await snapshot(page)).solvedPuzzles.length,0);await solveRepair(page);assert.equal((await snapshot(page)).status,'completed');
+  await page.fill('#challenge-seed','789');await page.click('[data-challenge=challenge-cargo]');assert.equal((await snapshot(page)).solvedPuzzles.length,0);await solveRepair(page);
+  await page.waitForFunction(()=>{window.testControllerHeartbeat?.();return window.__orbitDiagnostics.snapshot().status==='completed'},null,{timeout:10000,polling:100});
+  assert.equal((await snapshot(page)).status,'completed');
   const final=await snapshot(page);await page.click('#result-challenges');await page.fill('#challenge-seed','789');await page.selectOption('#challenge-mode','standard');const label=await page.locator('[data-record-for=challenge-cargo]').innerText();const time=`${Math.floor(final.elapsed/60)}:${String(Math.floor(final.elapsed%60)).padStart(2,'0')}`;assert.equal(label,`最佳 ${time} / 耗氧 ${final.stats.oxygenUsed.toFixed(1)} / 推進 ${final.stats.thrustSeconds.toFixed(1)} s`);result.completedChallenge={elapsed:final.elapsed,stats:final.stats,label};
   await page.setViewportSize({width:1920,height:1080});await page.screenshot({path:fileURLToPath(new URL('challenge-records-1920.png',evidence))});
   result.checks.push('real completed challenge returns to matching best metrics in menu');

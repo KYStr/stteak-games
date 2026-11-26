@@ -1,16 +1,102 @@
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 export const snapshot=page=>page.evaluate(()=>{window.testControllerHeartbeat?.();return window.__orbitDiagnostics.snapshot()});
+// Extract in the page so only controller fields cross the browser bridge.
+export const flightSnapshot=page=>page.evaluate(()=>{
+ window.testControllerHeartbeat?.();
+ const s=window.__orbitDiagnostics.snapshot();
+ return {
+  position:s.position,velocity:s.velocity,forward:s.forward,modal:s.modal,
+  hidden:s.hidden,longGaps:s.longGaps,elapsed:s.elapsed,simulationSteps:s.simulationSteps,
+  roomId:s.roomId,status:s.status,phaseIndex:s.phaseIndex,solvedCount:s.solvedPuzzles.length,
+  phaseCompletions:s.phaseCompletions,
+  devices:s.devices?.map(d=>({id:d.id,position:d.position,range:d.range})),
+  crate:s.crate,tethered:s.tethered,anchored:s.anchored,railIndex:s.railIndex,route:s.route,
+  repair:s.repair?{type:s.repair.type}:null
+ };
+});
+export const solvedCount=s=>s.solvedCount??s.solvedPuzzles.length;
+export const phaseDone=(s,phase,solved)=>s.phaseIndex!==phase||solvedCount(s)!==solved;
+// Corrections made with Space held need short pulses to limit brake damping.
+export const thrustPulseMs=(horizon,braking=false)=>braking?50:Math.max(50,Math.min(300,Math.round(horizon*450)));
+// Transport latency adaptation applies only to harness flight leg budgets.
+// Game deadlines, oxygen/challenge limits and case assertions are unchanged.
+const contextFlightOptions=new WeakMap();
+const optionsFor=page=>contextFlightOptions.get(page.context?.())??{};
+// Scope runner choices to its contexts; standalone helpers retain their defaults.
+export function withFlightOptions(browser,options){
+ const flightOptions=Object.freeze({...options});
+ return new Proxy(browser,{get(target,key){
+  if(key==='newContext')return async options=>{const context=await target.newContext(options);contextFlightOptions.set(context,flightOptions);return context};
+  const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;
+ }});
+}
+export function recordFlightDecision(trace,s,goal,horizon,wants){
+ const distance=Math.hypot(...goal.map((n,i)=>n-s.position[['x','y','z'][i]]));
+ const speed=Math.hypot(s.velocity.x,s.velocity.y,s.velocity.z),keys=[...wants].filter(k=>k!=='Space');
+ trace.push({elapsed:s.elapsed,distance,speed,horizon,action:keys.length?'thrust':'brake',key:keys.join('+')||'Space',...(wants.brakePulseMs?{brakeMs:wants.brakePulseMs,thrustMs:wants.thrustMs}:{})});
+ if(trace.length>24)trace.shift();
+}
+// Bound directional input in the page: a delayed CDP key-up otherwise stretches
+// a 50ms precision correction into a full observation interval and can produce
+// equal opposite corrections forever. These are ordinary input events; Space
+// remains owned by Playwright for sustained brake decisions.
+export async function timedThrust({keys,ms,brakeMs=0}){
+ if(brakeMs){
+  try{
+   window.dispatchEvent(new KeyboardEvent('keydown',{key:' ',code:'Space',bubbles:true}));
+   await new Promise(resolve=>setTimeout(resolve,brakeMs));
+  }finally{window.dispatchEvent(new KeyboardEvent('keyup',{key:' ',code:'Space',bubbles:true}))}
+ }
+ try{
+  for(const key of keys)window.dispatchEvent(new KeyboardEvent('keydown',{key,code:`Key${key.toUpperCase()}`,bubbles:true}));
+  await new Promise(resolve=>setTimeout(resolve,ms));
+ }finally{
+  for(const key of keys)window.dispatchEvent(new KeyboardEvent('keyup',{key,code:`Key${key.toUpperCase()}`,bubbles:true}));
+ }
+}
+// Select transport explicitly through flight/context options, never ambient env.
+export async function pulseThrust(page,wants,held,horizon=.2,{timedPulses=false}=optionsFor(page)){
+ if(timedPulses){
+  if(wants.has('Space')&&!held.has('Space')){held.add('Space');await page.keyboard.down('Space')}
+  if(!wants.has('Space')&&held.has('Space')){await page.keyboard.up('Space');held.delete('Space')}
+  const keys=[...wants].filter(k=>k!=='Space');
+  await page.evaluate(timedThrust,{keys,ms:wants.thrustMs??thrustPulseMs(horizon,wants.has('Space')),...(wants.brakePulseMs?{brakeMs:wants.brakePulseMs}:{})});
+  return;
+ }
+ if(wants.brakePulseMs){
+  const releases=await Promise.allSettled([...held].map(async k=>{await page.keyboard.up(k);held.delete(k)}));
+  const failure=releases.find(r=>r.status==='rejected');if(failure)throw failure.reason;
+  held.add('Space');
+  try{await page.keyboard.down('Space');await page.waitForTimeout(wants.brakePulseMs)}finally{await page.keyboard.up('Space');held.delete('Space')}
+ }
+ const releases=[...held].filter(k=>!wants.has(k));
+ await Promise.all(releases.map(async k=>{await page.keyboard.up(k);held.delete(k)}));
+ await Promise.all([...wants].filter(k=>!held.has(k)).map(async k=>{held.add(k);await page.keyboard.down(k)}));
+ try{await page.waitForTimeout(wants.thrustMs??thrustPulseMs(horizon,wants.has('Space')))}finally{
+  const released=await Promise.allSettled([...held].filter(k=>k!=='Space').map(async k=>{await page.keyboard.up(k);held.delete(k)}));
+  const failure=released.find(r=>r.status==='rejected');if(failure)throw failure.reason;
+ }
+}
 export const controllerPaused=(page,s)=>s.modal==='pause'?page.evaluate(()=>Boolean(window.testControllerWatchdog?.paused)):false;
 export async function dismissInterruption(page){
  const s=await snapshot(page);if(s.modal!=='interruption'&&!await controllerPaused(page,s))return false;
  await page.evaluate(s=>{(window.testHostInterruptions ||= []).push({...s,controllerDelay:!!window.testControllerWatchdog?.paused});if(window.testControllerWatchdog)window.testControllerWatchdog.paused=false;document.querySelector('#overlay #resume')?.click()},s);return true;
 }
 export async function resumeGame(page){
- await dismissInterruption(page);const s=await snapshot(page);if(s.modal===null)return;
- assert.equal(s.modal,'pause',`Resume expected pause, got ${s.modal}`);
- await page.locator('.overlay[data-screen="pause"] #resume').click();
- await dismissInterruption(page);assert.equal((await snapshot(page)).modal,null);
+ const waitForResume=async()=>{
+  try{await page.waitForFunction(()=>{window.testControllerHeartbeat?.();return window.__orbitDiagnostics.snapshot().modal===null},null,{timeout:5000});return true}
+  catch(error){if(error.name!=='TimeoutError')throw error;return false}
+ };
+ for(let attempt=0;attempt<3;attempt++){
+  await dismissInterruption(page);if(await waitForResume())break;
+  const s=await snapshot(page);if(s.modal===null)break;
+  assert.equal(s.modal,'pause',`Resume expected pause, got ${s.modal}`);
+  try{await page.locator('.overlay[data-screen="pause"] #resume').click({timeout:5000})}
+  catch(error){if(error.name!=='TimeoutError')throw error}
+  if(await waitForResume())break;
+ }
+ assert.equal((await snapshot(page)).modal,null);
 }
 export async function pauseMenu(page){
  for(let i=0;i<4;i++){await dismissInterruption(page);const s=await snapshot(page);if(s.modal==='pause')return;assert.equal(s.modal,null,`Cannot open pause from ${s.modal}`);await page.keyboard.press('Escape');await page.waitForTimeout(120)}
@@ -47,50 +133,87 @@ export function routeFor(s,goal){
  throw Error('No clear route: '+JSON.stringify({start,goal,room:s.roomId}));
 }
 export async function fly(page,goal,options={}){
+ options={...optionsFor(page),...options};
  try{
   for(let retry=0;retry<5;retry++){
-   try{const route=routeFor(await snapshot(page),goal);let result;for(let i=0;i<route.length;i++){result=await flyLeg(page,route[i],{...options,radius:i===route.length-1?(options.radius??.65):.2});if(options.until?.(result))return result;}return result}
+   try{const route=routeFor(await flightSnapshot(page),goal);let result;for(let i=0;i<route.length;i++){result=await flyLeg(page,route[i],{...options,radius:i===route.length-1?(options.radius??.65):.2});if(options.until?.(result))return result;}return result}
    catch(error){if(error.code!=='STALLED'||retry===4)throw error;
-    const s=await snapshot(page),escape=[s.position.x,Math.max(1.2,Math.min(6.9,s.position.y+(s.position.y>5.4?-1.5:1.5))),s.position.z];
+    const s=await flightSnapshot(page),escape=[s.position.x,Math.max(1.2,Math.min(6.9,s.position.y+(s.position.y>5.4?-1.5:1.5))),s.position.z];
     await page.evaluate(v=>(window.testFlightRecoveries ||= []).push(v),{goal,escape,room:s.roomId,elapsed:s.elapsed});
-    await flyLeg(page,escape,{radius:.25,timeout:12000,recover:false});
+    await flyLeg(page,escape,{budgetScale:options.budgetScale,timedPulses:options.timedPulses,radius:.25,timeout:12000,recover:false});
    }
   }
- }catch(error){const s=await snapshot(page);error.controllerDiagnostics={goal,colliders:obstaclesFor(s),nearest:nearestFor(s)?.id,snapshot:s};if(process.env.ORBIT_TEST_EVIDENCE)await page.screenshot({path:join(process.env.ORBIT_TEST_EVIDENCE,`flight-failure-${Date.now()}.png`)}).catch(()=>{});throw error}
+ }catch(error){let s;try{s=await snapshot(page)}catch(snapshotError){error.controllerDiagnostics={goal,snapshotError:snapshotError.message};throw error}error.controllerDiagnostics={goal,colliders:obstaclesFor(s),nearest:nearestFor(s)?.id,snapshot:s};if(process.env.ORBIT_TEST_EVIDENCE){try{await page.screenshot({path:join(process.env.ORBIT_TEST_EVIDENCE,`flight-failure-${Date.now()}.png`)})}catch{ /* Evidence capture must preserve the original flight error. */ }}throw error}
 }
-export function steeringFor(s,goal,radius=.65){
- const p=s.position,v=s.velocity,d=goal.map((n,i)=>n-p[['x','y','z'][i]]),distance=Math.hypot(...d);
-      const wants=new Set(),precision=distance<.8;
-      if(precision)wants.add('Space');
-      if(distance<radius)wants.add('Space');
-      else {
-        const f=s.forward,fl=Math.hypot(f.x,f.z),fx=f.x/fl,fz=f.z/fl;
-        const ax=d[0]*1.5-v.x*1.65,az=d[2]*1.5-v.z*1.65,ay=d[1]*2-v.y*1.8;
-        const horizontal=ax*(-fz)+az*fx,forward=ax*fx+az*fz;
-        if(Math.abs(horizontal)>(precision ? .025 : .14))wants.add(horizontal>0?'d':'a');
-        if(Math.abs(forward)>(precision ? .025 : .14))wants.add(forward>0?'w':'s');
-        if(Math.abs(ay)>(precision ? .025 : .14))wants.add(ay>0?'q':'e');
-        if(Math.hypot(ax,az)<.2&&Math.abs(ay)<.2)wants.add('Space');
-      }
+// Include command/snapshot latency plus brake drift (0.88 per 1/60s tick).
+export function brakingPoint(s,horizon=.2){
+ return ['x','y','z'].map(k=>s.position[k]+s.velocity[k]*(horizon+1/60/(1-.88)));
+}
+export function steeringFor(s,goal,radius=.65,{horizon=.2,tetherApproach=false}={}){
+ const p=s.position,v=s.velocity,axes=['x','y','z'],d=goal.map((n,i)=>n-p[axes[i]]),distance=Math.hypot(...d),speed=Math.hypot(v.x,v.y,v.z),wants=new Set();
+ const stop=brakingPoint(s,horizon),stopDistance=Math.hypot(...goal.map((n,i)=>n-stop[i]));
+ // Distant travel uses the full cruise cap; nearby targets retain latency scaling.
+ const cruiseCap=s.tethered?2.8:3.2;
+ const cap=distance>2.5?cruiseCap:Math.min(cruiseCap,2.4,distance*1.5,distance/(horizon+.35));
+ // Use the arrival predicate's radius for the predicted stop, including latency
+ // and braking drift. Brake above the speed cap or before entering
+ // an untethered crate. Do not steer through the crate to correct an overshoot.
+ const crate=s.crate,crateDistance=crate?Math.hypot(...axes.map(k=>p[k]-crate[k])):Infinity;
+ const crateClosing=crate&&crateDistance?axes.reduce((n,k)=>n+v[k]*(crate[k]-p[k]),0)/crateDistance:0;
+ if(stopDistance<radius||speed>cap+.15||tetherApproach&&crateDistance-crateClosing*(horizon+.14)<1.5)return new Set(['Space']);
+ // Use fine corrections only within 1.2m; predicted stopping handles overshoot.
+ // At slow observations, brake briefly before thrust, then coast between decisions.
+ const precision=distance<1.2;
+ if(precision){if(horizon<=.5)wants.add('Space');else wants.brakePulseMs=300}
+ const f=s.forward,fl=Math.hypot(f.x,f.z)||1,fx=f.x/fl,fz=f.z/fl;
+ // Precision pulses start after 18 braking ticks, so steer using residual velocity.
+ const residual=wants.brakePulseMs ? .88**18 : 1;
+ const error=d.map((n,i)=>n/distance*cap-v[axes[i]]*residual),horizontal=error[0]*(-fz)+error[2]*fx,forward=error[0]*fx+error[2]*fz,threshold=precision?.025:.14;
+ if(Math.abs(horizontal)>threshold)wants.add(horizontal>0?'d':'a');
+ if(Math.abs(forward)>threshold)wants.add(forward>0?'w':'s');
+ if(Math.abs(error[1])>threshold)wants.add(error[1]>0?'q':'e');
+ if(!precision&&wants.size){
+  // Bound added travel acceleration by the remaining speed margin across axes.
+  // Keep the horizon-adaptive pulse ceiling without accelerating past the cap.
+  wants.thrustMs=Math.min(thrustPulseMs(horizon),Math.max(1000/60,Math.max(0,cap-speed)/7.5/Math.sqrt(wants.size)*1000));
+ }
+ if(wants.brakePulseMs){
+  // After the brake, horizontal velocity coasts until the next observation;
+  // vertical assist damps between pulses (1/60/(1-.965), about .46s).
+  // Size thrust to the remaining gap; preserve the 300ms maximum pulse.
+  const gap=d.map((n,i)=>n-v[axes[i]]*(1/60/(1-.88))),sideGap=gap[0]*(-fz)+gap[2]*fx,forwardGap=gap[0]*fx+gap[2]*fz;
+  const durations=[];
+  if(wants.has('a')||wants.has('d'))durations.push(Math.abs(sideGap)/7.5/Math.max(.2,horizon-.3));
+  if(wants.has('w')||wants.has('s'))durations.push(Math.abs(forwardGap)/7.5/Math.max(.2,horizon-.3));
+  if(wants.has('q')||wants.has('e'))durations.push(Math.sqrt(.46**2+2*Math.abs(gap[1])/7.5)-.46);
+  wants.thrustMs=Math.max(1000/60,Math.min(300,Math.min(...durations)*1000));
+ }
  return wants;
 }
-async function flyLeg(page,goal,{radius=.65,timeout=120000,tetherApproach=false,recover=true,until=null}={}){
-  const wallStart=Date.now(),started=performance.now(),initial=await snapshot(page);let last=null,held=new Set(),watchPosition=initial.position,watchTime=initial.elapsed;
+async function flyLeg(page,goal,{radius=.65,stopSpeed=.1,stopStableDecisions,timeout=120000,tetherApproach=false,recover=true,until=null,budgetScale=1,timedPulses=false}={}){
+  const wallStart=Date.now(),started=performance.now(),initial=await flightSnapshot(page);let last=null,held=new Set(),watchPosition=initial.position,watchTime=initial.elapsed,previousElapsed=initial.elapsed,horizon=.2,stableDecisions=0,flightError;
+  const decisionTrace=[],budgetMs=timeout*budgetScale;
   try {
     while(performance.now()-started<3600000){
-      const s=await snapshot(page);if(until?.(s))return s;if(s.modal==='interruption'||await controllerPaused(page,s)){for(const k of held)await page.keyboard.up(k);held.clear();await dismissInterruption(page);continue;}assert.equal(s.modal,null,`Flight interrupted: ${JSON.stringify({modal:s.modal,hidden:s.hidden,longGaps:s.longGaps,elapsed:s.elapsed,simulationSteps:s.simulationSteps})}`);
-      if(s.elapsed-initial.elapsed>timeout/1000)throw Error('Flight simulation budget exhausted: '+JSON.stringify({goal,last:s}));
+      const s=await flightSnapshot(page);if(until?.(s))return s;if(s.modal==='interruption'||await controllerPaused(page,s)){stableDecisions=0;for(const k of held)await page.keyboard.up(k);held.clear();await dismissInterruption(page);continue;}assert.equal(s.modal,null,`Flight interrupted: ${JSON.stringify({modal:s.modal,hidden:s.hidden,longGaps:s.longGaps,elapsed:s.elapsed,simulationSteps:s.simulationSteps})}`);
+      if(s.elapsed-initial.elapsed>budgetMs/1000)throw Error('Flight simulation budget exhausted: '+JSON.stringify({goal,budgetMs,last:s,decisionTrace}));
       const p=s.position,v=s.velocity,d=goal.map((n,i)=>n-p[['x','y','z'][i]]),distance=Math.hypot(...d),speed=Math.hypot(v.x,v.y,v.z);
       if(tetherApproach&&s.crate&&Math.hypot(p.x-s.crate.x,p.y-s.crate.y,p.z-s.crate.z)<3.5&&speed<.4)return s;
-      if(distance<radius&&speed<(radius<=.2?.1:.4))return s;
+      stableDecisions=distance<radius?stableDecisions+1:0;
+      if(distance<radius&&(speed<stopSpeed||(stopStableDecisions>0&&stableDecisions>=stopStableDecisions)))return s;
       if(recover&&s.elapsed-watchTime>4){const moved=Math.hypot(p.x-watchPosition.x,p.y-watchPosition.y,p.z-watchPosition.z);watchTime=s.elapsed;watchPosition=p;if(moved<.2&&distance>Math.max(.35,radius*2))throw Object.assign(Error('No movement for four active seconds'),{code:'STALLED'})}
-      const wants=steeringFor(s,goal,radius);
-      for(const k of held)if(!wants.has(k))await page.keyboard.up(k);
-      for(const k of wants)if(!held.has(k))await page.keyboard.down(k);
-      held=wants;last=s;await page.waitForTimeout(100);
+      horizon=Math.max(.2,s.elapsed-previousElapsed);previousElapsed=s.elapsed;
+      const wants=steeringFor(s,goal,radius,{horizon,tetherApproach});
+      recordFlightDecision(decisionTrace,s,goal,horizon,wants);
+      await pulseThrust(page,wants,held,horizon,{timedPulses});last=s;await page.waitForTimeout(16);
     }
-    throw Error(`Flight timed out: ${JSON.stringify({goal,wallMs:Date.now()-wallStart,controllerMonotonicMs:performance.now()-started,clockSkewMs:Date.now()-wallStart-(performance.now()-started),simulationSeconds:last?.elapsed-initial.elapsed,frames:last?.renderer.renderCount-initial.renderer.renderCount,lastProgress:last,hostInterrupted:!!last?.longGaps.length})}`);
-  } finally {for(const k of held)await page.keyboard.up(k);const clock={wallMs:Date.now()-wallStart,monotonicMs:performance.now()-started};if(Math.abs(clock.wallMs-clock.monotonicMs)>1000)await page.evaluate(clock=>{(window.testClockAdjustments ||= []).push(clock)},clock)}
+    throw Error(`Flight timed out: ${JSON.stringify({goal,wallMs:Date.now()-wallStart,controllerMonotonicMs:performance.now()-started,clockSkewMs:Date.now()-wallStart-(performance.now()-started),simulationSeconds:last?.elapsed-initial.elapsed,simulationSteps:last?.simulationSteps-initial.simulationSteps,lastProgress:last,hostInterrupted:!!last?.longGaps.length})}`);
+  } catch(error){flightError=error;throw error} finally {
+    const releases=await Promise.allSettled([...held].map(k=>page.keyboard.up(k))),failure=releases.find(r=>r.status==='rejected');
+    if(failure){if(flightError)flightError.keyReleaseError=failure.reason.message;else throw failure.reason}
+    const clock={wallMs:Date.now()-wallStart,monotonicMs:performance.now()-started};
+    if(Math.abs(clock.wallMs-clock.monotonicMs)>1000)try{await page.evaluate(clock=>{(window.testClockAdjustments ||= []).push(clock)},clock)}catch(error){if(!flightError)throw error}
+  }
 }
 export async function openMap(page){
  for(let attempt=0;attempt<3;attempt++){
@@ -118,25 +241,34 @@ export function unsafeControlAt(s,point){
 }
 export function approachFor(s,d){
  const [x,y,z]=d.position,height=Math.max(1.3,y),boxes=obstaclesFor(s),candidates=[];
- for(const radius of [1.8,2.1,1.45])for(const [dx,dz]of [[0,1],[1,0],[-1,0],[0,-1],[.707,.707],[-.707,.707],[.707,-.707],[-.707,-.707]])candidates.push([x+radius*dx,height,z+radius*dz]);
+ for(const radius of [1.45,1.65,1.8,1.95])for(const [dx,dz]of [[0,1],[1,0],[-1,0],[0,-1],[.707,.707],[-.707,.707],[.707,-.707],[-.707,-.707]])candidates.push([x+radius*dx,height,z+radius*dz]);
  candidates.push([x,Math.min(6.9,height+1.9),z]);let best=null;
  for(const goal of candidates){
-  const distance=distanceTo(goal,d);if(Math.abs(goal[0])>7.5||Math.abs(goal[2])>7.5||distance>(d.range??3)-.25||!clearLine(goal,goal,boxes))continue;
-  if(s.devices.some(other=>other.id!==d.id&&eligible(s,other)&&distanceTo(goal,other)<(other.range??3)&&distanceTo(goal,other)<distance+.35))continue;
-  try{const route=routeFor(s,goal);let prev=[s.position.x,s.position.y,s.position.z],cost=0;for(const q of route){cost+=Math.hypot(...q.map((n,i)=>n-prev[i]));prev=q}if(airflowAt(s,goal)||unsafeControlAt(s,goal))cost+=1000;if(!best||cost<best.cost)best={goal,route,cost}}catch{}
+  const distance=distanceTo(goal,d);if(Math.abs(goal[0])>7.5||Math.abs(goal[2])>7.5||distance>(d.range??3)-.5||!clearLine(goal,goal,boxes))continue;
+  if(s.devices.some(other=>other.id!==d.id&&eligible(s,other)&&distanceTo(goal,other)<(other.range??3)&&distanceTo(goal,other)<distance+.5))continue;
+  try{const route=routeFor(s,goal);let prev=[s.position.x,s.position.y,s.position.z],cost=distance*2;for(const q of route){cost+=Math.hypot(...q.map((n,i)=>n-prev[i]));prev=q}if(airflowAt(s,goal)||unsafeControlAt(s,goal))cost+=1000;if(!best||cost<best.cost)best={goal,route,cost}}catch{}
  }
  if(best)return best;throw Error('No reachable unambiguous device approach: '+JSON.stringify({id:d.id,room:s.roomId,position:s.position,device:d,boxes}));
 }
-export async function device(page,id){
- await dismissInterruption(page);let s=await snapshot(page);const phase=s.phaseIndex,solved=s.solvedPuzzles.length,phaseDone=q=>q.phaseIndex!==phase||q.solvedPuzzles.length!==solved;let d=s.devices.find(d=>d.id===id);assert.ok(d,`Missing ${id}`);
- const point=[s.position.x,s.position.y,s.position.z];
- if(nearestFor(s)?.id!==id||distanceTo(point,d)>(d.range??3)-.25||airflowAt(s,point)||unsafeControlAt(s,point)){const {goal}=approachFor(s,d);await fly(page,goal,{radius:.12,until:phaseDone});if(phaseDone(await snapshot(page)))return}
+export function canOperate(s,id){
+ const target=s.devices.find(d=>d.id===id),point=[s.position.x,s.position.y,s.position.z];
+ return Boolean(target&&nearestFor(s)?.id===id&&distanceTo(point,target)<(target.range??3)-.05
+  &&!s.devices.some(other=>other.id!==id&&eligible(s,other)&&distanceTo(point,other)<(other.range??3)&&distanceTo(point,other)<distanceTo(point,target)+.15)
+  &&!airflowAt(s,point)&&!unsafeControlAt(s,point));
+}
+export function stoppedForDevice(s,id){
+ return canOperate(s,id)&&Math.hypot(s.velocity.x,s.velocity.y,s.velocity.z)<.1
+  &&canOperate({...s,position:Object.fromEntries(brakingPoint(s).map((v,i)=>[['x','y','z'][i],v]))},id);
+}
+export async function device(page,id,replanAttempt=0){
+ await dismissInterruption(page);let s=await snapshot(page);const phase=s.phaseIndex,solved=solvedCount(s),done=q=>phaseDone(q,phase,solved);let d=s.devices.find(d=>d.id===id);assert.ok(d,`Missing ${id}`);
+ if(!canOperate(s,id)){const {goal}=approachFor(s,d);await fly(page,goal,{radius:.12,until:q=>done(q)||stoppedForDevice(q,id)});if(done(await snapshot(page)))return}
  await page.keyboard.down('Space');
  try{
-  for(let i=0;i<100;i++){await dismissInterruption(page);await page.keyboard.down('Space');s=await snapshot(page);if(phaseDone(s))return;if(Math.hypot(s.velocity.x,s.velocity.y,s.velocity.z)<.1)break;await page.waitForTimeout(100)}
-  s=await snapshot(page);if(phaseDone(s))return;assert.ok(Math.hypot(s.velocity.x,s.velocity.y,s.velocity.z)<.1,'Brake before interaction');assert.equal(nearestFor(s)?.id,id,`Nearest device must be intended ${id}: ${JSON.stringify(s)}`);
+  for(let i=0;i<100;i++){await dismissInterruption(page);await page.keyboard.down('Space');s=await snapshot(page);if(done(s))return;if(Math.hypot(s.velocity.x,s.velocity.y,s.velocity.z)<.1)break;await page.waitForTimeout(100)}
+  s=await snapshot(page);if(done(s))return;if(nearestFor(s)?.id!==id||!canOperate(s,id)){await page.keyboard.up('Space');assert.ok(replanAttempt<5,'Bounded device re-approach exhausted');return await device(page,id,replanAttempt+1)}assert.ok(Math.hypot(s.velocity.x,s.velocity.y,s.velocity.z)<.1,'Brake before interaction');assert.equal(nearestFor(s)?.id,id,`Nearest device must be intended ${id}: ${JSON.stringify(s)}`);
   const before=s;await press(page,'f');s=await snapshot(page);
-  if(await controllerPaused(page,s)){await dismissInterruption(page);const unchanged=s.phaseIndex===before.phaseIndex&&s.solvedPuzzles.length===before.solvedPuzzles.length&&JSON.stringify(s.angles)===JSON.stringify(before.angles)&&JSON.stringify(s.sequence)===JSON.stringify(before.sequence)&&s.circuitPowered===before.circuitPowered&&s.railIndex===before.railIndex&&s.bypass===before.bypass&&s.tethered===before.tethered&&JSON.stringify(s.tools)===JSON.stringify(before.tools);if(unchanged)return device(page,id)}
+  if(await controllerPaused(page,s)){await dismissInterruption(page);const unchanged=s.phaseIndex===before.phaseIndex&&s.solvedPuzzles.length===before.solvedPuzzles.length&&JSON.stringify(s.angles)===JSON.stringify(before.angles)&&JSON.stringify(s.sequence)===JSON.stringify(before.sequence)&&s.circuitPowered===before.circuitPowered&&s.railIndex===before.railIndex&&s.bypass===before.bypass&&s.tethered===before.tethered&&JSON.stringify(s.tools)===JSON.stringify(before.tools);if(unchanged){assert.ok(replanAttempt<5,'Bounded device re-approach exhausted');return await device(page,id,replanAttempt+1)}}
   if(id.startsWith('mirror')&&(!before.repair.requiresIsolation||!before.circuitPowered)&&s.phaseIndex===before.phaseIndex&&s.solvedPuzzles.length===before.solvedPuzzles.length){const i=Number(id.slice(7));assert.equal(s.angles[i],(before.angles[i]+1)%8,`Intended ${id} dial must turn exactly once`)}
  }finally{await page.keyboard.up('Space')}
 }

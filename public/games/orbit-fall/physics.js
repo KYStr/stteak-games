@@ -37,14 +37,14 @@ export class PhysicsRoom {
         this.objects.push({id:object.id,body,positionStore:vectorStore(),velocityStore:vectorStore(),rawVelocity:ownVelocity(body)});if(object.id===(puzzle.activeObjectId||'crate-battery')){this.crate=body;this.activeObject=this.objects.at(-1);this.crateCollider=collider;}
       }
     }
-    this.positionStore=vectorStore();this.velocityStore=vectorStore();this.playerPosition=this.positionStore.view;this.playerVelocity=this.velocityStore.view;this.rawVelocity=ownVelocity(this.player);this.next=new Float64Array(3);this.cargoNext=new Float64Array(3);for(const o of this.objects){o.position=o.positionStore.view;o.velocity=o.velocityStore.view}this.cratePosition=null;this.crateVelocity=null;
+    this.positionStore=vectorStore();this.velocityStore=vectorStore();this.playerPositionData=this.positionStore.values;this.playerVelocityData=this.velocityStore.values;this.playerPosition=this.positionStore.view;this.playerVelocity=this.velocityStore.view;this.rawVelocity=ownVelocity(this.player);this.next=new Float64Array(3);this.cargoNext=new Float64Array(3);for(const o of this.objects){o.positionData=o.positionStore.values;o.velocityData=o.velocityStore.values;o.position=o.positionStore.view;o.velocity=o.velocityStore.view}this.cratePosition=null;this.crateVelocity=null;
     this.refreshSnapshots(true);
   }
 
   // Optional guarded adapter copies native components into owned typed stores.
   refreshSnapshots(force=false){
     readVector(this.player,false,this.positionStore.values);readVector(this.player,true,this.velocityStore.values);
-    for(let i=0;i<this.objects.length;i++){const o=this.objects[i],active=o.body===this.crate;if(force||!o.body.isSleeping()){readVector(o.body,false,o.positionStore.values);if(active)readVector(o.body,true,o.velocityStore.values)}if(active){this.cratePosition=o.position;this.crateVelocity=o.velocity}}
+    for(let i=0;i<this.objects.length;i++){const o=this.objects[i],active=o.body===this.crate;if(force||!o.body.isSleeping()){readVector(o.body,false,o.positionStore.values);if(active)readVector(o.body,true,o.velocityStore.values)}if(active){this.cratePositionData=o.positionData;this.crateVelocityData=o.velocityData;this.cratePosition=o.position;this.crateVelocity=o.velocity}}
   }
 
   // The tow spring can cross the suit when a crate starts behind it. Ignoring

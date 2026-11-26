@@ -1,4 +1,4 @@
-// Orbit/Fall modification: guarded Float64 caches, stable in-place sorting; retained upstream and MIT license.
+// Orbit/Fall modification: guarded Float64 caches/Float32 uploads, integer depth sorting, internal winding/frustum caches; retained upstream and MIT license.
 /**
  * @license
  * Copyright 2010-2025 Three.js Authors
@@ -4588,7 +4588,7 @@ function setValueV2f( gl, v ) {
 
 		if ( cache[ 0 ] !== v.x || cache[ 1 ] !== v.y ) {
 
-			gl.uniform2f( this.addr, v.x, v.y );
+			const upload = this.uploadBuffer; upload[0] = v.x; upload[1] = v.y; gl.uniform2fv( this.addr, upload );
 
 			cache[ 0 ] = v.x;
 			cache[ 1 ] = v.y;
@@ -4599,7 +4599,8 @@ function setValueV2f( gl, v ) {
 
 		if ( arraysEqual( cache, v ) ) return;
 
-		gl.uniform2fv( this.addr, v );
+		this.uploadBuffer.set( v );
+		gl.uniform2fv( this.addr, this.uploadBuffer );
 
 		copyArray( cache, v );
 
@@ -4615,7 +4616,7 @@ function setValueV3f( gl, v ) {
 
 		if ( cache[ 0 ] !== v.x || cache[ 1 ] !== v.y || cache[ 2 ] !== v.z ) {
 
-			gl.uniform3f( this.addr, v.x, v.y, v.z );
+			const upload = this.uploadBuffer; upload[0] = v.x; upload[1] = v.y; upload[2] = v.z; gl.uniform3fv( this.addr, upload );
 
 			cache[ 0 ] = v.x;
 			cache[ 1 ] = v.y;
@@ -4627,7 +4628,7 @@ function setValueV3f( gl, v ) {
 
 		if ( cache[ 0 ] !== v.r || cache[ 1 ] !== v.g || cache[ 2 ] !== v.b ) {
 
-			gl.uniform3f( this.addr, v.r, v.g, v.b );
+			const upload = this.uploadBuffer; upload[0] = v.r; upload[1] = v.g; upload[2] = v.b; gl.uniform3fv( this.addr, upload );
 
 			cache[ 0 ] = v.r;
 			cache[ 1 ] = v.g;
@@ -4639,7 +4640,8 @@ function setValueV3f( gl, v ) {
 
 		if ( arraysEqual( cache, v ) ) return;
 
-		gl.uniform3fv( this.addr, v );
+		this.uploadBuffer.set( v );
+		gl.uniform3fv( this.addr, this.uploadBuffer );
 
 		copyArray( cache, v );
 
@@ -4655,7 +4657,7 @@ function setValueV4f( gl, v ) {
 
 		if ( cache[ 0 ] !== v.x || cache[ 1 ] !== v.y || cache[ 2 ] !== v.z || cache[ 3 ] !== v.w ) {
 
-			gl.uniform4f( this.addr, v.x, v.y, v.z, v.w );
+			const upload = this.uploadBuffer; upload[0] = v.x; upload[1] = v.y; upload[2] = v.z; upload[3] = v.w; gl.uniform4fv( this.addr, upload );
 
 			cache[ 0 ] = v.x;
 			cache[ 1 ] = v.y;
@@ -4668,7 +4670,8 @@ function setValueV4f( gl, v ) {
 
 		if ( arraysEqual( cache, v ) ) return;
 
-		gl.uniform4fv( this.addr, v );
+		this.uploadBuffer.set( v );
+		gl.uniform4fv( this.addr, this.uploadBuffer );
 
 		copyArray( cache, v );
 
@@ -4687,7 +4690,8 @@ function setValueM2( gl, v ) {
 
 		if ( arraysEqual( cache, v ) ) return;
 
-		gl.uniformMatrix2fv( this.addr, false, v );
+		this.uploadBuffer.set( v );
+		gl.uniformMatrix2fv( this.addr, false, this.uploadBuffer );
 
 		copyArray( cache, v );
 
@@ -4695,9 +4699,9 @@ function setValueM2( gl, v ) {
 
 		if ( arraysEqual( cache, elements ) ) return;
 
-		mat2array.set( elements );
+		this.uploadBuffer.set( elements );
 
-		gl.uniformMatrix2fv( this.addr, false, mat2array );
+		gl.uniformMatrix2fv( this.addr, false, this.uploadBuffer );
 
 		copyArray( cache, elements );
 
@@ -4714,7 +4718,8 @@ function setValueM3( gl, v ) {
 
 		if ( arraysEqual( cache, v ) ) return;
 
-		gl.uniformMatrix3fv( this.addr, false, v );
+		this.uploadBuffer.set( v );
+		gl.uniformMatrix3fv( this.addr, false, this.uploadBuffer );
 
 		copyArray( cache, v );
 
@@ -4722,9 +4727,9 @@ function setValueM3( gl, v ) {
 
 		if ( arraysEqual( cache, elements ) ) return;
 
-		mat3array.set( elements );
+		this.uploadBuffer.set( elements );
 
-		gl.uniformMatrix3fv( this.addr, false, mat3array );
+		gl.uniformMatrix3fv( this.addr, false, this.uploadBuffer );
 
 		copyArray( cache, elements );
 
@@ -4741,7 +4746,8 @@ function setValueM4( gl, v ) {
 
 		if ( arraysEqual( cache, v ) ) return;
 
-		gl.uniformMatrix4fv( this.addr, false, v );
+		this.uploadBuffer.set( v );
+		gl.uniformMatrix4fv( this.addr, false, this.uploadBuffer );
 
 		copyArray( cache, v );
 
@@ -4749,9 +4755,9 @@ function setValueM4( gl, v ) {
 
 		if ( arraysEqual( cache, elements ) ) return;
 
-		mat4array.set( elements );
+		this.uploadBuffer.set( elements );
 
-		gl.uniformMatrix4fv( this.addr, false, mat4array );
+		gl.uniformMatrix4fv( this.addr, false, this.uploadBuffer );
 
 		copyArray( cache, elements );
 
@@ -5097,7 +5103,7 @@ function getSingularSetter( type ) {
 
 function setValueV1fArray( gl, v ) {
 
-	gl.uniform1fv( this.addr, v );
+	this.uploadBuffer.set( v ); gl.uniform1fv( this.addr, this.uploadBuffer );
 
 }
 
@@ -5105,7 +5111,7 @@ function setValueV1fArray( gl, v ) {
 
 function setValueV2fArray( gl, v ) {
 
-	const data = flatten( v, this.size, 2 );
+	const data = orbitFlattenUniform( v, this.uploadBuffer, this.size, 2 );
 
 	gl.uniform2fv( this.addr, data );
 
@@ -5113,7 +5119,7 @@ function setValueV2fArray( gl, v ) {
 
 function setValueV3fArray( gl, v ) {
 
-	const data = flatten( v, this.size, 3 );
+	const data = orbitFlattenUniform( v, this.uploadBuffer, this.size, 3 );
 
 	gl.uniform3fv( this.addr, data );
 
@@ -5121,7 +5127,7 @@ function setValueV3fArray( gl, v ) {
 
 function setValueV4fArray( gl, v ) {
 
-	const data = flatten( v, this.size, 4 );
+	const data = orbitFlattenUniform( v, this.uploadBuffer, this.size, 4 );
 
 	gl.uniform4fv( this.addr, data );
 
@@ -5131,7 +5137,7 @@ function setValueV4fArray( gl, v ) {
 
 function setValueM2Array( gl, v ) {
 
-	const data = flatten( v, this.size, 4 );
+	const data = orbitFlattenUniform( v, this.uploadBuffer, this.size, 4 );
 
 	gl.uniformMatrix2fv( this.addr, false, data );
 
@@ -5139,7 +5145,7 @@ function setValueM2Array( gl, v ) {
 
 function setValueM3Array( gl, v ) {
 
-	const data = flatten( v, this.size, 9 );
+	const data = orbitFlattenUniform( v, this.uploadBuffer, this.size, 9 );
 
 	gl.uniformMatrix3fv( this.addr, false, data );
 
@@ -5147,7 +5153,7 @@ function setValueM3Array( gl, v ) {
 
 function setValueM4Array( gl, v ) {
 
-	const data = flatten( v, this.size, 16 );
+	const data = orbitFlattenUniform( v, this.uploadBuffer, this.size, 16 );
 
 	gl.uniformMatrix4fv( this.addr, false, data );
 
@@ -5364,6 +5370,67 @@ function getPureArraySetter( type ) {
 
 // --- Uniform Classes ---
 
+// Internal winding cache; public Matrix4.determinant is unchanged.
+const orbitDeterminants = new WeakMap();
+function orbitDeterminantIsNegative(matrix) {
+
+		const te = matrix.elements;
+
+		const n11 = te[ 0 ], n12 = te[ 4 ], n13 = te[ 8 ], n14 = te[ 12 ];
+		const n21 = te[ 1 ], n22 = te[ 5 ], n23 = te[ 9 ], n24 = te[ 13 ];
+		const n31 = te[ 2 ], n32 = te[ 6 ], n33 = te[ 10 ], n34 = te[ 14 ];
+		const n41 = te[ 3 ], n42 = te[ 7 ], n43 = te[ 11 ], n44 = te[ 15 ];
+
+		//TODO: make this more efficient
+
+		return (
+			n41 * (
+				+ n14 * n23 * n32
+				 - n13 * n24 * n32
+				 - n14 * n22 * n33
+				 + n12 * n24 * n33
+				 + n13 * n22 * n34
+				 - n12 * n23 * n34
+			) +
+			n42 * (
+				+ n11 * n23 * n34
+				 - n11 * n24 * n33
+				 + n14 * n21 * n33
+				 - n13 * n21 * n34
+				 + n13 * n24 * n31
+				 - n14 * n23 * n31
+			) +
+			n43 * (
+				+ n11 * n24 * n32
+				 - n11 * n22 * n34
+				 - n14 * n21 * n32
+				 + n12 * n21 * n34
+				 + n14 * n22 * n31
+				 - n12 * n24 * n31
+			) +
+			n44 * (
+				- n13 * n22 * n31
+				 - n11 * n23 * n32
+				 + n11 * n22 * n33
+				 + n13 * n21 * n32
+				 - n12 * n21 * n33
+				 + n12 * n23 * n31
+			)
+
+		) < 0;
+
+	}
+
+function orbitNegativeDeterminant(matrix) {
+ if(matrix.orbitCacheWinding!==true)return matrix.determinant()<0;
+ let cache=orbitDeterminants.get(matrix);
+ if(!cache){cache={elements:new Float64Array(16).fill(NaN),negative:false};orbitDeterminants.set(matrix,cache)}
+ const elements=matrix.elements;
+ let changed=false;
+ for(let i=0;i<16;i++)if(cache.elements[i]!==elements[i]){changed=true;break}
+ if(changed){cache.negative=orbitDeterminantIsNegative(matrix);for(let i=0;i<16;i++)cache.elements[i]=elements[i]}
+ return cache.negative;
+}
 // Stable in-place ordering avoids native Array.sort temporary workspaces.
 function orbitStableSort( list, compare ) {
  for(let i=1;i<list.length;i++){const item=list[i];let j=i-1;while(j>=0&&compare(list[j],item)>0){list[j+1]=list[j];j--}list[j+1]=item}
@@ -5376,6 +5443,7 @@ class SingleUniform {
 		this.addr = addr;
 		// Fixed double caches avoid boxing every animated uniform upload.
 		const widths = { 5126:1, 35664:2, 35665:3, 35666:4, 35674:4, 35675:9, 35676:16 };
+		this.uploadBuffer = widths[activeInfo.type] ? new Float32Array( widths[activeInfo.type] ) : null;
 		this.cache = widths[activeInfo.type] ? new Float64Array( widths[activeInfo.type] ).fill( NaN ) : [];
 		this.type = activeInfo.type;
 		this.setValue = getSingularSetter( activeInfo.type );
@@ -5386,6 +5454,15 @@ class SingleUniform {
 
 }
 
+// Numeric arrays (including NaN) and object arrays share preallocated storage.
+function orbitFlattenUniform( array, target, nBlocks, blockSize ) {
+ if ( ArrayBuffer.isView( array ) || typeof array[0] === 'number' ) {
+  target.set( array );
+ } else {
+  for ( let i = 0; i < nBlocks; i ++ ) array[i].toArray( target, i * blockSize );
+ }
+ return target;
+}
 class PureArrayUniform {
 
 	constructor( id, activeInfo, addr ) {
@@ -5395,6 +5472,8 @@ class PureArrayUniform {
 		this.cache = [];
 		this.type = activeInfo.type;
 		this.size = activeInfo.size;
+		const widths = { 5126:1, 35664:2, 35665:3, 35666:4, 35674:4, 35675:9, 35676:16 };
+		this.uploadBuffer = widths[activeInfo.type] ? new Float32Array( activeInfo.size * widths[activeInfo.type] ) : null;
 		this.setValue = getPureArraySetter( activeInfo.type );
 
 		// this.path = activeInfo.name; // DEBUG
@@ -7516,7 +7595,7 @@ function painterSortStable( a, b ) {
 
 	} else if ( a.z !== b.z ) {
 
-		return a.z - b.z;
+		return a.z < b.z ? -1 : 1;
 
 	} else {
 
@@ -7538,7 +7617,7 @@ function reversePainterSortStable( a, b ) {
 
 	} else if ( a.z !== b.z ) {
 
-		return b.z - a.z;
+		return a.z > b.z ? -1 : 1;
 
 	} else {
 
@@ -15152,6 +15231,7 @@ class WebGLRenderer {
 		// frustum
 
 		const _frustum = new Frustum();
+		const orbitFrustumElements = new Float64Array(16).fill(NaN); let orbitReversedDepth;
 
 		// clipping
 
@@ -15943,7 +16023,7 @@ class WebGLRenderer {
 
 			if ( scene === null ) scene = _emptyScene; // renderBufferDirect second parameter used to be fog (could be null)
 
-			const frontFaceCW = ( object.isMesh && object.matrixWorld.determinant() < 0 );
+			const frontFaceCW = ( object.isMesh && orbitNegativeDeterminant( object.matrixWorld ) );
 
 			const program = setProgram( camera, scene, geometry, material, object );
 
@@ -16403,7 +16483,9 @@ class WebGLRenderer {
 			renderStateStack.push( currentRenderState );
 
 			_projScreenMatrix.multiplyMatrices( camera.projectionMatrix, camera.matrixWorldInverse );
-			_frustum.setFromProjectionMatrix( _projScreenMatrix, WebGLCoordinateSystem, camera.reversedDepth );
+			let orbitFrustumChanged = orbitReversedDepth !== camera.reversedDepth;
+ for(let i=0;i<16;i++)if(orbitFrustumElements[i]!==_projScreenMatrix.elements[i]){orbitFrustumChanged=true;break}
+ if(orbitFrustumChanged){_frustum.setFromProjectionMatrix( _projScreenMatrix, WebGLCoordinateSystem, camera.reversedDepth );orbitReversedDepth=camera.reversedDepth;for(let i=0;i<16;i++)orbitFrustumElements[i]=_projScreenMatrix.elements[i]}
 
 			_localClippingEnabled = this.localClippingEnabled;
 			_clippingEnabled = clipping.init( this.clippingPlanes, _localClippingEnabled );

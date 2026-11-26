@@ -15,6 +15,19 @@ for (const [name,[color,metalness,roughness]] of Object.entries(palette)) {
   const emissive = ['amber','cyan','red','green'].includes(name) ? color : 0;
   materials[name] = new THREE.MeshStandardMaterial({name, color, metalness, roughness, emissive, emissiveIntensity: emissive ? .7 : 0});
 }
+// Regular and instanced draws must never toggle the same material's program state.
+const instancedMaterials = new Map();
+const skinnedMaterials = new Map();
+function skinnedMaterial(source) {
+  let material = skinnedMaterials.get(source);
+  if (!material) {material = source.clone();skinnedMaterials.set(source, material);}
+  return material;
+}
+function instancedMaterial(source) {
+  let material = instancedMaterials.get(source);
+  if (!material) {material = source.clone();instancedMaterials.set(source, material);}
+  return material;
+}
 const templates = new Map();
 const box = (x,y,z) => new THREE.BoxGeometry(x,y,z);
 const cylinder = (r,h,s=12) => new THREE.CylinderGeometry(r,r,h,s);
@@ -25,7 +38,7 @@ function panel(group,name,size,pos,mat='hull',rot=[0,0,0]) { return mesh(group,n
 function pipe(group,name,radius,length,pos,mat='trim',rot=[0,0,0]) {return mesh(group,name,cylinder(radius,length),mat,pos,rot);}
 function ring(group,name,radius,tube,pos,mat='trim',rot=[0,0,0],arc=Math.PI*2) {return mesh(group,name,new THREE.TorusGeometry(radius,tube,6,24,arc),mat,pos,rot);}
 function instanceBoxes(group,name,size,positions,mat='hull') {
-  const m=new THREE.InstancedMesh(box(...size),materials[mat],positions.length), transform=new THREE.Object3D();m.name=name;
+  const m=new THREE.InstancedMesh(box(...size),instancedMaterial(materials[mat]),positions.length), transform=new THREE.Object3D();m.name=name;
   positions.forEach((p,i)=>{transform.position.set(...p);transform.updateMatrix();m.setMatrixAt(i,transform.matrix);});
   m.castShadow=true;m.receiveShadow=true;group.add(m);return m;
 }
@@ -36,7 +49,7 @@ function fork(name,builder) { const template=templates.get(name); if (!template)
 export async function loadAssetLibrary() {
   const names=['astronaut','room-airlock','room-maintenance','room-habitat','room-core',...DEVICE_KINDS.map(k=>`device-${k}`)];
   const loader=new GLTFLoader();const failures=[];
-  await Promise.all(names.map(async name=>{try {const gltf=await loader.loadAsync(new URL(`./assets/models/${name}.glb`,import.meta.url).href);const scene=gltf.scene.children.length===1?gltf.scene.children[0]:gltf.scene;scene.animations=gltf.animations;scene.userData.assetId=`orbit-fall.${name}`;scene.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;}});templates.set(name,scene);} catch(error){failures.push({name,message:error.message});}}));
+  await Promise.all(names.map(async name=>{try {const gltf=await loader.loadAsync(new URL(`./assets/models/${name}.glb`,import.meta.url).href);const scene=gltf.scene.children.length===1?gltf.scene.children[0]:gltf.scene;scene.animations=gltf.animations;scene.userData.assetId=`orbit-fall.${name}`;scene.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;if(o.isSkinnedMesh)o.material=Array.isArray(o.material)?o.material.map(skinnedMaterial):skinnedMaterial(o.material);}});templates.set(name,scene);} catch(error){failures.push({name,message:error.message});}}));
   return {loaded:templates.size,failed:failures};
 }
 export function createRoomKit(theme='maintenance') { return fork(`room-${theme}`,()=>buildRoom(theme)); }
@@ -116,7 +129,7 @@ function buildAstronaut() {
   // A real skin carries the pressure garment; rigid suit shells follow the same bones.
   const garment=box(.56,.65,.35);const count=garment.attributes.position.count;const indices=new Uint16Array(count*4),weights=new Float32Array(count*4);for(let i=0;i<count;i++)weights[i*4]=1;
   garment.setAttribute('skinIndex',new THREE.Uint16BufferAttribute(indices,4));garment.setAttribute('skinWeight',new THREE.Float32BufferAttribute(weights,4));
-  const body=new THREE.SkinnedMesh(garment,materials.dark);body.name='pressure-garment';g.add(body);g.updateMatrixWorld(true);body.bind(new THREE.Skeleton(bones));body.castShadow=true;
+  const body=new THREE.SkinnedMesh(garment,skinnedMaterial(materials.dark));body.name='pressure-garment';g.add(body);g.updateMatrixWorld(true);body.bind(new THREE.Skeleton(bones));body.castShadow=true;
   panel(chest,'chest-shell',[.62,.49,.41],[0,-.06,.015],'porcelain');panel(chest,'chest-console',[.31,.21,.08],[0,-.05,.27],'dark');panel(chest,'life-status',[.17,.045,.02],[0,0,.32],'cyan');
   panel(chest,'chest-stripe',[.59,.065,.045],[0,-.2,.24],'amber');panel(hips,'hip-belt',[.62,.14,.44],[0,-.08,0],'trim');
   mesh(head,'helmet-shell',new THREE.SphereGeometry(.32,18,12),'porcelain',[0,.08,0]);mesh(head,'visor',new THREE.SphereGeometry(.282,18,10,0,Math.PI*2,0,Math.PI*.53),'glass',[0,.08,.08],[Math.PI/2,0,0]);
@@ -136,7 +149,7 @@ export function animateAstronaut(g,state='idle',time=0,dt=1/60) {
 /** Clears per-instance animation state. Shared library geometry/materials are retained
  * until the runtime is disposed; call disposeAssetLibrary when leaving the game. */
 export function disposeObject(g){g.userData.mixer?.stopAllAction();g.userData.mixer?.uncacheRoot(g);g.traverse(o=>{if(o.userData.uniqueStateMaterial)o.material?.dispose();if(g.userData.proceduralFallback)o.geometry?.dispose();});g.removeFromParent();}
-export function disposeAssetLibrary(){const geometries=new Set(),mats=new Set();for(const g of templates.values())g.traverse(o=>{if(o.geometry)geometries.add(o.geometry);if(o.material)mats.add(o.material);});for(const x of geometries)x.dispose();for(const x of mats)x.dispose();templates.clear();for(const x of Object.values(materials))x.dispose();}
+export function disposeAssetLibrary(){const geometries=new Set(),mats=new Set();for(const g of templates.values())g.traverse(o=>{if(o.geometry)geometries.add(o.geometry);if(o.material)mats.add(o.material);});for(const x of geometries)x.dispose();for(const x of mats)x.dispose();templates.clear();for(const x of skinnedMaterials.values())if(!mats.has(x))x.dispose();skinnedMaterials.clear();for(const x of instancedMaterials.values())x.dispose();instancedMaterials.clear();for(const x of Object.values(materials))x.dispose();}
 
 // Wall-mounted room storytelling stays outside the navigable collider envelope.
 export function createRoomDetails(room){
