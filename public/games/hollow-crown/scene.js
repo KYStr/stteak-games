@@ -1,5 +1,7 @@
 import {prepareCameraShake} from './camera-shake.js';
-import {ownNumericFields} from './numeric-fields.js';
+import {writePerformanceNow} from './performance-clock.js';
+import {advanceActorMixer} from './animation-clock.js';
+import {ownNumericFields,ownTypedNumericFields,numericStorage} from './numeric-fields.js';
 import {clamp} from './numeric.js';
 import {prepareCameraMatrices,prepareActorMatrices,updateActorMatrices,setEulerAxis,copyOrientation,copyOrientationSlots,writeEulerQuaternion,ownTransforms,ownVector,prepareActorPresentation,lookAtCamera,setEuler} from './actor-matrices.js';
 import { NumericRing } from './ring-buffer.js';
@@ -36,6 +38,24 @@ export function projectMotionSlots(input,out,at,m,p){
   const w=1/(m[3]*x+m[7]*y+m[11]*z+m[15]),a=(m[0]*x+m[4]*y+m[8]*z+m[12])*w,b=(m[1]*x+m[5]*y+m[9]*z+m[13])*w,c=(m[2]*x+m[6]*y+m[10]*z+m[14])*w;
   const v=1/(p[3]*a+p[7]*b+p[11]*c+p[15]);out[at]=(p[0]*a+p[4]*b+p[8]*c+p[12])*v;out[at+1]=(p[1]*a+p[5]*b+p[9]*c+p[13])*v;out[at+2]=(p[2]*a+p[6]*b+p[10]*c+p[14])*v;
 }
+// Numeric kernels have no object-field numeric stores or vendor calls.
+function shakeIdle(values,clock){
+  if(values[0]<values[1]||!(typeof clock==='number'?clock>=0:clock[4]>=0))return false;
+  // NaN ages retain the active path's original propagation.
+  if(!(values[0]>=values[1]))return false;
+  if(values[0]!==values[1])values[0]=values[1];if(values[2]!==0)values[2]=0;return true;
+}
+function readActorPose(work,values,data,history,first){
+  work[0]=values?values[0]:Number.isFinite(data.x)?data.x:0;work[1]=values?values[1]:Number.isFinite(data.z)?data.z:0;work[2]=values?values[2]:Number.isFinite(data.angle)?data.angle:0;
+  for(let i=0;i<3;i++)if(work[i]-work[i]!==0)work[i]=0;
+  return first||work[0]!==history[0]||work[1]!==history[1];
+}
+function writeActorPose(pose,history,work){
+  history[0]=work[0];history[1]=work[1];
+  const position=pose.position,rotation=pose.rotation;
+  if(position[0]!==work[0]||position[1]!==.015||position[2]!==work[1]){position[0]=work[0];position[1]=.015;position[2]=work[1];}
+  if(rotation[1]!==work[2]){rotation[1]=work[2];writeEulerQuaternion(rotation,pose.quaternion);}
+}
 export class SceneView {
   constructor(canvas,options={}) {
     this.canvas=canvas;this.options=options;this.frameClock=options.frameClock||null;this.preferredQuality=options.quality||'auto';this.quality='high';this.disposed=false;
@@ -46,12 +66,12 @@ export class SceneView {
     this.renderer.outputColorSpace=THREE.SRGBColorSpace;this.renderer.toneMapping=THREE.ACESFilmicToneMapping;this.renderer.toneMappingExposure=1.22;
     this.renderer.shadowMap.enabled=this.quality!=='low';this.renderer.shadowMap.type=THREE.PCFSoftShadowMap;
     this.scene=new THREE.Scene();this.scene.background=new THREE.Color(0x111a20);this.scene.fog=new THREE.FogExp2(0x111a20,.014);
-    this.camera=prepareCameraMatrices(new THREE.OrthographicCamera(-15,15,10,-10,.1,100));this.camera.position.set(0,23,22);ownNumericFields(this.camera,['zoom']);
+    this.camera=prepareCameraMatrices(new THREE.OrthographicCamera(-15,15,10,-10,.1,100));this.camera.position.set(0,23,22);this.cameraZoom=ownTypedNumericFields(this.camera,['zoom']);
     this.lookTarget=ownVector(new THREE.Vector3());this.focus=ownVector(new THREE.Vector3());this.camera.lookAt(0,0,0);this.raycaster=new THREE.Raycaster();this.ground=new THREE.Plane(new THREE.Vector3(0,1,0),0);
     this.warningCue=new WarningCueView(this.renderer,this.scene,this.camera); // 同一主renderer的私有提交receipt，不增加畫面或pass。
-    this.cameraShake=prepareCameraShake({age:.18,duration:.18,strength:0,offset:ownVector(new THREE.Vector3())});
-    this.assetErrors=new Set();this.kit=createKit(THREE,{simpleLighting:this.softwareRenderer,simpleGeometry:this.softwareRenderer,textureBaseUrl:new URL('./assets/textures/',import.meta.url),onTextureError:file=>this.handleTextureError(file)});this.actors=new Map();this.actorList=[];this.actorBatches=new Map();this.batchList=[];this.sourceIds=new Map();this.warningList=[];this.projectileList=[];this.effectList=[];this.warningGroups=new Map();this.warningGeometryCache=new Map();this.projectileGroups=new Map();this.effectGroups=new Map();this.extraGeometries=[];this.extraMaterials=[];
-    this.actorGeometryCache=new Map();this.propGeometryCache=new Map();this.roomRoot=new THREE.Group();this.roomRoot.name='room-visuals';this.scene.add(this.roomRoot);this.decorationRoot=new THREE.Group();this.decorationRoot.name='room-theme-decoration';this.scene.add(this.decorationRoot);this.obstacles=[];this.roomSignature='';this.frames=new NumericRing(720);this.renderTimes=new NumericRing(720);this.healthBacks=[];this.actorPool=new Map();this.motionClock=new Float64Array(1);this.actorTime=new Float64Array(5);this.motionWork=new Float64Array(16);this.motionWork[0]=NaN;this.motionWork[1]=NaN;this.projectionWork=new Float64Array(6);this.motionPoint=new Float64Array(3);this.cameraWork=new Float64Array(17);this.frameCount=0;this.lastPlayerPosition=new THREE.Vector2();
+    this.cameraShake=prepareCameraShake({age:.18,duration:.18,strength:0,offset:ownVector(new THREE.Vector3())});this.shakeValues=this.cameraShake.values;this.shakeOffset=this.cameraShake.offset.values;
+    this.assetErrors=new Set();this.kit=createKit(THREE,{simpleLighting:this.softwareRenderer,simpleGeometry:this.softwareRenderer,textureBaseUrl:new URL('./assets/textures/',import.meta.url),onTextureError:file=>this.handleTextureError(file)});this.actors=new Map();this.playerActor=null;this.playerActorRevision=-1;this.actorList=[];this.actorRevision=0;this.rosterIds=[];this.rosterTypes=[];this.rosterActors=[];this.rosterRevision=-1;this.healthRevision=-1;this.actorBatches=new Map();this.batchList=[];this.sourceIds=new Map();this.warningList=[];this.projectileList=[];this.effectList=[];this.warningGroups=new Map();this.warningGeometryCache=new Map();this.projectileGroups=new Map();this.effectGroups=new Map();this.extraGeometries=[];this.extraMaterials=[];
+    this.actorGeometryCache=new Map();this.propGeometryCache=new Map();this.roomRoot=new THREE.Group();this.roomRoot.name='room-visuals';this.scene.add(this.roomRoot);this.decorationRoot=new THREE.Group();this.decorationRoot.name='room-theme-decoration';this.scene.add(this.decorationRoot);this.obstacles=[];this.roomSignature='';this.frames=new NumericRing(720);this.renderTimes=new NumericRing(720);this.healthBacks=[];this.actorPool=new Map();this.motionClock=new Float64Array(1);this.actorTime=new Float64Array(5);this.motionWork=new Float64Array(16);this.motionWork[0]=NaN;this.motionWork[1]=NaN;this.projectionWork=new Float64Array(6);this.motionPoint=new Float64Array(3);this.billboardOrientation=new Float64Array(8);this.billboardOrientation[0]=NaN;this.cameraWork=new Float64Array(17);this.frameCount=0;this.liveStamp=0;
     this.ambient=new THREE.HemisphereLight(0xb6d3e4,0x24222a,2.5);this.scene.add(this.ambient);
     this.sun=new THREE.DirectionalLight(0xffd4a1,3.1);this.sun.position.set(-7,16,-6);this.sun.castShadow=true;
     Object.assign(this.sun.shadow.camera,{left:-15,right:15,top:15,bottom:-15,near:.5,far:45});this.sun.shadow.bias=-.0004;this.sun.shadow.normalBias=.035;this.sun.shadow.mapSize.set(1024,1024);this.scene.add(this.sun);
@@ -59,7 +79,7 @@ export class SceneView {
     this.lanternLight=new THREE.PointLight(0xff8038,4,12,2);this.lanternLight.position.set(0,3,-7);this.scene.add(this.lanternLight);
     this.staticRoot=new THREE.Group();this.scene.add(this.staticRoot);this.buildEnvironment();
     if(this.softwareRenderer){this.bakeStatic(this.staticRoot);this.rigidStream=new RigidBatch(THREE);this.scene.add(this.rigidStream.mesh);}
-    this.playerMarker=ownTransforms(this.makeRing(.68,.77,0xd7c28d,.85));this.playerMarker.rotation.x=-Math.PI/2;this.playerMarker.position.y=.035;this.scene.add(this.playerMarker);
+    this.playerMarker=ownTransforms(this.makeRing(.68,.77,0xd7c28d,.85));this.playerMarkerOpacity=ownTypedNumericFields(this.playerMarker.material,['opacity']);this.playerMarker.rotation.x=-Math.PI/2;this.playerMarker.position.y=.035;this.scene.add(this.playerMarker);
     this.facingMarker=new THREE.Mesh(this.ownGeometry(new THREE.ConeGeometry(.12,.35,3)),this.ownMaterial(new THREE.MeshBasicMaterial({color:0xf2d5a4,depthTest:false})));ownTransforms(this.facingMarker);this.facingMarker.rotation.x=Math.PI/2;this.facingMarker.renderOrder=21;this.scene.add(this.facingMarker);
     // 圖形context切換只清呈現receipt，恢復後必等下一個主render。
     this.onContextLost=e=>{e.preventDefault();this.contextLost=true;this.warningCue.invalidate();options.onCueClear?.();options.onContextLost?.();};this.onContextRestored=()=>{this.contextLost=false;this.warningCue.invalidate();options.onCueClear?.();options.onContextRestored?.();}; // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
@@ -70,7 +90,12 @@ export class SceneView {
     // Every warmed rig is the same bounded pool later borrowed by real encounters.
     if(this.rigidStream)this.rigidStream.mesh.visible=false;
     for(const room of [...ROOMS,BOSS_ROOM]){this.buildRoom(room);this.renderer.render(this.scene,this.camera);}
-    for(const type of ['infantry','lancer','arbalest','cinderbug','shieldguard','crown','bellwarden']){const count=type==='crown'||type==='bellwarden'?1:4;for(let i=0;i<count;i++){const actor=this.createActor('warm-'+i,type);for(const action of Object.values(actor.actions)){action.reset().play();actor.mixer.update(1/60);actor.mixer.stopAllAction();}}if(!this.softwareRenderer)this.updateActorBatches();for(let i=0;i<count;i++)this.removeActor('warm-'+i);}
+    for(const type of ['infantry','lancer','arbalest','cinderbug','shieldguard','crown','bellwarden']){
+      const count=type==='crown'||type==='bellwarden'?1:4;
+      for(let i=0;i<count;i++){const actor=this.createActor('warm-'+i,type);for(const action of Object.values(actor.actions)){action.reset().play();actor.mixer.update(1/60);actor.mixer.stopAllAction();}}
+      try{this.warmActorBatches();}
+      finally{for(let i=0;i<count;i++)this.removeActor('warm-'+i);this.updateActorBatches();}
+    }
     this.buildRoom(ROOMS[0]);
     if(this.rigidStream)this.rigidStream.mesh.visible=false;
     // These shared shapes are otherwise first uploaded by a real bolt and enemy damage.
@@ -80,6 +105,26 @@ export class SceneView {
     this.renderer.render(this.scene,this.camera);this.scene.remove(warmBolt,warmHealth);
     this.resizeObserver=typeof ResizeObserver!=='undefined'?new ResizeObserver(()=>this.resize()):null;this.resizeObserver?.observe(canvas);this.setQuality(this.preferredQuality); // 初次由品質套用帶一次resize，原觀察器仍保留。
   }
+  resetStartupPresentation(){
+    // Restore the constructor's camera/clock state; first interactive camp frame
+    // must not inherit the disposable expedition's focus, shake or animation age.
+    this.focus.values.fill(0);this.lookTarget.values.fill(0);this.camera.position.set(0,23,22);
+    this.cameraZoom[0]=1;this.camera.updateProjectionMatrix();this.camera.lookAt(0,0,0);this.camera.updateMatrixWorld();
+    this.motionClock[0]=0;this.motionWork.fill(0);this.motionWork[0]=NaN;this.motionWork[1]=NaN;
+    this.cameraShake.values[0]=this.cameraShake.values[1];this.cameraShake.values[2]=0;this.cameraShake.offset.values.fill(0);
+    for(const actor of this.actorList){actor.mixer.stopAllAction();actor.mixer.setTime(0);actor.current=null;actor.first=true;actor.lastAttack=null;}
+    this.frames.length=this.frames.cursor=this.renderTimes.length=this.renderTimes.cursor=this.frameCount=0;
+    this.warningCue.invalidate();
+  }
+  warmActorBatches(){
+    // Finite startup only. Upload while the borrowed rigs still populate every
+    // prepared batch, including the arbalest cone. Restore flags even on failure.
+    this.updateActorBatches();
+    const meshes=this.rigidStream?[this.rigidStream.mesh]:this.batchList.map(batch=>batch.mesh);
+    const flags=meshes.map(mesh=>[mesh.visible,mesh.frustumCulled]);
+    try{for(const mesh of meshes){mesh.frustumCulled=false;mesh.visible=mesh===this.rigidStream?.mesh?this.rigidStream.count>0:mesh.count>0;}this.renderer.render(this.scene,this.camera);}
+    finally{for(let i=0;i<meshes.length;i++){meshes[i].visible=flags[i][0];meshes[i].frustumCulled=flags[i][1];}}
+  }
   ownGeometry(g){this.extraGeometries.push(g);return g;}
   ownMaterial(m){this.extraMaterials.push(m);return m;}
   queueCameraShake(type){
@@ -88,15 +133,22 @@ export class SceneView {
     values[2]=Math.min(.085,Math.max(strength,values[2]*remaining*remaining));values[0]=0;
   }
   updateCameraShake(clock,enabled){
-    const shake=this.cameraShake,values=shake.values||prepareCameraShake(shake).values,offset=shake.offset.values;if(offset){offset[0]=0;offset[1]=0;offset[2]=0;}else shake.offset.set(0,0,0);
-    if(values[0]>=values[1]&&(typeof clock==='number'?clock:clock[4])>=0){if(values[0]!==values[1])values[0]=values[1];if(values[2]!==0)values[2]=0;return;}
+    // Constructor-owned references keep the ordinary idle path out of accessors.
+    // The fallback prepares caller-created test/embed views once, never per frame.
+    if(!this.shakeValues){const shake=prepareCameraShake(this.cameraShake);this.shakeValues=shake.values;this.shakeOffset=shake.offset.values;}
+    const values=this.shakeValues,offset=this.shakeOffset;
+    if(offset){if(offset[0]!==0||1/offset[0]<0)offset[0]=0;if(offset[1]!==0||1/offset[1]<0)offset[1]=0;if(offset[2]!==0||1/offset[2]<0)offset[2]=0;}else this.cameraShake.offset.set(0,0,0);
+    if(shakeIdle(values,clock))return;
+    const work=this.motionWork;if(typeof clock==='number')work[7]=clock;else work[7]=clock[4];
     if(!enabled){values[0]=values[1];values[2]=0;return;}
-    const dt=typeof clock==='number'?clock:clock[4];values[0]=Math.min(values[1],values[0]+dt);
+    values[0]=Math.min(values[1],values[0]+work[7]);
     if(values[0]>=values[1]){values[2]=0;return;}
-    const envelope=(1-values[0]/values[1])**2,amplitude=values[2]*envelope;
-    const work=this.motionWork;work[8]=Math.sin(values[0]*83+1.1)*amplitude;work[9]=Math.cos(values[0]*71+.4)*amplitude*.6;
-    work[10]=Math.sqrt(work[8]*work[8]+work[9]*work[9]);const reciprocal=1/(work[10]||1),limited=work[10]<.09?work[10]:.09;
-    if(offset){offset[0]=work[8]*reciprocal*limited;offset[2]=work[9]*reciprocal*limited;}else{shake.offset.x=work[8]*reciprocal*limited;shake.offset.y=0;shake.offset.z=work[9]*reciprocal*limited;}
+    // Keep the envelope, amplitude and limiter in view-owned storage across the
+    // transcendental calls; retain the exact original arithmetic and clamping.
+    work[14]=(1-values[0]/values[1])**2;work[15]=values[2]*work[14];
+    work[8]=Math.sin(values[0]*83+1.1)*work[15];work[9]=Math.cos(values[0]*71+.4)*work[15]*.6;
+    work[10]=Math.sqrt(work[8]*work[8]+work[9]*work[9]);work[7]=1/(work[10]||1);work[14]=work[10]<.09?work[10]:.09;
+    if(offset){offset[0]=work[8]*work[7]*work[14];offset[2]=work[9]*work[7]*work[14];}else{this.cameraShake.offset.x=work[8]*work[7]*work[14];this.cameraShake.offset.y=0;this.cameraShake.offset.z=work[9]*work[7]*work[14];}
   }
   handleTextureError(file){
     if(this.disposed)return;
@@ -149,13 +201,13 @@ export class SceneView {
     this.sparkBatch=new THREE.InstancedMesh(this.effectGeometry,this.effectMaterial,196);this.sparkBatch.frustumCulled=false;prepareUploadRange(this.sparkBatch.instanceMatrix);this.scene.add(this.sparkBatch);
     this.boltGeometry=this.ownGeometry(new THREE.ConeGeometry(.065,.7,4));this.boltGeometry.name='shared-crossbow-bolt';this.boltMaterial=this.ownMaterial(this.simpleMaterial({color:0xffc28d,emissive:0xb54724,emissiveIntensity:.8,metalness:.5,roughness:.4}));
     this.contactGeometry=this.ownGeometry(new THREE.CircleGeometry(.6,20));this.contactMaterial=this.ownMaterial(new THREE.MeshBasicMaterial({color:0x040c10,transparent:true,opacity:.27,depthWrite:false}));
-    this.healthGeometry=this.ownGeometry(new THREE.PlaneGeometry(1,1));this.healthGeometry.name='shared-actor-health-plane';this.healthBackMaterial=this.ownMaterial(new THREE.MeshBasicMaterial({color:0x071218,transparent:true,opacity:.8,depthTest:false,depthWrite:false}));this.healthFrontMaterial=this.ownMaterial(new THREE.MeshBasicMaterial({color:0xee9869,depthTest:false,depthWrite:false}));
+    this.healthGeometry=this.ownGeometry(new THREE.PlaneGeometry(1,1));this.healthGeometry.name='shared-actor-health-plane';this.healthBackMaterial=this.ownMaterial(new THREE.MeshBasicMaterial({color:0x071218,transparent:true,opacity:.8,depthTest:false,depthWrite:false}));ownNumericFields(this.healthBackMaterial,['opacity']);this.healthFrontMaterial=this.ownMaterial(new THREE.MeshBasicMaterial({color:0xee9869,depthTest:false,depthWrite:false}));
     this.puddleGeometry=this.ownGeometry(new THREE.CylinderGeometry(1,1,.014,24));this.puddleMaterial=this.ownMaterial(this.simpleMaterial({color:0x578797,metalness:.45,roughness:.22,transparent:true,opacity:.24,depthWrite:false}));
     this.emberVeinGeometry=this.ownGeometry(new THREE.BoxGeometry(.035,.012,1));this.emberVeinMaterial=this.ownMaterial(this.simpleMaterial({color:0xa85b34,emissive:0xc64d1f,emissiveIntensity:.7,roughness:.8}));
     this.rubblePositions=[[-9.8,0,-7],[9.8,0,-5],[-9.7,0,5],[9.8,0,7],[-7,0,-10],[6,0,-10],[-6,0,10],[7,0,10]];
     this.staticRoot.add(this.instanceProp('rubble',this.rubblePositions));
   }
-  buildRoom(room={},phase='combat') {
+  buildRoom(room=EMPTY_SETTINGS,phase='combat') {
     if(this.lastRoomObject===room&&this.lastRoomRevision===(room.revision||0)&&this.lastRoomQuality===this.quality)return;this.lastRoomObject=room;this.lastRoomRevision=room.revision||0;this.lastRoomQuality=this.quality;this.roomSignature=room.id;
     for(const o of this.obstacles)for(const m of o.materials)m.dispose();this.obstacles=[];this.roomRoot.traverse(n=>{if(n.isInstancedMesh)n.dispose();});this.roomRoot.clear();this.decorationRoot.traverse(n=>{if(n.isInstancedMesh)n.dispose();});this.decorationRoot.clear();this.decorationRoot.userData.bakedGeometry?.dispose();this.decorationRoot.userData.bakedGeometry=null;
     const themeId=THEME[room.theme]?room.theme:phase==='tutorial'?'tutorial':'ash';const theme=THEME[themeId];this.floor.material.color.set(theme.floor);this.sun.color.set(theme.light);this.ambient.color.set(theme.fill);this.scene.background.set(theme.fog);this.scene.fog.color.set(theme.fog);this.lanternLight.color.set(themeId==='blue'?0x93d8ee:0xff8038);
@@ -164,7 +216,7 @@ export class SceneView {
       const o=obstacles[index];const group=new THREE.Group();group.name='obstacle-'+index;group.position.set(finite(o.x),0,finite(o.z));const materials=[];
       const radius=finite(o.r,.7),w=finite(o.w,radius*2),d=finite(o.d,radius*2),height=finite(o.h,o.r?1.7:.9);
       const template=this.instanceProp(o.r?'pillar':'wall',[[0,0,0]],this.quality==='low');template.scale.set(w/(o.r?1.15:2),height/(o.r?3.02:1.1),d/(o.r?1.15:.5));
-      template.traverse(node=>{if(node.isMesh){node.material=node.material.clone();node.material.transparent=true;materials.push(node.material);}});group.add(template);group.userData.collisionSource=o;this.roomRoot.add(group);ownTransforms(group);for(let i=0;i<materials.length;i++)ownNumericFields(materials[i],['opacity']);this.obstacles.push(ownNumericFields({group,materials,w,d,height},['w','d','height']));
+      template.traverse(node=>{if(node.isMesh){node.material=node.material.clone();node.material.transparent=true;materials.push(node.material);}});group.add(template);group.userData.collisionSource=o;this.roomRoot.add(group);ownTransforms(group);const opacitySlots=[];for(let i=0;i<materials.length;i++)opacitySlots.push(ownTypedNumericFields(materials[i],['opacity']));this.obstacles.push(ownNumericFields({group,materials,opacitySlots,w,d,height},['w','d','height']));
     }
     this.altar.visible=true;
     if(themeId==='ember'){
@@ -196,7 +248,7 @@ export class SceneView {
     if(this.softwareRenderer)this.bakeStatic(this.decorationRoot);
   }
   createActor(id,type,skin) {
-    const resolved=ALIASES[type]||type||'infantry';const key=resolved+':'+skin,pool=this.actorPool.get(key);if(pool?.length){const a=pool.pop();a.id=id;a.first=true;a.current=null;a.lastAttack=null;this.actors.set(id,a);this.actorList.push(a);this.scene.add(a.health,a.contact);return a;}const model=this.kit.makeActor(resolved,{skin});model.group.position.y=.015;
+    const resolved=ALIASES[type]||type||'infantry';const key=resolved+':'+skin,pool=this.actorPool.get(key);if(pool?.length){const a=pool.pop();a.id=id;a.first=true;a.current=null;a.lastAttack=null;this.actors.set(id,a);this.actorList.push(a);this.actorRevision=(this.actorRevision||0)+1;this.scene.add(a.health,a.contact);return a;}const model=this.kit.makeActor(resolved,{skin});model.group.position.y=.015;
     // Logical rigs feed the world-space instance matrices below. Keep them detached
     // so the renderer does not traverse and recompute their invisible meshes again.
     const mixer=ownNumericFields(new THREE.AnimationMixer(model.group),['time','timeScale']),actions={};for(const clip of model.clips)actions[clip.name]=mixer.clipAction(clip);
@@ -217,7 +269,7 @@ export class SceneView {
       bakedParts=templates.map(t=>({...t,bone:model.group.getObjectByName(t.boneName)}));
     }
     for(const action of Object.values(actions))ownNumericFields(action,['time','timeScale','weight','_effectiveTimeScale','_effectiveWeight']);
-    let boneCount=0;model.group.traverse(node=>{if(node.isBone)boneCount++;});const a={...model,bakedParts,contact,boneCount,id,type:resolved,skin,mixer,actions,current:null,health,healthFront:front,meshes,positionHistory:new Float64Array([0,0,NaN,NaN,NaN,0]),matrixNodes:prepareActorMatrices(model.group),batchParts:null,first:true,lastAttack:null};prepareActorPresentation(a);if(!this.softwareRenderer)this.prepareActorBatches(a);this.actors.set(id,a);this.actorList.push(a);return a;
+    let boneCount=0;model.group.traverse(node=>{if(node.isBone)boneCount++;});const a={...model,bakedParts,contact,boneCount,id,type:resolved,skin,mixer,actions,current:null,health,healthFront:front,meshes,positionHistory:new Float64Array([0,0,NaN,NaN,NaN,0]),matrixNodes:prepareActorMatrices(model.group),batchParts:null,first:true,lastAttack:null};prepareActorPresentation(a);if(!this.softwareRenderer)this.prepareActorBatches(a);this.actors.set(id,a);this.actorList.push(a);this.actorRevision=(this.actorRevision||0)+1;return a;
   }
   setActorAction(a,data,action,isPlayer){
     const prev=a.actions[a.current],next=a.actions[action]||a.actions.idle;next.reset();next.enabled=true;next.setEffectiveWeight(1);const speed=isPlayer&&action==='light'?.17/Math.max(.05,finite(data.attack?.activeStart,.095)):!isPlayer&&action==='attack'?1.8:1;next.setEffectiveTimeScale(speed);const oneShot=ONE_SHOT_ACTIONS.includes(action);next.setLoop(oneShot?THREE.LoopOnce:THREE.LoopRepeat,oneShot?1:Infinity);next.clampWhenFinished=oneShot;if(!isPlayer&&action==='attack')next.time=.17;next.play();if(prev&&prev!==next)prev.crossFadeTo(next,action==='attack'?.025:.07,false);a.current=action;
@@ -227,30 +279,38 @@ export class SceneView {
     else this.animateActorFrame(a,data,clock,isPlayer);
   }
   animateActorFrame(a,data,clock,isPlayer){
-    const dt=clock[4],pose=a.presentation;
-    const x=Number.isFinite(data.x)?data.x:0,z=Number.isFinite(data.z)?data.z:0,angle=Number.isFinite(data.angle)?data.angle:0,oldX=a.positionHistory[0],oldZ=a.positionHistory[1],first=a.first,translated=first||x!==oldX||z!==oldZ;
-    const raw=isPlayer?data.action:data.state;let action=actionAliases[raw]||'idle';if(isPlayer&&raw==='charge'&&data.attack)action='light';if((!raw||raw==='idle')&&!first&&((x-oldX)**2+(z-oldZ)**2)>.000001)action='run';if(data.hp<=0)action='death';
-    a.positionHistory[0]=x;a.positionHistory[1]=z;a.first=false;
-    if(pose.position[0]!==x||pose.position[1]!==.015||pose.position[2]!==z){pose.position[0]=x;pose.position[1]=.015;pose.position[2]=z;}
-    // Camp presentation may override this rotation; compare the actual pose.
-    if(pose.rotation[1]!==angle){pose.rotation[1]=angle;writeEulerQuaternion(pose.rotation,pose.quaternion);}
+    // Backing stores are immutable for an owner; pooled actors must invalidate
+    // on data identity, including replacement entities with an unchanged id.
+    if(a.numericOwner!==data||!a.numericValues){a.numericOwner=data;a.numericValues=numericStorage(data);}
+    const pose=a.presentation,values=a.numericValues,work=pose.numeric;
+    const first=a.first,translated=readActorPose(work,values,data,a.positionHistory,first);
+    const raw=isPlayer?data.action:data.state;let action=actionAliases[raw]||'idle';if(isPlayer&&raw==='charge'&&data.attack)action='light';if((!raw||raw==='idle')&&!first&&((work[0]-a.positionHistory[0])**2+(work[1]-a.positionHistory[1])**2)>.000001)action='run';work[3]=values?values[3]:data.hp;if(work[3]<=0)action='death';
+    writeActorPose(pose,a.positionHistory,work);a.first=false;
     if(action!==a.current||isPlayer&&data.attack&&data.attack!==a.lastAttack)this.setActorAction(a,data,action,isPlayer);
-    a.lastAttack=data.attack;a.mixer.update(dt);
-    const contactWasVisible=a.contact.visible;a.contact.visible=this.quality==='low'&&data.hp>0;
-    if(a.contact.visible&&(translated||!contactWasVisible)){pose.contactPosition[0]=x;pose.contactPosition[1]=.01;pose.contactPosition[2]=z;const size=a.type==='crown'||a.type==='bellwarden'?1.6:1;pose.contactScale[0]=size;pose.contactScale[1]=size;pose.contactScale[2]=size;}
-    const dead=data.hp<=0;a.group.visible=!dead||a.actions.death.time<.8;
+    a.lastAttack=data.attack;advanceActorMixer(a.mixer,clock);
+    this.presentActorPose(a,data,isPlayer,translated);
+  }
+  presentActorPose(a,data,isPlayer,translated){
+    const pose=a.presentation,values=a.numericValues,work=pose.numeric;
+    const contactWasVisible=a.contact.visible;a.contact.visible=this.quality==='low'&&work[3]>0;
+    if(a.contact.visible&&(translated||!contactWasVisible)){pose.contactPosition[0]=work[0];pose.contactPosition[1]=.01;pose.contactPosition[2]=work[1];const size=a.type==='crown'||a.type==='bellwarden'?1.6:1;pose.contactScale[0]=size;pose.contactScale[1]=size;pose.contactScale[2]=size;}
+    const dead=work[3]<=0;a.group.visible=!dead||this.deathVisible(a);
     const healthWasVisible=a.health.visible;
     if(isPlayer||dead)a.health.visible=false;
     else{
-      const hp=Number.isFinite(data.hp)?data.hp:1,maximum=Number.isFinite(data.maxHp)?data.maxHp:1,maxHp=maximum<1?1:maximum;a.health.visible=hp<maxHp;
+      work[4]=values?values[4]:Number.isFinite(data.maxHp)?data.maxHp:1;work[5]=(values?work[3]-work[3]===0:Number.isFinite(data.hp))?work[3]:1;if(work[4]-work[4]!==0||work[4]<1)work[4]=1;a.health.visible=work[5]<work[4];
       if(a.health.visible){
-        if(translated||!healthWasVisible){pose.healthPosition[0]=x;pose.healthPosition[1]=a.type==='crown'?3.2:a.type==='bellwarden'?3:a.type==='cinderbug'?1.1:2;pose.healthPosition[2]=z;}
-        if(this.camera.quaternion.values)copyOrientationSlots(pose.healthQuaternion,pose.healthRotation,this.camera.quaternion.values,this.cameraWork);else copyOrientation(a.health,this.camera,this.cameraWork);
-        if(a.positionHistory[2]!==hp||a.positionHistory[3]!==maxHp){const ratio=hp/maxHp;a.positionHistory[2]=hp;a.positionHistory[3]=maxHp;pose.frontScale[0]=.71*ratio;pose.frontPosition[0]=-.355*(1-ratio);}
+        if(translated||!healthWasVisible){pose.healthPosition[0]=work[0];pose.healthPosition[1]=a.type==='crown'?3.2:a.type==='bellwarden'?3:a.type==='cinderbug'?1.1:2;pose.healthPosition[2]=work[1];}
+        if(this.billboardOrientation){const orientation=this.billboardOrientation,q=pose.healthQuaternion,e=pose.healthRotation;
+          if(q[0]!==orientation[0]||q[1]!==orientation[1]||q[2]!==orientation[2]||q[3]!==orientation[3]){for(let i=0;i<4;i++)q[i]=orientation[i];for(let i=0;i<3;i++)e[i]=orientation[i+4];}
+        }else if(this.camera.quaternion.values)copyOrientationSlots(pose.healthQuaternion,pose.healthRotation,this.camera.quaternion.values,this.cameraWork);else copyOrientation(a.health,this.camera,this.cameraWork);
+        if(a.positionHistory[2]!==work[5]||a.positionHistory[3]!==work[4]){work[6]=work[5]/work[4];a.positionHistory[2]=work[5];a.positionHistory[3]=work[4];pose.frontScale[0]=.71*work[6];pose.frontPosition[0]=-.355*(1-work[6]);}
       }
     }
-    if(isPlayer){if(translated){const marker=this.playerMarker.position.values;marker[0]=x;marker[1]=.035;marker[2]=z;}if(translated||a.positionHistory[4]!==angle){a.positionHistory[4]=angle;const facing=this.facingMarker.position.values;facing[0]=x+Math.sin(angle)*.93;facing[1]=.07;facing[2]=z+Math.cos(angle)*.93;a.positionHistory[5]=-angle;setEulerAxis(this.facingMarker,2,a.positionHistory,5);}this.playerMarker.material.opacity=data.invuln>0?.45:.85;}
+    if(isPlayer){if(translated){const marker=this.playerMarker.position.values;marker[0]=work[0];marker[1]=.035;marker[2]=work[1];}if(translated||a.positionHistory[4]!==work[2]){a.positionHistory[4]=work[2];const facing=this.facingMarker.position.values;facing[0]=work[0]+Math.sin(work[2])*.93;facing[1]=.07;facing[2]=work[1]+Math.cos(work[2])*.93;a.positionHistory[5]=-work[2];setEulerAxis(this.facingMarker,2,a.positionHistory,5);}const opacity=this.playerMarkerOpacity||(this.playerMarkerOpacity=numericStorage(this.playerMarker.material)||ownTypedNumericFields(this.playerMarker.material,['opacity']));opacity[0]=(values?values[8]:data.invuln)>0?.45:.85;}
   }
+  deathVisible(a){return a.actions.death.time<.8;}
+
   sourceId(value){
     if(typeof value==='string')return value;
     if(typeof value!=='number')return String(value);
@@ -260,7 +320,7 @@ export class SceneView {
   recycleActors(enemies){
     for(let i=this.actorList.length-1;i>=0;i--){const actor=this.actorList[i];if(actor.id==='player')continue;let present=false;for(let j=0;j<enemies.length;j++)if(this.sourceId(enemies[j].id)===actor.id){present=true;break;}if(!present)this.removeActor(actor.id);}
   }
-  removeActor(id){const a=this.actors.get(id);if(!a)return;a.mixer.stopAllAction();a.lastAttack=null;this.scene.remove(a.group,a.health,a.contact);this.actors.delete(id);const index=this.actorList.indexOf(a);if(index>=0){for(let i=index+1;i<this.actorList.length;i++)this.actorList[i-1]=this.actorList[i];this.actorList.length--;}const key=a.type+':'+a.skin;let pool=this.actorPool.get(key);if(!pool){pool=[];this.actorPool.set(key,pool);}if(pool.length<8)pool.push(a);else a.mixer.uncacheRoot(a.group);}
+  removeActor(id){const a=this.actors.get(id);if(!a)return;a.mixer.stopAllAction();a.lastAttack=null;a.numericOwner=null;a.numericValues=undefined;if(a.warningRecord){a.warningRecord.owner=null;a.warningRecord=null;}this.scene.remove(a.group,a.health,a.contact);this.actors.delete(id);if(id==='player'){this.playerActor=null;this.playerActorRevision=-1;}this.actorRevision=(this.actorRevision||0)+1;const index=this.actorList.indexOf(a);if(index>=0){for(let i=index+1;i<this.actorList.length;i++)this.actorList[i-1]=this.actorList[i];this.actorList.length--;}const key=a.type+':'+a.skin;let pool=this.actorPool.get(key);if(!pool){pool=[];this.actorPool.set(key,pool);}if(pool.length<8)pool.push(a);else a.mixer.uncacheRoot(a.group);}
   prepareActorBatches(actor){
     if(!actor.matrixNodes)actor.matrixNodes=prepareActorMatrices(actor.group);
     const parts=[];
@@ -296,21 +356,21 @@ export class SceneView {
   // iterator results, callback closures or discarded splice-result arrays.
   removeWarning(id){
     const record=this.warningGroups.get(id);if(!record)return;
-    this.scene.remove(record.group);this.releaseWarning(record);this.warningGroups.delete(id);
+    if(record.owner){record.owner.warningRecord=null;record.owner=null;}this.scene.remove(record.group);this.releaseWarning(record);this.warningGroups.delete(id);
     const list=this.warningList;if(list)for(let i=0;i<list.length;i++)if(list[i]===record){for(let j=i+1;j<list.length;j++)list[j-1]=list[j];list.length--;break;}
   }
   pruneWarning(w,id){if(id!=='objective-hazard'&&!this.actors.has(id))this.removeWarning(id);}
   pruneProjectile(obj,id){if(obj.userData.stamp!==this.liveStamp){this.scene.remove(obj);this.projectileGroups.delete(id);const list=this.projectileList;for(let i=0;i<list.length;i++)if(list[i]===obj){for(let j=i+1;j<list.length;j++)list[j-1]=list[j];list.length--;break;}}}
   pruneEffect(record,id){if(record.stamp!==this.liveStamp){this.effectGroups.delete(id);const list=this.effectList;for(let i=0;i<list.length;i++)if(list[i]===record){for(let j=i+1;j<list.length;j++)list[j-1]=list[j];list.length--;break;}}}
   releaseWarning(w){
-    if(w.disposed)return;w.group.visible=false;w.attackRef=null;w.cueKind='none';const entry=this.warningGeometryCache?.get(w.signature);
+    if(w.disposed)return;w.group.visible=false;w.attackRef=null;w.attackValues=undefined;w.cueKind='none';const entry=this.warningGeometryCache?.get(w.signature);
     if(w.sharedGeometries&&entry?.geometries===w.geometries&&entry.pool.length<4)entry.pool.push(w);else this.disposeWarning(w);
   }
   clearWarningGeometryCache(){
     if(!this.warningGeometryCache?.size||this.warningGroups.size)return;
     for(const entry of this.warningGeometryCache.values()){for(const record of entry.pool)this.disposeWarning(record);entry.pool.length=0;for(const geometry of entry.geometries)geometry.dispose();}this.warningGeometryCache.clear();
   }
-  disposeWarning(w){if(w.disposed)return;w.disposed=true;w.group.traverse(n=>{if(n.isInstancedMesh)n.dispose();});if(!w.sharedGeometries)w.geometries.forEach(g=>g.dispose());w.material.dispose();w.tickMaterial?.dispose();w.outlineMaterial.dispose();w.attackRef=null;}
+  disposeWarning(w){if(w.disposed)return;w.disposed=true;w.group.traverse(n=>{if(n.isInstancedMesh)n.dispose();});if(!w.sharedGeometries)w.geometries.forEach(g=>g.dispose());w.material.dispose();w.tickMaterial?.dispose();w.outlineMaterial.dispose();w.attackRef=null;w.attackValues=undefined;}
   getWarningGeometry(shape,range,width,radius,angle,inner,signature){
     const cache=this.warningGeometryCache||(this.warningGeometryCache=new Map());let entry=cache.get(signature);if(entry)return entry;
     // Templates are created only for actual attacks, bounded, and released at camp.
@@ -327,35 +387,52 @@ export class SceneView {
     const outline=new THREE.LineSegments(outlineGeometry,new THREE.LineBasicMaterial({color:0xffc99c,transparent:true,opacity:.75,depthTest:false,depthWrite:false}));outline.renderOrder=11;group.add(outline);
     const tickMaterial=material.clone(),tick=new THREE.InstancedMesh(tickGeometry,tickMaterial,shape==='line'?6:16),dummy=new THREE.Object3D();
     for(let i=0;i<tick.count;i++){if(shape==='line'){dummy.position.set((i%2?1:-1)*width*.44,.02,range*(.2+Math.floor(i/2)*.27));dummy.rotation.y=0;}else{const a=shape==='cone'?(-angle/2+i/15*angle):i/16*Math.PI*2;dummy.position.set(Math.sin(a)*(shape==='cone'?range:radius)*.92,.02,Math.cos(a)*(shape==='cone'?range:radius)*.92);dummy.rotation.y=a;}dummy.updateMatrix();tick.setMatrixAt(i,dummy.matrix);}tick.renderOrder=12;group.add(tick);this.scene.add(group);
-    ownTransforms(group);ownNumericFields(material,['opacity']);ownNumericFields(tickMaterial,['opacity']);group.position.y=.045;const record={id,colorState:null,dimensions:new Float64Array([range,width,radius,angle,inner]),pose:new Float64Array(1),group,geometries:template.geometries,sharedGeometries:template.shared,material,tickMaterial,outlineMaterial:outline.material,signature,shape,attackRef:null,cueKind:'none',cue:undefined,disposed:false};this.warningGroups.set(id,record);list.push(record);if(cueEligible)this.warningCue.attach(record,fill,outline,tick);return record;
+    ownTransforms(group);ownNumericFields(outline.material,['opacity']);const opacity=ownTypedNumericFields(material,['opacity']),tickOpacity=ownTypedNumericFields(tickMaterial,['opacity']);group.position.y=.045;const record={id,colorState:null,dimensions:new Float64Array([range,width,radius,angle,inner]),pose:new Float64Array(5),opacity,tickOpacity,group,geometries:template.geometries,sharedGeometries:template.shared,material,tickMaterial,outlineMaterial:outline.material,signature,shape,attackRef:null,cueKind:'none',cue:undefined,disposed:false};this.warningGroups.set(id,record);list.push(record);if(cueEligible)this.warningCue.attach(record,fill,outline,tick);return record;
   }
-  warning(enemy,cueEligible){
-    const attack=enemy.attack,visible=enemy.state==='telegraph'||enemy.state==='attack',id=this.sourceId(enemy.id);let record=this.warningGroups.get(id);
-    if(!attack||!visible){if(record){record.group.visible=false;record.cueKind='none';record.attackRef=null;}return;}
+  warning(enemy,cueEligible,owner){
+    const attack=enemy.attack,visible=enemy.state==='telegraph'||enemy.state==='attack',id=owner?owner.id:this.sourceId(enemy.id);let record=owner?.warningRecord;if(!record)record=this.warningGroups.get(id);
+    if(!attack||!visible){if(record){record.group.visible=false;record.cueKind='none';record.attackRef=null;record.attackValues=undefined;}return;}
     if(!record||record.attackRef!==attack){
       const shape=attack.shape||'circle',range=Number.isFinite(attack.range)?attack.range:Number.isFinite(attack.radius)?attack.radius:3,width=Number.isFinite(attack.width)?attack.width:1,radius=Number.isFinite(attack.radius)?attack.radius:range,angle=Number.isFinite(attack.angle)?attack.angle:Math.PI/3,inner=Number.isFinite(attack.innerRadius)?attack.innerRadius:radius*.6;
       const dimensions=record&&record.dimensions;
       if(!record||record.shape!==shape||dimensions[0]!==range||dimensions[1]!==width||dimensions[2]!==radius||dimensions[3]!==angle||dimensions[4]!==inner){const signature=shape+':'+range+':'+width+':'+radius+':'+angle+':'+inner;if(record)this.removeWarning(id);record=this.createWarningRecord(id,shape,range,width,radius,angle,inner,signature,cueEligible);}
     }
+    if(owner){if(record.owner&&record.owner!==owner)record.owner.warningRecord=null;owner.warningRecord=record;record.owner=owner;}
     if(cueEligible&&record.cue===undefined)this.warningCue.attach(record,record.group.children[0],record.group.children[1],record.group.children[2]);
-    record.attackRef=attack;record.cueKind=enemy.state==='attack'?'strike':'windup';record.group.visible=true;const x=Number.isFinite(attack.x)?attack.x:Number.isFinite(enemy.x)?enemy.x:0,z=Number.isFinite(attack.z)?attack.z:Number.isFinite(enemy.z)?enemy.z:0,heading=Number.isFinite(attack.heading)?attack.heading:Number.isFinite(enemy.angle)?enemy.angle:0;if(record.group.position.values[0]!==x||record.group.position.values[1]!==.045||record.group.position.values[2]!==z)(record.group.position.values[0]=x,record.group.position.values[1]=.045,record.group.position.values[2]=z);if(record.group.rotation.y!==heading){record.pose[0]=heading;setEulerAxis(record.group,1,record.pose,0);}record.material.opacity=enemy.state==='attack'?.46:.22+.08*Math.sin((this.motionClock?.[0]??this.elapsed)*12);if(record.colorState!==enemy.state){record.material.color.set(enemy.state==='attack'?0xffb377:0xe77c50);record.colorState=enemy.state;}record.tickMaterial.opacity=record.material.opacity;record.tickMaterial.color.copy(record.material.color);
+    if(record.attackRef!==attack||!record.attackValues){record.attackValues=numericStorage(attack);record.attackRef=attack;}
+    record.cueKind=enemy.state==='attack'?'strike':'windup';record.group.visible=true;
+    this.writeWarningPose(record,enemy,owner);
+  }
+  writeWarningPose(record,enemy,owner){
+    const attack=record.attackRef,attackValues=record.attackValues,enemyValues=owner?.numericOwner===enemy?owner.numericValues:numericStorage(enemy),pose=record.pose;
+    if(attackValues){pose[1]=attackValues[0];pose[2]=attackValues[1];pose[3]=attackValues[2];}
+    else{pose[1]=Number.isFinite(attack.x)?attack.x:NaN;pose[2]=Number.isFinite(attack.z)?attack.z:NaN;pose[3]=Number.isFinite(attack.heading)?attack.heading:NaN;}
+    if(pose[1]-pose[1]!==0){if(enemyValues)pose[1]=enemyValues[0];else pose[1]=Number.isFinite(enemy.x)?enemy.x:NaN;}
+    if(pose[2]-pose[2]!==0){if(enemyValues)pose[2]=enemyValues[1];else pose[2]=Number.isFinite(enemy.z)?enemy.z:NaN;}
+    if(pose[3]-pose[3]!==0){if(enemyValues)pose[3]=enemyValues[2];else pose[3]=Number.isFinite(enemy.angle)?enemy.angle:NaN;}
+    for(let i=1;i<=3;i++)if(pose[i]-pose[i]!==0)pose[i]=0;const position=record.group.position.values;if(position[0]!==pose[1]||position[1]!==.045||position[2]!==pose[2]){position[0]=pose[1];position[1]=.045;position[2]=pose[2];}if(record.group.rotation.values[1]!==pose[3]){pose[0]=pose[3];setEulerAxis(record.group,1,pose,0);}pose[4]=this.motionClock?this.motionClock[0]:this.elapsed;record.opacity[0]=enemy.state==='attack'?.46:.22+.08*Math.sin(pose[4]*12);if(record.colorState!==enemy.state){record.material.color.set(enemy.state==='attack'?0xffb377:0xe77c50);record.tickMaterial.color.copy(record.material.color);record.colorState=enemy.state;}record.tickOpacity[0]=record.opacity[0];
   }
   createEffectRecord(effect,shakeEnabled){if(shakeEnabled)this.queueCameraShake(effect.type);const record={id:effect.id,start:Math.max(.05,finite(effect.life,.4)),stamp:0};this.effectGroups.set(effect.id,record);this.effectList.push(record);return record;}
-  updatePresentation(state,stamp,shakeEnabled){
+  updatePresentation(state,stamp,shakeEnabled,warningsPruned=false){
     const settings=state.settings||EMPTY_SETTINGS;
     const objective=state.objective;
     for(let i=0;i<2;i++){
       const m=this.objectiveMarkers[i],t=objective?.targets[i];m.group.visible=!!t&&state.phase==='combat';
-      if(t){const position=m.group.position.values,rotation=m.core.rotation.values,scale=m.core.scale.values,ringScale=m.ring.scale.values,corePosition=m.core.position.values;
-        position[0]=t.x;position[1]=.06;position[2]=t.z;rotation[1]=objective.kind==='seals'?Math.PI/4:0;writeEulerQuaternion(rotation,m.core.quaternion.values);
-        const size=t.done?.35:1;scale[0]=size;scale[1]=size;scale[2]=size;corePosition[1]=t.done?.2:.8;
-        if(m.done!==t.done){m.ring.material.color.set(t.done?0x94d9d3:0xffd39b);m.done=t.done;}
-        const ringSize=objective.kind==='beacons'?.4+.6*t.progress/objective.chargeRequired:.75;ringScale[0]=ringSize;ringScale[1]=ringSize;ringScale[2]=ringSize;
-      }
+      if(t){
+        // Owner identity covers replacement objectives and in-place target array
+        // edits. The slots themselves stay live: progress and positions are read
+        // on every presentation, including unchanged objective identities.
+        if(m.targetOwner!==t){m.targetOwner=t;m.targetValues=numericStorage(t);}
+        if(m.objectiveOwner!==objective){m.objectiveOwner=objective;m.objectiveValues=numericStorage(objective);}
+        const position=m.group.position.values,rotation=m.core.rotation.values,scale=m.core.scale.values,corePosition=m.core.position.values;
+        this.updateObjectiveMarkerPose(m,position,m.ring.scale.values);
+        if(!m.initialized||m.kind!==objective.kind){rotation[1]=objective.kind==='seals'?Math.PI/4:0;writeEulerQuaternion(rotation,m.core.quaternion.values);m.kind=objective.kind;}
+        if(!m.initialized||m.done!==t.done){const done=t.done;this.writeObjectiveCoreScale(scale,done);corePosition[1]=done?.2:.8;m.ring.material.color.set(done?0x94d9d3:0xffd39b);m.done=done;m.initialized=true;}
+      }else{m.targetOwner=null;m.targetValues=null;m.objectiveOwner=null;m.objectiveValues=null;}
     }
 
     this.hazardActor.state=state.phase==='combat'?(objective?.phase||'idle'):'idle';this.hazardActor.attack=objective?.attack;if(this.hazardActor.attack)this.warning(this.hazardActor);else {const w=this.warningGroups.get('objective-hazard');if(w)this.removeWarning('objective-hazard');}
-    if(this.warningList)for(let wi=this.warningList.length-1;wi>=0;wi--){const w=this.warningList[wi];this.pruneWarning(w,w.id);}if(state.phase==='camp'){this.clearWarningGeometryCache();if(this.sourceIds.size)this.sourceIds.clear();}
+    if(!warningsPruned&&this.warningList)for(let wi=this.warningList.length-1;wi>=0;wi--){const w=this.warningList[wi];this.pruneWarning(w,w.id);}if(state.phase==='camp'){this.clearWarningGeometryCache();if(this.sourceIds.size)this.sourceIds.clear();}
     for(let bi=0;bi<(state.projectiles?.length||0);bi++){const b=state.projectiles[bi];const id=b.id;let obj=this.projectileGroups.get(id);if(!obj){obj=ownTransforms(new THREE.Mesh(this.boltGeometry,this.boltMaterial));obj.name='physical-crossbow-bolt';this.scene.add(obj);this.projectileGroups.set(id,obj);obj.userData.id=id;this.projectileList.push(obj);}obj.userData.stamp=stamp;const position=obj.position.values,rotation=obj.rotation.values;position[0]=finite(b.x);position[1]=.68;position[2]=finite(b.z);rotation[0]=Math.PI/2;rotation[1]=0;rotation[2]=-finite(b.angle);writeEulerQuaternion(rotation,obj.quaternion.values);}
     for(let i=this.projectileList.length-1;i>=0;i--){const obj=this.projectileList[i];this.pruneProjectile(obj,obj.userData.id);}
     let sparkCount=0;const effects=state.effects;
@@ -369,6 +446,13 @@ export class SceneView {
     for(let i=this.effectList.length-1;i>=0;i--){const record=this.effectList[i];this.pruneEffect(record,record.id);}
     this.sparkBatch.count=sparkCount;this.sparkBatch.visible=sparkCount>0;if(sparkCount){uploadRange(this.sparkBatch.instanceMatrix,sparkCount*16);}
   }
+  writeObjectiveCoreScale(scale,done){scale[0]=done?.35:1;scale[1]=scale[0];scale[2]=scale[0];}
+  updateObjectiveMarkerPose(marker,position,ringScale){
+    const t=marker.targetOwner,objective=marker.objectiveOwner,tv=marker.targetValues,ov=marker.objectiveValues;
+    position[0]=tv?tv[0]:t.x;position[1]=.06;position[2]=tv?tv[1]:t.z;
+    ringScale[0]=objective.kind==='beacons'?.4+.6*(tv?tv[2]:t.progress)/(ov?ov[1]:objective.chargeRequired):.75;
+    ringScale[1]=ringScale[0];ringScale[2]=ringScale[0];
+  }
   projectMotionPoint(source,at){
     const input=this.motionPoint||(this.motionPoint=new Float64Array(3));
     if(at===0){input[0]=Number.isFinite(source.x)?source.x:0;input[1]=.9;input[2]=Number.isFinite(source.z)?source.z:0;}
@@ -377,12 +461,13 @@ export class SceneView {
   }
 
   updateSceneMotion(state,p,settings,clock,shakeEnabled){
-    const dt=typeof clock==='number'?clock:clock[4];if(typeof clock==='number')this.motionWork[4]=clock;
-    const focus=this.focus.values,cameraPosition=this.camera.position.values,targetPosition=this.lookTarget.values;const px=Number.isFinite(p.x)?p.x:0,pz=Number.isFinite(p.z)?p.z:0,camp=state.phase==='camp',tracking=this.aspect<1?.35:.12,tx=px*tracking,tz=pz*tracking,targetX=camp&&this.aspect>=1?px-3.9:tx< -3.4?-3.4:tx>3.4?3.4:tx,targetZ=camp&&this.aspect>=1?pz-.6:tz< -3.2?-3.2:tz>3.2?3.2:tz;const smooth=settings.reducedMotion?1:1-Math.exp(-dt*5);focus[0]+=(targetX-focus[0])*smooth;focus[2]+=(targetZ-focus[2])*smooth;const zoom=camp&&this.aspect>=1?2.7:this.aspect>=1?1.18:1;const motion=this.motionWork;motion[2]=this.camera.zoom+(zoom-this.camera.zoom)*smooth;this.camera.zoom=motion[2];if(motion[0]!==this.camera.zoom||motion[1]!==this.aspect){this.camera.updateProjectionMatrix();motion[0]=this.camera.zoom;motion[1]=this.aspect;}
+    if(typeof clock==='number')this.motionWork[4]=clock;else this.motionWork[4]=clock[4];const dt=this.motionWork[4];
+    const playerValues=this.playerActor?.numericOwner===p?this.playerActor.numericValues:numericStorage(p),playerPoint=this.motionPoint||(this.motionPoint=new Float64Array(3));if(playerValues){playerPoint[0]=playerValues[0];playerPoint[2]=playerValues[1];}else{playerPoint[0]=Number.isFinite(p.x)?p.x:0;playerPoint[2]=Number.isFinite(p.z)?p.z:0;}const playerX=playerPoint[0],playerZ=playerPoint[2];
+    const focus=this.focus.values,cameraPosition=this.camera.position.values,targetPosition=this.lookTarget.values;const px=Number.isFinite(playerX)?playerX:0,pz=Number.isFinite(playerZ)?playerZ:0,camp=state.phase==='camp',tracking=this.aspect<1?.35:.12,tx=px*tracking,tz=pz*tracking,targetX=camp&&this.aspect>=1?px-3.9:tx< -3.4?-3.4:tx>3.4?3.4:tx,targetZ=camp&&this.aspect>=1?pz-.6:tz< -3.2?-3.2:tz>3.2?3.2:tz;const smooth=settings.reducedMotion?1:1-Math.exp(-dt*5);focus[0]+=(targetX-focus[0])*smooth;focus[2]+=(targetZ-focus[2])*smooth;const zoom=camp&&this.aspect>=1?2.7:this.aspect>=1?1.18:1;const motion=this.motionWork;const cameraZoom=this.cameraZoom||ownTypedNumericFields(this.camera,['zoom']);motion[2]=cameraZoom[0]+(zoom-cameraZoom[0])*smooth;cameraZoom[0]=motion[2];if(motion[0]!==cameraZoom[0]||motion[1]!==this.aspect){this.camera.updateProjectionMatrix();motion[0]=cameraZoom[0];motion[1]=this.aspect;}
     this.updateCameraShake(this.motionWork,shakeEnabled);const shake=this.cameraShake.offset.values;
     const cameraY=cameraPosition[1]+((camp&&this.aspect>=1?14:23)-cameraPosition[1])*smooth;cameraPosition[0]=focus[0]+shake[0];cameraPosition[1]=cameraY;cameraPosition[2]=focus[2]+22+shake[2];targetPosition[0]=focus[0]+shake[0];targetPosition[1]=0;targetPosition[2]=focus[2]+shake[2];lookAtCamera(this.camera,this.lookTarget,this.cameraWork);this.camera.updateMatrixWorld();
     const points=this.projectionWork,input=this.motionPoint||(this.motionPoint=new Float64Array(3)),inverse=this.camera.matrixWorldInverse.elements,projection=this.camera.projectionMatrix.elements;input[0]=px;input[1]=.9;input[2]=pz;projectMotionSlots(input,points,0,inverse,projection);
-    for(let oi=0;oi<this.obstacles.length;oi++){const o=this.obstacles[oi],position=o.group.position.values;input[0]=position[0];input[1]=o.height*.55;input[2]=position[2];projectMotionSlots(input,points,3,inverse,projection);const occluded=position[2]>pz-.3&&Math.abs(points[3]-points[0])<.07+o.w/28&&Math.abs(points[4]-points[1])<.09+o.height/20;const alpha=occluded?.24:1;for(let mi=0;mi<o.materials.length;mi++){const m=o.materials[mi];m.opacity+=(alpha-m.opacity)*Math.min(1,dt*12);m.depthWrite=m.opacity>.97;}}
+    for(let oi=0;oi<this.obstacles.length;oi++){const o=this.obstacles[oi],position=o.group.position.values;input[0]=position[0];input[1]=o.height*.55;input[2]=position[2];projectMotionSlots(input,points,3,inverse,projection);const occluded=position[2]>pz-.3&&Math.abs(points[3]-points[0])<.07+o.w/28&&Math.abs(points[4]-points[1])<.09+o.height/20;const alpha=occluded?.24:1;for(let mi=0;mi<o.materials.length;mi++){const m=o.materials[mi],opacity=o.opacitySlots?o.opacitySlots[mi]:numericStorage(m)||ownTypedNumericFields(m,['opacity']);opacity[0]+=(alpha-opacity[0])*Math.min(1,dt*12);m.depthWrite=opacity[0]>.97;}}
     const dustCount=this.quality==='low'?10:38;this.dust.count=dustCount;const dustArray=this.dust.instanceMatrix.array,dustMatrix=this.dustDummy.matrix.elements;
     for(let i=0;i<dustCount;i++){const t=settings.reducedMotion?0:this.motionClock[0],d=this.dustDummy,size=.5+(i%4)*.3;
       d.position.values[0]=Math.sin(i*5.31)*10+Math.sin(t*.25+i)*.3;d.position.values[1]=((t*.18+i*.39)%4)+.3;d.position.values[2]=Math.cos(i*8.77)*10;
@@ -393,21 +478,53 @@ export class SceneView {
   render(state,dt,cueEnabled) {
     if(state===undefined)state=EMPTY_SETTINGS;if(dt===undefined)dt=1/60; // 第三參數只控制普通提示，不改step或輸入。
     this.warningCue.invalidate(); // 每幀立即丟棄前次receipt，不能跨幀追認。
-    if(this.disposed||this.contextLost)return null;const work=this.motionWork;work[5]=performance.now();work[3]=this.frameClock&&dt===this.frameClock?dt[8]:finite(dt,1/60);work[4]=work[3]<=0?0:work[3]>.1?.1:work[3];this.motionClock[0]+=work[4];const settings=state.settings||EMPTY_SETTINGS;const shakeEnabled=settings.shake===true&&!settings.reducedMotion&&!state.paused&&work[3]>0&&ACTIVE_PHASES.includes(state.phase);if(settings.quality&&settings.quality!==this.preferredQuality)this.setQuality(settings.quality); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
-    this.buildRoom(state.room,state.phase);
-    const p=state.player||DEFAULT_PLAYER;let player=this.actors.get('player');if(player&&player.skin!==p.skin){this.removeActor('player');player=null;}if(!player)player=this.createActor('player','guardian',p.skin);this.animateActor(player,p,work,true);if(state.phase==='camp')player.group.rotation.y=-.42;
+    if(this.disposed||this.contextLost)return null;
+    const work=this.motionWork;writePerformanceNow(work,5);
+    this.readRenderDelta(dt);
+    return this.renderFrame(state,cueEnabled);
+  }
+  renderFrame(state,cueEnabled){
+    const work=this.motionWork;this.advanceMotionClock();const settings=state.settings||EMPTY_SETTINGS;const shakeEnabled=settings.shake===true&&!settings.reducedMotion&&!state.paused&&work[3]>0&&ACTIVE_PHASES.includes(state.phase);if(settings.quality&&settings.quality!==this.preferredQuality)this.setQuality(settings.quality); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
+    // Camera Euler slots already follow the pinned quaternion convention. Capture
+    // one orientation revision before actors, preserving the original frame order.
+    if(this.billboardOrientation){const orientation=this.billboardOrientation,cameraQ=this.camera.quaternion.values,cameraE=this.camera.rotation.values;
+    if(orientation[0]!==cameraQ[0]||orientation[1]!==cameraQ[1]||orientation[2]!==cameraQ[2]||orientation[3]!==cameraQ[3]){for(let i=0;i<4;i++)orientation[i]=cameraQ[i];for(let i=0;i<3;i++)orientation[i+4]=cameraE[i];orientation[7]++;}}
+    const room=state.room||EMPTY_SETTINGS;if(this.lastRoomObject!==room||this.lastRoomRevision!==(room.revision||0)||this.lastRoomQuality!==this.quality)this.buildRoom(room,state.phase);
+    const p=state.player||DEFAULT_PLAYER;let player=this.playerActor&&this.playerActorRevision===this.actorRevision?this.playerActor:this.actors.get('player');if(player&&player.skin!==p.skin){this.removeActor('player');player=null;}if(!player)player=this.createActor('player','guardian',p.skin);this.playerActor=player;this.playerActorRevision=this.actorRevision;this.animateActor(player,p,work,true);if(state.phase==='camp'&&player.presentation.rotation[1]!==-.42){player.presentation.rotation[1]=-.42;writeEulerQuaternion(player.presentation.rotation,player.presentation.quaternion);}
     // Return the outgoing wave before borrowing its replacements. Dead authoritative
     // actors stay until the rules remove them, preserving their death animation.
     const enemies=state.enemies||EMPTY_ARRAY;
-    this.recycleActors(enemies);if(this.warningList)for(let wi=this.warningList.length-1;wi>=0;wi--){const w=this.warningList[wi];this.pruneWarning(w,w.id);}
-    const stamp=++this.liveStamp|| (this.liveStamp=1);player.stamp=stamp;for(let enemyIndex=0;enemyIndex<enemies.length;enemyIndex++){const e=enemies[enemyIndex];const id=this.sourceId(e.id);let a=this.actors.get(id);const type=ALIASES[e.type]||e.type||'infantry';if(a&&a.type!==type){this.removeActor(id);a=null;}if(!a)a=this.createActor(id,type);a.stamp=stamp;this.animateActor(a,e,work);this.warning(e,state.phase==='tutorial'&&state.enemies.length===1);} // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
-    this.updatePresentation(state,stamp,shakeEnabled);
+    // Check every authoritative id/type each frame, including in-place roster
+    // edits. Only membership changes cross the ownership maps or prune warnings.
+    const rosterIds=this.rosterIds||(this.rosterIds=[]),rosterTypes=this.rosterTypes||(this.rosterTypes=[]),rosterActors=this.rosterActors||(this.rosterActors=[]);
+    let rosterChanged=this.rosterRevision!==this.actorRevision||rosterIds.length!==enemies.length;
+    for(let i=0;i<enemies.length;i++){const e=enemies[i];if(typeof e.id!=='number'&&typeof e.id!=='string'||rosterIds[i]!==e.id||rosterTypes[i]!==(ALIASES[e.type]||e.type||'infantry'))rosterChanged=true;}
+    if(rosterChanged){
+      this.recycleActors(enemies);
+      if(this.warningList)for(let wi=this.warningList.length-1;wi>=0;wi--){const w=this.warningList[wi];this.pruneWarning(w,w.id);}
+      for(let i=0;i<enemies.length;i++){const e=enemies[i],id=this.sourceId(e.id),type=ALIASES[e.type]||e.type||'infantry';let actor=this.actors.get(id);
+        if(actor&&actor.type!==type){this.removeActor(id);actor=null;}if(!actor)actor=this.createActor(id,type);
+        rosterIds[i]=e.id;rosterTypes[i]=type;rosterActors[i]=actor;
+      }
+      rosterIds.length=enemies.length;rosterTypes.length=enemies.length;rosterActors.length=enemies.length;this.rosterRevision=this.actorRevision;
+    }
+    const stamp=++this.liveStamp|| (this.liveStamp=1);
+    for(let i=0;i<enemies.length;i++){const e=enemies[i],actor=rosterActors[i];this.animateActor(actor,e,work);this.warning(e,state.phase==='tutorial'&&enemies.length===1,actor);}
+    this.updatePresentation(state,stamp,shakeEnabled,true); // No actor removals since the prune above; hazard is always exempt.
     this.updateSceneMotion(state,p,settings,work,shakeEnabled);
-    this.updateActorBatches();const cueRecord=state.phase==='tutorial'&&state.enemies?.length===1?this.warningGroups.get(this.sourceId(state.enemies[0].id)):null; // 僅單教學警示，ID不離開view。
-    const cueToken=this.warningCue.begin(cueRecord,cueEnabled);let cue=null; // token只涵蓋下一個主render呼叫。
-    try{this.renderer.render(this.scene,this.camera);if(cueToken){for(let i=0;i<this.actorList.length;i++)this.healthBacks[i]=this.actorList[i].health.children[0];this.healthBacks.length=this.actorList.length;cue=this.warningCue.finish(cueToken,this.healthBacks);}}finally{this.warningCue.invalidate();} // renderer錯誤照原路拋出，只有helper計算降級。
-    work[6]=performance.now()-work[5];this.frames.pushFrom(work,3,1000);this.renderTimes.pushFrom(work,6);this.frameCount++;return cue; // 返回只讀呈現候選，非GPU像素證明。
+    this.updateActorBatches();const cueRecord=state.phase==='tutorial'&&state.enemies?.length===1?rosterActors[0].warningRecord:null; // 僅單教學警示，ID不離開view。
+    return this.submitFrame(cueRecord,cueEnabled);
   }
+  submitFrame(cueRecord,cueEnabled){
+    const cueToken=this.warningCue.begin(cueRecord,cueEnabled);let cue=null; // token只涵蓋下一個主render呼叫。
+    try{this.renderer.render(this.scene,this.camera);if(cueToken){if(this.healthRevision!==this.actorRevision){for(let i=0;i<this.actorList.length;i++)this.healthBacks[i]=this.actorList[i].health.children[0];this.healthBacks.length=this.actorList.length;this.healthRevision=this.actorRevision;}cue=this.warningCue.finish(cueToken,this.healthBacks);}}finally{this.warningCue.invalidate();} // renderer錯誤照原路拋出，只有helper計算降級。
+    this.recordRenderTiming();return cue; // 返回只讀呈現候選，非GPU像素證明。
+  }
+  readRenderDelta(dt){if(this.frameClock&&dt===this.frameClock)this.motionWork[3]=dt[8];else this.motionWork[3]=finite(dt,1/60);}
+  advanceMotionClock(){const work=this.motionWork;work[4]=work[3]<=0?0:work[3]>.1?.1:work[3];this.motionClock[0]+=work[4];}
+
+  recordRenderTiming(){const work=this.motionWork;writePerformanceNow(work,6,5);this.frames.pushFrom(work,3,1000);this.renderTimes.pushFrom(work,6);this.frameCount++;}
+
   recordFrame(ms,index){if(index===undefined)index=-1;if(this.budget.record(ms,index))this.resize();}
   resize(){ // 只去除重複畫布尺寸提交，不改原清cue或投影。
     this.warningCue?.invalidate();this.options.onCueClear?.();if(this.disposed)return; // 原失效與生命週期順序保持。
@@ -431,5 +548,5 @@ export class SceneView {
     const textureBytes=this.kit.shared.textures.reduce((n,t)=>n+(t.image?.width||0)*(t.image?.height||0)*4*(t.generateMipmaps?4/3:1),0),shadow=this.sun.shadow.map;
     return{engine:'three@0.180.0',kitVersion:KIT_VERSION,quality:this.quality,frameSamples:this.frames.length,frameP95Ms:frameStats.p95===null?null:Number(frameStats.p95.toFixed(2)),frameAvgMs:frameStats.length?Number(frameStats.mean.toFixed(2)):null,renderScale:this.budget.scale,softwareRenderer:this.softwareRenderer,renderSubmitP95Ms:submitStats.p95===null?null:Number(submitStats.p95.toFixed(2)),drawCalls:this.renderer.info.render.calls,triangles:this.renderer.info.render.triangles,geometries:this.renderer.info.memory.geometries,textures:this.renderer.info.memory.textures,textureMemoryBytes:Math.round(textureBytes),renderTargetColorMemoryBytes:shadow?shadow.width*shadow.height*4:0,memoryIsEstimate:true,activeRigs:this.actors.size,activeBones,pointLights:1,directionalLights:2,shadowMaps:this.quality==='high'?1:0,shadowResolution:this.quality==='high'?1024:0,transparentEffects:this.effectGroups.size,warningTemplates:this.warningGeometryCache.size,pooledWarnings:[...this.warningGeometryCache.values()].reduce((n,e)=>n+e.pool.length,0),instancedMeshes:instances,contextLost:!!this.contextLost,drawingBuffer:[this.canvas.width,this.canvas.height],rendererInfo:this.renderer.getContext().getParameter(this.renderer.getContext().RENDERER)};
   }
-  dispose(){this.warningCue.invalidate();this.options.onCueClear?.();if(this.disposed)return;this.disposed=true;this.resizeObserver?.disconnect();this.canvas.removeEventListener('webglcontextlost',this.onContextLost);this.canvas.removeEventListener('webglcontextrestored',this.onContextRestored);for(const id of [...this.actors.keys()])this.removeActor(id);for(const w of this.warningGroups.values())this.disposeWarning(w);this.warningGroups.clear();this.clearWarningGeometryCache();for(const o of this.obstacles)for(const m of o.materials)m.dispose();this.scene.traverse(n=>{if(n.isInstancedMesh)n.dispose();});this.extraGeometries.forEach(g=>g.dispose());this.extraMaterials.forEach(m=>m.dispose());this.staticRoot.userData.bakedGeometry?.dispose();this.decorationRoot.userData.bakedGeometry?.dispose();for(const parts of this.actorGeometryCache.values())parts.forEach(p=>p.geometry.dispose());this.rigidStream?.dispose();this.kit.dispose();this.scene.clear();this.renderer.dispose();this.actorPool.clear();this.sourceIds.clear();this.warningList.length=0;this.projectileList.length=0;this.effectList.length=0;this.projectileGroups.clear();this.effectGroups.clear();this.healthBacks.length=0;} // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
+  dispose(){this.warningCue.invalidate();this.options.onCueClear?.();if(this.disposed)return;this.disposed=true;this.resizeObserver?.disconnect();this.canvas.removeEventListener('webglcontextlost',this.onContextLost);this.canvas.removeEventListener('webglcontextrestored',this.onContextRestored);for(const id of [...this.actors.keys()])this.removeActor(id);for(const w of this.warningGroups.values())this.disposeWarning(w);this.warningGroups.clear();this.clearWarningGeometryCache();for(const o of this.obstacles)for(const m of o.materials)m.dispose();this.scene.traverse(n=>{if(n.isInstancedMesh)n.dispose();});this.extraGeometries.forEach(g=>g.dispose());this.extraMaterials.forEach(m=>m.dispose());this.staticRoot.userData.bakedGeometry?.dispose();this.decorationRoot.userData.bakedGeometry?.dispose();for(const parts of this.actorGeometryCache.values())parts.forEach(p=>p.geometry.dispose());this.rigidStream?.dispose();this.kit.dispose();this.scene.clear();this.renderer.dispose();this.actorPool.clear();this.sourceIds.clear();this.warningList.length=0;this.projectileList.length=0;this.effectList.length=0;this.projectileGroups.clear();this.effectGroups.clear();this.healthBacks.length=0;this.rosterIds.length=0;this.rosterTypes.length=0;this.rosterActors.length=0;} // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
 }

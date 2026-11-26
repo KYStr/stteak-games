@@ -88,3 +88,14 @@ test('bounded source nub arithmetic retains hypot decisions at the exact radius 
  const f=fixture(),nub=f.nodes.get('aim-stick');f.ui.nubs.add(nub);
  for(const [x,y] of [[27,0],[0,-27],[27.000001,0],[27.000001,1e-7],[27.000002,0],[19.091883799,19.091883799],[1e100,0]]){nub.attrs.style=`transform: translate(${x}px, ${y}px);`;const actual=f.ui.attributeSafe({target:nub,attributeName:'style'});const parsed=f.ui.translationWork;assert.equal(actual,Math.hypot(parsed[0],parsed[1])<=27.000001);}
 });
+
+test('fixed root membership still checks the current id and mutation validation reads each inline style once',()=>{
+ const f=fixture();assert.equal(f.present(),'扇形提示：蓄勢');const root=f.nodes.get('journey');root.id='renamed';assert.equal(f.ui.inspectRoots().valid,false);root.id='journey';assert.equal(f.ui.inspectRoots().valid,true);
+ const fill=f.nodes.get('charge-fill');fill.attrs.style='width: 25%;';const get=fill.getAttribute;let reads=0;fill.getAttribute=function(name){if(name==='style')reads++;return get.call(this,name);};
+ f.ui.consume([{type:'attributes',target:fill,attributeName:'style'}],true);assert.equal(reads,1);assert.equal(f.ui.structureUncertain,false);
+ const unknown={getAttribute(){throw Error('unknown nodes need no style query');}};assert.equal(f.ui.attributeSafe({target:unknown,attributeName:'style'}),false);
+});
+
+test('non-string overlay content fails closed while CSS whitespace remains empty',()=>{
+ const f=fixture(),overlay=f.nodes.get('overlay');for(const text of [' \t\n','\u00a0\u2000\ufeff']){overlay.textContent=text;assert.equal(f.present(),'扇形提示：蓄勢');}overlay.textContent=null;assert.equal(f.present(),'觀察場上動作');assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');
+});

@@ -1,8 +1,21 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import * as T from '../../../public/games/hollow-crown/vendor/three.module.js';
 import {prepareActorMatrices,updateActorMatrices} from '../../../public/games/hollow-crown/actor-matrices.js';
+import {advanceActorMixer} from '../../../public/games/hollow-crown/animation-clock.js';
 function rig(){const root=new T.Group(),bone=new T.Bone(),child=new T.Bone(),mesh=new T.Mesh(new T.BoxGeometry(),new T.MeshBasicMaterial());bone.name='bone';root.add(bone);bone.add(child);child.add(mesh);root.position.set(1,-2,3);root.rotation.set(.3,.6,-.2);root.scale.set(-2,.7,1.3);bone.position.set(.2,.5,-.7);bone.rotation.set(.8,-.4,.1);child.scale.set(.2,1.7,-.4);mesh.position.set(1,2,3);return root;}
 function nodes(root){const list=[];root.traverse(n=>list.push(n));return list;}
+test('shared mixer delta preserves advancing bone tracks, loop events and signed-zero calls',()=>{
+ const clock=new Float64Array(5),pairs=Array.from({length:4},()=>{
+  const root=rig(),reference=root.clone(true),clip=new T.AnimationClip('idle',.2,[new T.NumberKeyframeTrack('bone.position[x]',[0,.2],[.2,2])]),actual=new T.AnimationMixer(root),expected=new T.AnimationMixer(reference),events=[],referenceEvents=[];
+  actual.clipAction(clip).play();expected.clipAction(clip).play();actual.addEventListener('loop',e=>events.push(e.loopDelta));expected.addEventListener('loop',e=>referenceEvents.push(e.loopDelta));
+  return {root,reference,actual,expected,events,referenceEvents};
+ });
+ for(let i=0;i<200;i++){
+  clock[4]=[.016,.02,0,-0,.0137,.05][i%6];
+  for(const pair of pairs){advanceActorMixer(pair.actual,clock);pair.expected.update(clock[4]);assert.equal(pair.actual.time,pair.expected.time);assert.deepEqual(pair.root.getObjectByName('bone').position.toArray(),pair.reference.getObjectByName('bone').position.toArray());assert.deepEqual(pair.events,pair.referenceEvents);}
+ }
+ const observed=[];for(const dt of [0,-0,-0,0]){clock[4]=dt;advanceActorMixer({update(value){observed.push(value);}},clock);}assert.deepEqual(observed,[0,-0,-0,0]);
+});
 test('owned scalar rig matrices exactly match Three for hierarchy, signed scales and animated bones',()=>{
  const root=rig(),reference=root.clone(true),actual=nodes(root),expected=nodes(reference),records=prepareActorMatrices(root),storage=actual.map(n=>n.matrixWorld.elements);
  const clip=new T.AnimationClip('moving',1,[new T.NumberKeyframeTrack('bone.position[x]',[0,.5,1],[.2,1.1,-.3])]);const a=new T.AnimationMixer(root),b=new T.AnimationMixer(reference);a.clipAction(clip).play();b.clipAction(clip).play();

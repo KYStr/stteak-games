@@ -1,3 +1,4 @@
+import {emulateMotion,waitForMotionMedia} from './motion-observations.mjs';
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {url,artifact,harness} from './test-config.mjs';
@@ -5,7 +6,7 @@ import {createRun,step,chooseReward,chooseStory,enterRoom,checkpoint} from '../.
 import {installPilot} from './browser-pilot.js';
 import {freshProfile} from '../../public/games/hollow-crown/storage.js';
 let page;
-const KEY='stteak.hollow-crown.v1',runner=await harness(),report={checks:[],errors:[]};
+const KEY='stteak.hollow-crown.v1',runner=await harness(),report={checks:[],errors:[],motionSamples:[]};
 try {
  page=await runner.browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});page.on('requestfailed',r=>{if(!r.failure()?.errorText.includes('ERR_ABORTED'))report.errors.push(r.url());});
  const boot=async()=>{await page.goto(url);await page.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render?.frameSamples>=3);};
@@ -25,12 +26,12 @@ try {
   await seed(profile);await page.click('[data-action="continue"]');const s=await snap();assert.equal(s.overlay,'camp');assert.equal(s.run,null);assert.equal(s.profile.checkpoint,null);assert.ok(s.profile.unlocked.includes('kindling'));assert.equal(s.profile.settings.music,.15);assert.match(await page.locator('#toast').innerText(),/損壞/);check('reject empty '+phase+' preserving profile');
  }
  for(const os of ['reduce','no-preference']) {
-  await page.emulateMedia({reducedMotion:os});await seed(null);assert.equal((await snap()).profile.settings.reducedMotion,os==='reduce');
+  await emulateMotion(page,os,report.motionSamples);await seed(null);await waitForMotionMedia(page,os==='reduce',report.motionSamples,'fresh reload '+os);assert.equal((await snap()).profile.settings.reducedMotion,os==='reduce');
   await page.emulateMedia({reducedMotion:os==='reduce'?'no-preference':'reduce'});await page.waitForFunction(expected=>hollowCrownDiagnostics.snapshot().profile.settings.reducedMotion===expected,os!=='reduce');assert.equal((await snap()).profile.settings.reducedMotion,os!=='reduce');check('fresh OS motion default and changes: '+os);
  }
  for(const value of [false,true]) {
-  await page.emulateMedia({reducedMotion:value?'no-preference':'reduce'});await seed(null);await page.click('[data-action="settings"]');await page.locator('[data-setting="reducedMotion"]').setChecked(value);await boot();assert.equal((await snap()).profile.settings.reducedMotion,value);assert.equal((await snap()).profile.settings.reducedMotionExplicit,true);
-  await page.emulateMedia({reducedMotion:value?'reduce':'no-preference'});await page.waitForTimeout(100);assert.equal((await snap()).profile.settings.reducedMotion,value);check('explicit motion '+value+' survives OS and reload');
+  await emulateMotion(page,value?'no-preference':'reduce',report.motionSamples);await seed(null);await waitForMotionMedia(page,!value,report.motionSamples,'explicit pre-toggle reload');await page.click('[data-action="settings"]');const toggle=page.locator('[data-setting="reducedMotion"]');assert.equal(await toggle.isChecked(),!value,'toggle starts at delivered OS default');await toggle.setChecked(value);assert.equal((await snap()).profile.settings.reducedMotionExplicit,true,'change marks explicit before reload');assert.equal(await page.evaluate(KEY=>JSON.parse(localStorage.getItem(KEY)).settings.reducedMotionExplicit,KEY),true,'change persisted before reload');await boot();assert.equal((await snap()).profile.settings.reducedMotion,value);assert.equal((await snap()).profile.settings.reducedMotionExplicit,true);
+  await emulateMotion(page,value?'reduce':'no-preference',report.motionSamples);assert.equal((await snap()).profile.settings.reducedMotion,value);check('explicit motion '+value+' survives OS and reload');
  }
  await seed({...freshProfile(),tutorialDone:true});
  for(const source of ['camp','pause']) {
@@ -38,7 +39,7 @@ try {
   await page.click('[data-action="settings"]');const mute=page.locator('[data-action="mute"]');const music=await page.locator('[data-setting="music"]').inputValue(),effects=await page.locator('[data-setting="effects"]').inputValue();
   await mute.focus();for(const value of [true,false]){await page.keyboard.press('m');assert.equal((await snap()).profile.settings.muted,value);assert.equal(await mute.getAttribute('aria-pressed'),String(value));assert.match(await mute.innerText(),value?/恢復聲音/:/全部靜音/);}
   for(const value of [true,false]){await mute.click();assert.equal(await mute.evaluate(el=>el===document.activeElement),true);assert.equal((await snap()).profile.settings.muted,value);}
-  assert.equal(await page.locator('[data-setting="music"]').inputValue(),music);assert.equal(await page.locator('[data-setting="effects"]').inputValue(),effects);await page.keyboard.press('Escape');check('mute hotkey, button, ARIA and focus from '+source);
+  assert.equal(await page.locator('[data-setting="music"]').inputValue(),music);assert.equal(await page.locator('[data-setting="effects"]').inputValue(),effects);await page.keyboard.press('Escape');assert.equal((await snap()).overlay,source,'settings Escape restores origin');check('mute hotkey, button, ARIA and focus from '+source);
   if(source==='pause')for(const width of [1280,1920]){await page.setViewportSize({width,height:width*9/16});await page.click('[data-action="restart-confirm"]');assert.equal(await page.evaluate(()=>document.activeElement?.dataset.action),'cancel-confirm');const enabled=page.locator('#overlay button:not(:disabled)');await enabled.last().focus();await page.keyboard.press('Tab');assert.equal(await enabled.first().evaluate(el=>el===document.activeElement),true);await page.keyboard.press('Shift+Tab');assert.equal(await enabled.last().evaluate(el=>el===document.activeElement),true);await page.keyboard.press('Escape');assert.equal((await snap()).overlay,'pause');}await page.setViewportSize({width:1280,height:720});
 
  }

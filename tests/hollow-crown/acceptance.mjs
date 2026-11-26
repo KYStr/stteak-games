@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {sampleMotion,emulateMotion,waitForMotionMedia} from './motion-observations.mjs';
 import {writeFile} from 'node:fs/promises';
 import {heapOwners} from './heap-owners.mjs';
 import {installPilot} from './browser-pilot.js';
@@ -126,7 +127,11 @@ try{
   await page.evaluate(KEY=>{localStorage.setItem(KEY,'[]');localStorage.setItem(KEY+'.backup','[]');},KEY);await boot();assert.equal((await snapshot()).profile.runs,0);assert.match(await page.locator('#save-notice').innerText(),/重建/);check('corrupt primary backup recovery and malformed-array safe rebuild');
   });
   await collect('reduced motion',async()=>{
-  await page.emulateMedia({reducedMotion:'reduce'});await seed(null);assert.equal((await snapshot()).profile.settings.reducedMotion,true);check('system reduced-motion preference');
+  report.motionLifecycle=[];
+  await emulateMotion(page,'reduce',report.motionLifecycle);
+  await seed(null);await sampleMotion(page,report.motionLifecycle,'after seed(null) reload');
+  await waitForMotionMedia(page,true,report.motionLifecycle,'after reload');
+  assert.equal((await snapshot()).profile.settings.reducedMotion,true);check('system reduced-motion preference');
   });
   assert.deepEqual(errors,[]);assert.deepEqual(requests,[]);check('zero uncaught errors, console errors or failed HTTP requests');
   report.passed=gates.every(g=>g.passed);assert.ok(report.passed,'Collected release gates failed; see gates');

@@ -27,7 +27,8 @@ class NumericEuler extends THREE.Euler {
 export function ownVector(vector){return vector instanceof NumericVector3?vector:new NumericVector3(vector.x,vector.y,vector.z);}
 export function prepareActorPresentation(actor){
   ownTransforms(actor.group);ownTransforms(actor.contact);ownTransforms(actor.health);ownTransforms(actor.healthFront);
-  actor.presentation={position:actor.group.position.values,rotation:actor.group.rotation.values,contactPosition:actor.contact.position.values,contactScale:actor.contact.scale.values,healthPosition:actor.health.position.values,frontScale:actor.healthFront.scale.values,frontPosition:actor.healthFront.position.values,quaternion:actor.group.quaternion.values,healthQuaternion:actor.health.quaternion.values,healthRotation:actor.health.rotation.values};return actor;
+  // Scalar pose/health intermediates stay owned by this actor across frames.
+  actor.presentation={numeric:new Float64Array(7),position:actor.group.position.values,rotation:actor.group.rotation.values,contactPosition:actor.contact.position.values,contactScale:actor.contact.scale.values,healthPosition:actor.health.position.values,frontScale:actor.healthFront.scale.values,frontPosition:actor.healthFront.position.values,quaternion:actor.group.quaternion.values,healthQuaternion:actor.health.quaternion.values,healthRotation:actor.health.rotation.values};return actor;
 }
 export function ownTransforms(object){
   if(object.position instanceof NumericVector3)return object;

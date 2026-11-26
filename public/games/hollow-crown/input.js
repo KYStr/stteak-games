@@ -1,6 +1,7 @@
+import {ownTypedNumericFields,numericStorage} from './numeric-fields.js';
 export class Controls {
   constructor(canvas, view, {pause, gesture, enabled}) {
-    this.record={};this.canvas=canvas; this.view=view; this.enabled=enabled; this.keys=new Set(); this.pressed=false; this.released=false; this.held=false; this.dodge=false; this.block=false; this.aim={x:0,z:-5}; this.touchMove={x:0,z:0}; this.touchAim=null; this.abort=new AbortController();this.pointerResets=[];
+    this.record={moveX:0,moveZ:0};ownTypedNumericFields(this.record,['moveX','moveZ']);this.canvas=canvas; this.view=view; this.enabled=enabled; this.keys=new Set(); this.pressed=false; this.released=false; this.held=false; this.dodge=false; this.block=false; this.aim={x:0,z:-5}; this.touchMove={x:0,z:0}; this.touchAim=null; this.abort=new AbortController();this.pointerResets=[];
     this.attackSources=new Set();this.blockSources=new Set();this.dodgeSources=new Set(); // 各實體來源分開持有，不能由另一來源的放開事件覆寫。
     const on=(el,event,fn,options={})=>el.addEventListener(event,fn,{...options,signal:this.abort.signal});
     on(window,'keydown',e=>{
@@ -84,9 +85,9 @@ export class Controls {
   setBlockSource(source,down){if(down)this.blockSources.add(source);else this.blockSources.delete(source);this.block=this.blockSources.size>0;} // 鍵盤 KeyK 仍由 read 與所有指標來源取聯集。
   read(player,autoAim){
     const k=this.keys;let x=(k.has('KeyD')||k.has('ArrowRight')?1:0)-(k.has('KeyA')||k.has('ArrowLeft')?1:0)+this.touchMove.x,z=(k.has('KeyS')||k.has('ArrowDown')?1:0)-(k.has('KeyW')||k.has('ArrowUp')?1:0)+this.touchMove.z;const n=Math.sqrt(x*x+z*z);if(n>1){x/=n;z/=n;}
-    const ax=this.touchAim?player.x+this.touchAim.x*10:this.aim.x,az=this.touchAim?player.z+this.touchAim.z*10:this.aim.z;
+    const playerValues=numericStorage(player);const ax=this.touchAim?(playerValues?playerValues[0]:player.x)+this.touchAim.x*10:this.aim.x,az=this.touchAim?(playerValues?playerValues[1]:player.z)+this.touchAim.z*10:this.aim.z;
     const assisted=autoAim&&!this.touchAim;
-    const r=this.record;r.moveX=x;r.moveZ=z;r.aimX=assisted?undefined:ax;r.aimZ=assisted?undefined:az;r.attackPressed=this.pressed;r.attackHeld=this.held;r.attackReleased=this.released;r.block=this.block||k.has('KeyK');r.dodge=this.dodge;r.autoAim=assisted;this.pressed=false;this.released=false;this.dodge=false;if(this.dodgeSources.size)this.dodgeSources.clear();return r;
+    const r=this.record,values=numericStorage(r);if(values){values[0]=x;values[1]=z;}else{r.moveX=x;r.moveZ=z;}r.aimX=assisted?undefined:ax;r.aimZ=assisted?undefined:az;r.attackPressed=this.pressed;r.attackHeld=this.held;r.attackReleased=this.released;r.block=this.block||k.has('KeyK');r.dodge=this.dodge;r.autoAim=assisted;this.pressed=false;this.released=false;this.dodge=false;if(this.dodgeSources.size)this.dodgeSources.clear();return r;
   }
   clear(){this.attackSources.clear();this.blockSources.clear();this.dodgeSources.clear();for(const reset of this.pointerResets)reset();this.keys.clear();this.held=false;this.pressed=false;this.released=false;this.dodge=false;this.block=false;this.touchMove={x:0,z:0};this.touchAim=null;document.querySelectorAll('.held').forEach(x=>x.classList.remove('held'));document.querySelectorAll('.stick i').forEach(x=>x.style.transform='');}
   dispose(){this.clear();this.abort.abort();}

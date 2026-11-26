@@ -72,7 +72,18 @@ try{
     await shot(`boss-hud-${viewport.width}x${viewport.height}`);
   }
   await page.setViewportSize({width:1280,height:720});
-  await shot('boss-combat');await page.keyboard.press('Escape');await page.click('[data-action="settings"]');await page.keyboard.press('Escape');assert.equal((await page.evaluate(()=>hollowCrownDiagnostics.snapshot())).overlay,'pause');
+  // Screenshot/CDP work can leave this unpiloted boss fixture near death.
+  // Re-enter the same saved entrance for the independent navigation assertion.
+  await page.reload();await ready();await page.click('[data-action="continue"]');
+  await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.phase==='combat'&&hollowCrownDiagnostics.snapshot().overlay==='');
+  await shot('boss-combat');
+  report.settingsNavigation=[await page.evaluate(()=>hollowCrownDiagnostics.snapshot())];
+  assert.equal(report.settingsNavigation[0].overlay,'','boss remains live before Escape');
+  assert.equal(report.settingsNavigation[0].run.phase,'combat');
+  await page.keyboard.press('Escape');report.settingsNavigation.push(await page.evaluate(()=>hollowCrownDiagnostics.snapshot()));
+  assert.equal(report.settingsNavigation.at(-1).overlay,'pause','Escape enters pause before opening settings');
+  await page.click('[data-action="settings"]');report.settingsNavigation.push(await page.evaluate(()=>hollowCrownDiagnostics.snapshot()));
+  assert.equal(report.settingsNavigation.at(-1).overlay,'settings');await page.keyboard.press('Escape');assert.equal((await page.evaluate(()=>hollowCrownDiagnostics.snapshot())).overlay,'pause');
   // Stable tutorial play allows 30 seconds of real adaptation at each desktop size.
   const load=async state=>{const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'visual-fixture',credited:{rooms:0,parries:0,flawless:0}};await page.evaluate(p=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p)),p);await page.reload();await ready();await page.click('[data-action="continue"]');await page.waitForTimeout(600);};
   report.adapted=[];

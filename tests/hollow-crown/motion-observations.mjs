@@ -1,0 +1,23 @@
+export async function sampleMotion(page,samples,stage){
+  const sample={stage,...await page.evaluate(()=>{
+    const raw=localStorage.getItem('stteak.hollow-crown.v1'),backup=localStorage.getItem('stteak.hollow-crown.v1.backup');
+    let saved;try{saved=JSON.parse(raw);}catch{}
+    return {media:matchMedia('(prefers-reduced-motion: reduce)').matches,
+      settings:window.hollowCrownDiagnostics?.snapshot().profile.settings,
+      savedExplicitOverride:saved?.settings?.reducedMotionExplicit===true?saved.settings.reducedMotion:null,raw,backup};
+  })};
+  samples.push(sample);return sample;
+}
+
+export async function waitForMotionMedia(page,expected,samples,stage){
+  try{await page.waitForFunction(value=>matchMedia('(prefers-reduced-motion: reduce)').matches===value,expected,{timeout:30000,polling:100});}
+  catch(cause){const sample=await sampleMotion(page,samples,stage+' media delivery timeout');sample.mediaDeliveryTimeout=true;sample.requested=expected;throw new Error('Browser reduced-motion media delivery timeout',{cause});}
+  return sampleMotion(page,samples,stage+' media delivered');
+}
+
+export async function emulateMotion(page,reducedMotion,samples){
+  await sampleMotion(page,samples,'before emulate '+reducedMotion);
+  await page.emulateMedia({reducedMotion});
+  await sampleMotion(page,samples,'after emulate '+reducedMotion);
+  return waitForMotionMedia(page,reducedMotion==='reduce',samples,'after emulate '+reducedMotion);
+}

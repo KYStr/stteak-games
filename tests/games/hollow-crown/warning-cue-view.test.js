@@ -43,3 +43,23 @@ test('health-back edge contact is conservatively suppressed while a separated ba
  let token=view.begin(record,true);submit();assert.equal(view.finish(token,[back]),null);
  back.position.x=.51;view.scene.updateMatrixWorld(true);token=view.begin(record,true);submit();assert.equal(view.finish(token,[back])?.kind,'windup');
 });
+
+test('every submitted frame still rejects changed ownership, geometry, order and material',()=>{
+ const mutations=[
+  f=>{f.record.cue.parts[0].geometry.attributes.position.needsUpdate=true;},
+  f=>{f.record.cue.parts[2].instanceMatrix.needsUpdate=true;},
+  f=>{f.record.cue.parts[1].matrix.elements[12]=.01;},
+  f=>{f.record.cue.parts[0].renderOrder=11;},
+  f=>{f.record.cue.parts[0].material=[f.record.cue.parts[0].material];},
+  f=>{f.record.group.add(new T.Group());},
+  f=>{f.view.renderer.sortObjects=false;},
+  f=>{f.view.renderer.getRenderTarget=()=>({});},
+  f=>{f.view.renderer.xr.enabled=true;},
+ ];
+ for(const mutate of mutations){const f=fixture();let token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token)?.kind,'windup');mutate(f);token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token),null);}
+});
+test('late unknown transparent objects are rechecked when opacity changes in the next frame',()=>{
+ const f=fixture(),object=new T.Mesh(new T.BoxGeometry(),new T.MeshBasicMaterial({transparent:true,opacity:0}));object.renderOrder=30;f.view.scene.add(object);f.view.scene.updateMatrixWorld(true);
+ let token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token)?.kind,'windup');object.material.opacity=.5;
+ token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token),null);
+});

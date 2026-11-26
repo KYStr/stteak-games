@@ -1,4 +1,4 @@
-import {ownNumericFields} from './numeric-fields.js';
+import {ownTypedNumericFields,numericStorage} from './numeric-fields.js';
 import {clamp,minimumRadius} from './numeric.js';
 import { OBJECTIVES, objectiveInstruction, roomPool, journeyPlan, crownType, ARENA, RULE_VERSION, ROOMS, TUTORIAL_ROOM, BOSS_ROOM, ROUTES, TALENTS, STARTING_TALENTS, CHALLENGES, DIFFICULTIES, STORIES, ENDINGS, ENEMIES } from './content.js';
 const ROOM_ENTRY_PHASES=Object.freeze(['camp', 'route']);
@@ -17,17 +17,26 @@ const ROUTE_RISKS=Object.freeze(['steady', 'perilous']);
 const HAZARD_PHASES=Object.freeze(['recover','telegraph','attack']);
 
 
+const MODIFIER_NUMERIC=Object.freeze(['moveMultiplier','dodgeMultiplier','dodgeCost','afterDodgeBonus','regenMultiplier','maxEnergy','parryWindow','counterMultiplier','blockMultiplier','parryHeal','burnDamage','chargeMultiplier','chargeCost','burningBonus','lowHpBonus']);
+const STATS_NUMERIC=Object.freeze(['damageDealt','damageTaken','parries','blocks','hits','attacks','dodges','kills','rooms','flawlessRooms','maxCommittedMelee']);
+const TUTORIAL_NUMERIC=Object.freeze(['distance']);
+const OBJECTIVE_NUMERIC=Object.freeze(['completed','chargeRequired','timer','cycles']);
+const TARGET_NUMERIC=Object.freeze(['x','z','progress','hp']);
+// Run scratch: 19 timer result; 20/21 movement; 22 magnitude;
+// 23/24 aim deltas; 25 candidate distance; 26 movement speed.
 const RUN_NUMERIC=Object.freeze(['time','roomElapsed','hitStop','waveArrival']);
 const PLAYER_NUMERIC=Object.freeze(['x','z','angle','hp','maxHp','energy','maxEnergy','actionTime','invuln','charge','radius','blockAge','cooldown','dodgeX','dodgeZ','afterDodge','healCooldown','heldTime']);
+const PX=0,PZ=1,PANGLE=2,PENERGY=5,PMAX_ENERGY=6,PACTION_TIME=7,PINVULN=8,PCHARGE=9,PRADIUS=10,PBLOCK_AGE=11,PCOOLDOWN=12,PDODGE_X=13,PDODGE_Z=14,PAFTER_DODGE=15,PHEAL_COOLDOWN=16,PHELD_TIME=17;
 const ENEMY_NUMERIC=Object.freeze(['x','z','angle','hp','maxHp','radius','timer','stateDuration','burn','burnTick','shieldBroken','staggerCooldown']);
-const TAU = Math.PI * 2;
+const ATTACK_NUMERIC=Object.freeze(['x','z','heading','range','width','angle','radius','innerRadius','damage','age','activeStart','activeEnd']);
+const AAGE=9,AACTIVE_START=10,AACTIVE_END=11;
 const EMPTY_INPUT = Object.freeze({});
 const runScratch = new WeakMap(), navigation = new WeakMap(), topologies = new WeakMap();
 const knownRooms=new WeakSet(),lineCaches=new WeakMap(),colliderCaches=new WeakMap();
 const topologyPool=new Map(),NAV_RADII=Object.freeze([ARENA.playerRadius,.4,.42,.48,.6,.86,.9]);
 const EDGES = ['attackPressed','attackReleased','dodge'];
 const SEEK_OFFSETS = [0,.65,-.65,1.2,-1.2,Math.PI*.5];
-function scratch(state){let s=runScratch.get(state);if(!s){s={pending:{attackPressed:false,attackReleased:false,dodge:false},controls:{moveX:NaN,moveZ:NaN,aimX:NaN,aimZ:NaN,autoAim:false,attackHeld:false,block:false,attackPressed:false,attackReleased:false,dodge:false},segment:{shape:'line',width:.18,x:0,z:0,heading:0,range:0},origin:{x:0,z:0},numeric:new Float64Array(19),living:[]};runScratch.set(state,s);}return s;}
+function scratch(state){let s=runScratch.get(state);if(!s){ownTypedNumericFields(state,RUN_NUMERIC);ownTypedNumericFields(state.player,PLAYER_NUMERIC);ownTypedNumericFields(state.stats,STATS_NUMERIC);ownTypedNumericFields(state.modifiers,MODIFIER_NUMERIC);if(state.tutorial)ownTypedNumericFields(state.tutorial,TUTORIAL_NUMERIC);if(state.objective){ownTypedNumericFields(state.objective,OBJECTIVE_NUMERIC);for(const target of state.objective.targets)ownTypedNumericFields(target,TARGET_NUMERIC);}s={pending:{attackPressed:false,attackReleased:false,dodge:false},controls:{moveX:NaN,moveZ:NaN,aimX:NaN,aimZ:NaN,autoAim:false,attackHeld:false,block:false,attackPressed:false,attackReleased:false,dodge:false},segment:{shape:'line',width:.18,x:0,z:0,heading:0,range:0},origin:{x:0,z:0},numeric:new Float64Array(27),living:[]};ownTypedNumericFields(s.segment,ATTACK_NUMERIC);ownTypedNumericFields(s.origin,['x','z']);ownTypedNumericFields(s.controls,['moveX','moveZ','aimX','aimZ']);runScratch.set(state,s);}return s;}
 // The cross-room topology LRU belongs to an expedition. Returning to camp releases
 // its graph buffers; a new expedition still warms its actual entrance normally.
 export function releaseRun(state){
@@ -35,8 +44,10 @@ export function releaseRun(state){
   for(let i=0;i<(state.enemies?.length||0);i++)navigation.delete(state.enemies[i]);
 }
 export function clearInputEdges(state){const work=runScratch.get(state);if(work)for(let i=0;i<EDGES.length;i++)work.pending[EDGES[i]]=false;state.pendingInput=null;}
-function committedCount(state){let n=0;for(let i=0;i<state.enemies.length;i++){const e=state.enemies[i];if(e.hp>0&&!ENEMIES[e.type].ranged&&(e.state==='telegraph'||e.state==='attack'))n++;}return n;}
-function allDefeated(enemies){for(let i=0;i<enemies.length;i++)if(enemies[i].hp>0)return false;return true;}
+function enemyAlive(enemy){const values=numericStorage(enemy);if(values)return values[3]>0;return enemy.hp>0;}
+
+function committedCount(state){let n=0;for(let i=0;i<state.enemies.length;i++){const e=state.enemies[i];if(enemyAlive(e)&&!ENEMIES[e.type].ranged&&(e.state==='telegraph'||e.state==='attack'))n++;}return n;}
+function allDefeated(enemies){for(let i=0;i<enemies.length;i++)if(enemyAlive(enemies[i]))return false;return true;}
 function compact(items){let n=0;for(let i=0;i<items.length;i++)if(items[i].life>0)items[n++]=items[i];items.length=n;}
 
 const length = (x, z) => Math.sqrt(x*x+z*z);
@@ -64,7 +75,7 @@ export function combineModifiers(talents = []) {
       else result[key] += value;
     }
   }
-  return result;
+  ownTypedNumericFields(result,MODIFIER_NUMERIC);return result;
 }
 
 function refreshStats(state) {
@@ -88,8 +99,8 @@ export function createRun({ seed = Date.now() >>> 0, route = 'ash', startTalent 
     stats: { damageDealt: 0, damageTaken: 0, damageSources: {}, damageByAction: {}, parries: 0, blocks: 0, hits: 0, attacks: 0, dodges: 0, kills: 0, rooms: 0, flawlessRooms: 0, maxCommittedMelee: 0 },
     result: null, tutorial: null, settings: {}, entrySnapshot: null,
   };
-  ownNumericFields(state,RUN_NUMERIC);ownNumericFields(state.player,PLAYER_NUMERIC);
-  refreshStats(state);
+  ownTypedNumericFields(state,RUN_NUMERIC);ownTypedNumericFields(state.player,PLAYER_NUMERIC);
+  ownTypedNumericFields(state.stats,STATS_NUMERIC);refreshStats(state);
   enterRoom(state, ROOMS[0].id, 'steady');
   return state;
 }
@@ -99,7 +110,7 @@ function enemyAt(state, type, x, z, index = 0) {
   const hpMultiplier = byId(DIFFICULTIES, state.difficulty).enemyHp * (state.roomRisk === 'perilous' ? 1.15 : 1);
   const hp = Math.round(spec.hp * hpMultiplier);
   const e = { id: `e${uid(state)}`, type, x, z, angle: 0, hp, maxHp: hp, radius: spec.radius, state: 'idle', timer: .6 + index * .24, stateDuration: .6 + index * .24, attack: null, phase: 1, moveIndex: 0, burn: 0, burnTick: 0, shieldBroken: 0, staggerCooldown: 0, damaged: false, attackHit: false };
-  ownNumericFields(e,ENEMY_NUMERIC);
+  ownTypedNumericFields(e,ENEMY_NUMERIC);
   const numeric=scratch(state).numeric;numeric[14]=e.radius;pushOut(state.room,e,numeric);
   return e;
 }
@@ -120,33 +131,39 @@ export function createObjective(state){
  if(!spec)return null;
  const o={kind:spec.kind,shape:spec.shape||null,completed:0,chargeRequired:spec.chargeRequired||0,targets:[],phase:'recover',timer:3,cycles:0,mastered:false,attack:null};
  if(spec.kind==='beacons'||spec.kind==='seals')for(let i=0;i<2;i++){
-  const t={id:`objective-${i}`,x:i?6.8:-6.8,z:i?-5:4.8,progress:0,hp:spec.hp||0,done:false};o.targets.push(t);
+  const t={id:`objective-${i}`,x:i?6.8:-6.8,z:i?-5:4.8,progress:0,hp:spec.hp||0,done:false};ownTypedNumericFields(t,TARGET_NUMERIC);o.targets.push(t);
   if(spec.kind==='seals')state.room.obstacles.push({x:t.x,z:t.z,w:1.3,d:1.3,sealId:t.id});
  }
  if(spec.shape)o.attack={shape:spec.shape,x:0,z:0,heading:0,range:18,width:1.2,angle:1.2,radius:8.2,innerRadius:3.1,damage:15,source:'training-hazard',name:spec.shape==='ring'?'外環：進入空心區':spec.shape==='circle'?'圓形：離開圓心':'交火：橫移離開直線',windup:spec.shape==='line'?1.4:2.4,recovery:2,activeTime:.18};
+ ownTypedNumericFields(o,OBJECTIVE_NUMERIC);if(o.attack)ownTypedNumericFields(o.attack,ATTACK_NUMERIC);
  return o;
 }
-function objectiveDone(state){const o=state.objective;return !o||o.kind==='clear'||o.kind==='crossfire'||o.completed===o.targets.length;}
+function objectiveDone(state){const o=state.objective;if(!o||o.kind==='clear'||o.kind==='crossfire')return true;const values=numericStorage(o);return (values?values[0]:o.completed)===o.targets.length;}
+// Preserve sqrt and comparison order at the boundary; squared-distance tests
+// can change hits at adjacent doubles. Only the boolean leaves this kernel.
+function typedDistanceWithin(a,b,limit,strict){
+ const dx=a[0]-b[0],dz=a[1]-b[1],d=Math.sqrt(dx*dx+dz*dz);return strict?d<limit:d<=limit;
+}
 function updateObjective(state,numeric){
- const o=state.objective;if(!o)return;
- if(o.kind==='beacons')for(let ti=0;ti<o.targets.length;ti++){const t=o.targets[ti];if(!t.done&&distance(t,state.player)<=1.6){
-  let safe=true;for(let ei=0;ei<state.enemies.length;ei++){const e=state.enemies[ei];if(e.hp>0&&distance(e,t)<3){safe=false;break;}}
-  if(safe){t.progress=Math.min(o.chargeRequired,t.progress+numeric[4]);if(t.progress>=o.chargeRequired){t.done=true;o.completed++;state.player.energy=Math.min(state.player.maxEnergy,state.player.energy+15);event(state,'objective',{text:`燈台已點燃 · ${o.completed}/2`});effect(state,'parry',t.x,t.z);}}
+ const o=state.objective;if(!o)return;const ov=numericStorage(o)||ownTypedNumericFields(o,OBJECTIVE_NUMERIC);
+ if(o.kind==='beacons')for(let ti=0;ti<o.targets.length;ti++){const t=o.targets[ti],tv=numericStorage(t)||ownTypedNumericFields(t,TARGET_NUMERIC),pv=numericStorage(state.player);if(!t.done&&typedDistanceWithin(tv,pv,1.6,false)){
+  let safe=true;for(let ei=0;ei<state.enemies.length;ei++){const e=state.enemies[ei];const ev=numericStorage(e)||ownTypedNumericFields(e,ENEMY_NUMERIC);if(ev[3]>0&&typedDistanceWithin(ev,tv,3,true)){safe=false;break;}}
+  if(safe){tv[2]=Math.min(ov[1],tv[2]+numeric[4]);if(tv[2]>=ov[1]){t.done=true;ov[0]++;pv[5]=Math.min(pv[6],pv[5]+15);event(state,'objective',{text:`燈台已點燃 · ${ov[0]}/2`});effect(state,'parry',tv[0],tv[1]);}}
  }
  }
  if(!o.attack)return;
- o.timer-=numeric[4];if(o.timer>0)return;
+ ov[2]-=numeric[4];if(ov[2]>0)return;
  if(o.phase==='recover'){
-  o.phase='telegraph';o.timer=o.attack.windup;const a=o.attack;
-  if(a.shape==='line'){a.x=o.cycles%2?-5:3;a.z=-9;a.heading=0;}
+  o.phase='telegraph';ov[2]=o.attack.windup;const a=o.attack;
+  if(a.shape==='line'){a.x=ov[3]%2?-5:3;a.z=-9;a.heading=0;}
   else if(a.shape==='circle'){a.x=state.player.x;a.z=state.player.z;a.radius=3.2;}
   else {a.x=0;a.z=0;}
   event(state,'hazard',{text:o.mastered?null:a.name});
  }else if(o.phase==='telegraph'){
-  o.phase='attack';o.timer=.18;
-  if(shapeHits(o.attack,state.player)&&lineClear(state.room,o.attack.x,o.attack.z,state.player.x,state.player.z))playerDamage(state,o.attack.damage,'training-hazard',o.attack);
+  o.phase='attack';ov[2]=.18;
+  if(shapeHits(o.attack,state.player)&&lineClearActors(state.room,o.attack,state.player))playerDamage(state,o.attack.damage,'training-hazard',o.attack);
   else o.mastered=true;
- }else {o.phase='recover';o.timer=2;o.cycles++;}
+ }else {o.phase='recover';ov[2]=2;ov[3]++;}
 }
 
 export function enterRoom(state, roomId, risk = 'steady') {
@@ -173,7 +190,7 @@ export function enterRoom(state, roomId, risk = 'steady') {
   }
   if(state.challenge==='crown-pilgrimage'&&!boss){
     // Small staggered squads extend tactical play; health/simulation speed stay unchanged.
-    const chapter=Math.floor(state.roomIndex/4),roster=template.roster;
+    const roster=template.roster;
     state.pendingWaves=[];
     for(let w=0;w<4;w++){const types=[roster[w%roster.length],template.extra[w%template.extra.length],w%3===0?'crossbow':w%3===1?'soldier':'spear'];if(w===0&&state.roomRisk==='perilous')types.push(roster[0]);state.pendingWaves.push(types);}
   }
@@ -189,6 +206,7 @@ export function startTutorial({ practiceWindow = .5 } = {}) {
   state.objective=null;state.phase = 'tutorial'; state.room = copy(TUTORIAL_ROOM); state.enemies = []; state.pendingWaves = []; state.events = [];
   state.player.x = 0; state.player.z = 4; state.player.hp = state.player.maxHp;
   warmNavigation(state.room);state.tutorial = { step: 0, text: '以 WASD 或左搖桿移動。先在庭院移動一小段。', done: false, distance: 0, start: { x: 0, z: 4 } };
+  ownTypedNumericFields(state.tutorial,TUTORIAL_NUMERIC);
   state.settings.practiceWindow = clamp(Number(practiceWindow) || .5, .18, .8);
   state.enemies.push(enemyAt(state, 'soldier', 0, 0));
   state.entrySnapshot = snapshot(state);
@@ -234,31 +252,31 @@ function blockedAt(room,numeric){
   return false;
 }
 function pushOut(room, actor, numeric) {
-  const radius=numeric[14],bounds=colliderBounds(room);
-  actor.x = clamp(actor.x, ARENA.min + radius, ARENA.max - radius);
-  actor.z = clamp(actor.z, ARENA.min + radius, ARENA.max - radius);
+  const radius=numeric[14],bounds=colliderBounds(room),slots=numericStorage(actor);
+  slots[0] = clamp(slots[0], ARENA.min + radius, ARENA.max - radius);
+  slots[1] = clamp(slots[1], ARENA.min + radius, ARENA.max - radius);
   for (let iteration = 0; iteration < 3; iteration++) {
     for (let obstacleIndex=0;obstacleIndex<room.obstacles.length;obstacleIndex++) {const obstacle=room.obstacles[obstacleIndex];
-      if (!(bounds?circleBoundsOverlap(actor.x,actor.z,radius,bounds,obstacleIndex*7):circleOverlaps(actor.x, actor.z, radius, obstacle))) continue;
+      if (!(bounds?circleBoundsOverlap(slots[0],slots[1],radius,bounds,obstacleIndex*7):circleOverlaps(slots[0], slots[1], radius, obstacle))) continue;
       if (Number.isFinite(obstacle.r)) {
-        const dx = actor.x - obstacle.x, dz = actor.z - obstacle.z, d = length(dx, dz) || 1;
-        actor.x = obstacle.x + (dx || .001) / d * (obstacle.r + radius + .01);
-        actor.z = obstacle.z + (dz || 1) / d * (obstacle.r + radius + .01);
+        const dx = slots[0] - obstacle.x, dz = slots[1] - obstacle.z, d = length(dx, dz) || 1;
+        slots[0] = obstacle.x + (dx || .001) / d * (obstacle.r + radius + .01);
+        slots[1] = obstacle.z + (dz || 1) / d * (obstacle.r + radius + .01);
       } else {
         const left = obstacle.x - obstacle.w / 2 - radius, right = obstacle.x + obstacle.w / 2 + radius;
         const top = obstacle.z - obstacle.d / 2 - radius, bottom = obstacle.z + obstacle.d / 2 + radius;
-        let d=Math.abs(actor.x-left),axis='x',n=left;if(Math.abs(actor.x-right)<d){d=Math.abs(actor.x-right);n=right;}if(Math.abs(actor.z-top)<d){d=Math.abs(actor.z-top);axis='z';n=top;}if(Math.abs(actor.z-bottom)<d){axis='z';n=bottom;}actor[axis]=n;
+        let d=Math.abs(slots[0]-left),axis='x',n=left;if(Math.abs(slots[0]-right)<d){d=Math.abs(slots[0]-right);n=right;}if(Math.abs(slots[1]-top)<d){d=Math.abs(slots[1]-top);axis='z';n=top;}if(Math.abs(slots[1]-bottom)<d){axis='z';n=bottom;}slots[axis==='x'?0:1]=n;
       }
     }
   }
 }
 
 function move(state, actor, numeric) {
-  const dx=numeric[12],dz=numeric[13],radius=numeric[14];numeric[0]=actor.x;numeric[1]=actor.z;const x=numeric[0],z=numeric[1];
+  const slots=numericStorage(actor),dx=numeric[12],dz=numeric[13],radius=numeric[14];numeric[0]=slots[0];numeric[1]=slots[1];const x=numeric[0],z=numeric[1];
   if(dx===0&&dz===0&&x>=ARENA.min+radius&&x<=ARENA.max-radius&&z>=ARENA.min+radius&&z<=ARENA.max-radius&&!blockedAt(state.room,numeric)){numeric[5]=0;return;}
-  actor.x += dx; pushOut(state.room, actor, numeric);
-  actor.z += dz; pushOut(state.room, actor, numeric);
-  const travelledX=actor.x-x,travelledZ=actor.z-z;numeric[5]=Math.sqrt(travelledX*travelledX+travelledZ*travelledZ);
+  slots[0] += dx; pushOut(state.room, actor, numeric);
+  slots[1] += dz; pushOut(state.room, actor, numeric);
+  const travelledX=slots[0]-x,travelledZ=slots[1]-z;numeric[5]=Math.sqrt(travelledX*travelledX+travelledZ*travelledZ);
 }
 
 // Compare squared distances inside the helper: only a boolean crosses the
@@ -284,15 +302,18 @@ function rayResult(cache,slot,visible){
 // The common player/target query can hit the owned-room cache without boxing
 // four coordinates into generic numeric call arguments. Misses retain the full
 // scalar LOS path, including caller-owned mutable-room behavior.
-function lineClearActors(room,from,to){
-  const cache=lineCaches.get(room);
-  if(cache&&cache.revision===room.revision&&cache.obstacles===room.obstacles&&cache.count===room.obstacles.length){
+function lineClearActors(room,from,to,radius=.04){
+  const f=numericStorage(from),t=numericStorage(to),cache=lineCaches.get(room);
+  if(f&&t&&cache&&cache.revision===room.revision&&cache.obstacles===room.obstacles&&cache.count===room.obstacles.length){
     const values=cache.values;
-    for(let i=0;i<cache.used;i++){const at=((cache.last-i+cache.used)%cache.used)*6;if(values[at]===from.x&&values[at+1]===from.z&&values[at+2]===to.x&&values[at+3]===to.z&&values[at+4]===.04){cache.last=at/6;return values[at+5]===1;}}
+    for(let i=0;i<cache.used;i++){const at=((cache.last-i+cache.used)%cache.used)*6;if(values[at]===f[0]&&values[at+1]===f[1]&&values[at+2]===t[0]&&values[at+3]===t[1]&&values[at+4]===radius){cache.last=at/6;return values[at+5]===1;}}
   }
-  return lineClear(room,from.x,from.z,to.x,to.z);
+  return lineClear(room,from,to,undefined,undefined,radius);
 }
 export function lineClear(room, ax, az, bx, bz, radius = .04) {
+  // Internal actor calls carry owners across the call boundary. Public scalar
+  // callers retain the exact same geometry path and strict collision tests.
+  if(typeof ax==='object'&&ax!==null){const from=ax,to=az,f=numericStorage(from),t=numericStorage(to);ax=f?f[0]:from.x;az=f?f[1]:from.z;bx=t?t[0]:to.x;bz=t?t[1]:to.z;}
   if(!room||room.obstacles.length===0)return true;
   const r=typeof radius==='number'?(radius<.001?.001:radius):Math.max(.001,radius);let cache=null,slot=0;
   // Only rule-owned rooms have a managed revision. Caller-owned geometry stays
@@ -324,8 +345,14 @@ export function lineClear(room, ax, az, bx, bz, radius = .04) {
   return rayResult(cache,slot,true);
 }
 
-export function shapeHits(attack, target, targetRadius = target.radius || .43) {
-  const dx = target.x - attack.x, dz = target.z - attack.z, d = length(dx, dz);
+export function shapeHits(attack, target, targetRadius) {
+  const a=numericStorage(attack),t=numericStorage(target);
+  // Rule-owned default-radius attacks keep geometry numeric throughout. Mixing
+  // the optional public argument into this branch boxes the radius on V8.
+  // Explicit caller radii retain the scalar compatibility path below.
+  if(a&&t&&targetRadius===undefined)return typedShapeHits(attack.shape,a,t,Object.hasOwn(target,'maxEnergy')?10:5,Object.hasOwn(attack,'range'),Object.hasOwn(attack,'radius'));
+  if(targetRadius===undefined)targetRadius=target.radius||.43;
+  const dx = (t?t[0]:target.x) - (a?a[0]:attack.x), dz = (t?t[1]:target.z) - (a?a[1]:attack.z), d = length(dx, dz);
   const range = attack.range ?? attack.radius ?? 0;
   if (attack.shape === 'circle') return d <= (attack.radius ?? range) + targetRadius;
   if (attack.shape === 'ring') return d <= attack.radius + targetRadius && d + targetRadius >= attack.innerRadius;
@@ -344,10 +371,39 @@ export function shapeHits(attack, target, targetRadius = target.radius || .43) {
   return false;
 }
 
+// Synchronous geometry has no callbacks after reading the shape. Scratch slots
+// keep fractional intermediates inside the kernel; only the boolean escapes.
+const shapeWork=new Float64Array(12);
+function typedShapeHits(shape,a,t,radiusSlot,hasRange,hasRadius){
+    const w=shapeWork;
+    w[0]=t[radiusSlot];if(w[0]===0||w[0]!==w[0])w[0]=.43;
+    w[1]=t[0]-a[0];w[2]=t[1]-a[1];
+    // Line hits use projected distances only. Keep the exact sqrt arithmetic
+    // for circular/conical boundaries, without calculating it for every line.
+    if(shape!=='line')w[3]=Math.sqrt(w[1]*w[1]+w[2]*w[2]);
+    w[4]=hasRange?a[3]:hasRadius?a[6]:0;
+    if(shape==='circle')return w[3]<=(hasRadius?a[6]:w[4])+w[0];
+    if(shape==='ring')return w[3]<=a[6]+w[0]&&w[3]+w[0]>=a[7];
+    w[5]=a[2]||0;
+    if(shape==='line'){
+      w[10]=Math.sin(w[5]);w[11]=Math.cos(w[5]);w[6]=w[1]*w[10]+w[2]*w[11];
+      w[7]=Math.abs(w[1]*w[11]-w[2]*w[10]);
+      return w[6]>=-w[0]&&w[6]<=w[4]+w[0]&&w[7]<=(a[4]||.8)/2+w[0];
+    }
+    if(shape==='cone'){
+      if(w[3]>w[4]+w[0])return false;if(w[3]<=w[0])return true;
+      w[8]=Math.atan2(w[1],w[2])-w[5];
+      w[10]=Math.sin(w[8]);w[11]=Math.cos(w[8]);w[9]=Math.abs(Math.atan2(w[10],w[11]));
+      w[10]=Math.min(1,w[0]/w[3]);w[11]=Math.asin(w[10]);
+      return w[9]<=(a[5]||1.2)/2+w[11];
+    }
+    return false;
+}
+
 function killEnemy(state, enemy) {
   if (enemy.state === 'dead') return;
   enemy.hp = 0; enemy.state = 'dead'; enemy.timer = .75; enemy.attack = null;
-  state.stats.kills++; effect(state, 'death', enemy.x, enemy.z); event(state, 'death', { target: enemy.type });
+  numericStorage(state.stats)[7]++; effect(state, 'death', enemy.x, enemy.z); event(state, 'death', { target: enemy.type });
 }
 
 function damageEnemy(state, enemy, damage, source, { stagger = true, burn = true, bypassShield = false } = {}) {
@@ -364,7 +420,7 @@ function damageEnemy(state, enemy, damage, source, { stagger = true, burn = true
   if (source !== 'burn' && enemy.burn > 0) amount *= 1 + state.modifiers.burningBonus;
   const actual = Math.min(enemy.hp, Math.max(0, amount));
   enemy.hp -= actual; enemy.damaged = true;
-  state.stats.damageDealt += actual;
+  numericStorage(state.stats)[0] += actual;
   state.stats.damageByAction[source] = (state.stats.damageByAction[source] || 0) + actual;
   if (burn && state.modifiers.burnDamage && source !== 'burn') enemy.burn = 3;
   effect(state, source === 'burn' ? 'burn' : 'hit', enemy.x, enemy.z, { damage: Math.round(actual) });
@@ -387,18 +443,18 @@ function playerDamage(state, damage, source, origin, enemy = null) {
       ? clamp(Number(state.settings.practiceWindow) || .5, .18, .8)
       : byId(DIFFICULTIES, state.difficulty).parryWindow + state.modifiers.parryWindow;
     if (player.blockAge <= parryWindow) {
-      state.stats.parries++; player.energy = Math.min(player.maxEnergy, player.energy + 18); player.invuln = .16;
+      numericStorage(state.stats)[2]++; player.energy = Math.min(player.maxEnergy, player.energy + 18); player.invuln = .16;
       event(state, 'parry'); effect(state, 'parry', player.x, player.z);
       if (enemy) damageEnemy(state, enemy, 29 * state.modifiers.counterMultiplier, 'counter', { bypassShield: true });
       if (state.modifiers.parryHeal && player.healCooldown <= 0) { player.hp = Math.min(player.maxHp, player.hp + state.modifiers.parryHeal); player.healCooldown = 3; }
       return true;
     }
-    state.stats.blocks++;
+    numericStorage(state.stats)[3]++;
     damage *= .25 * state.modifiers.blockMultiplier;
     event(state, 'hit', { material: 'shield', damage: 0 });
   }
   const amount = Math.min(player.hp, damage * byId(DIFFICULTIES, state.difficulty).enemyDamage);
-  player.hp -= amount; player.invuln = .55; state.roomHits++; state.stats.hits++; state.stats.damageTaken += amount;
+  player.hp -= amount; player.invuln = .55; state.roomHits++; numericStorage(state.stats)[4]++; numericStorage(state.stats)[1] += amount;
   state.stats.damageSources[source] = (state.stats.damageSources[source] || 0) + amount;
   event(state, 'hurt', { source, damage: Math.round(amount) }); effect(state, 'hurt', player.x, player.z);
   if (player.action !== 'dodge') { player.action = 'hurt'; player.actionTime = .2; player.attack = null; player.charge = 0; }
@@ -418,10 +474,11 @@ function attackPlayer(state, charged) {
   player.action = charged ? 'charge' : 'light'; player.actionTime = charged ? .52 : .36;
   player.cooldown = player.actionTime; player.charge = 0;
   player.attack = { shape: 'line', x: player.x, z: player.z, heading: player.angle, range: charged ? 4.2 : 3.15, width: charged ? 1.1 : .82, damage, hitIds: [], age: 0, activeStart: charged ? .16 : .095, activeEnd: charged ? .32 : .21, charged };
-  state.stats.attacks++; event(state, charged ? 'charge' : 'light'); return true;
+  ownTypedNumericFields(player.attack,ATTACK_NUMERIC);
+  numericStorage(state.stats)[5]++; event(state, charged ? 'charge' : 'light'); return true;
 }
 
-function sealVisible(room,p,t){const d=distance(p,t)||1;return lineClear(room,p.x,p.z,t.x+(p.x-t.x)/d*.98,t.z+(p.z-t.z)/d*.98);}
+function sealVisible(room,p,t){const pv=numericStorage(p);if(pv){const x=pv[0],z=pv[1],dx=x-t.x,dz=z-t.z,d=Math.sqrt(dx*dx+dz*dz)||1;return lineClear(room,x,z,t.x+dx/d*.98,t.z+dz/d*.98);}const d=distance(p,t)||1;return lineClear(room,p.x,p.z,t.x+(p.x-t.x)/d*.98,t.z+(p.z-t.z)/d*.98);}
 function hitSeals(state,attack){
       for(let ti=0;ti<(state.objective?.targets.length||0);ti++){const t=state.objective.targets[ti];if(state.objective.kind==='seals'&&!t.done&&!attack.hitIds.includes(t.id)&&shapeHits(attack,t,.65)&&sealVisible(state.room,attack,t)){
         attack.hitIds.push(t.id);t.hp=Math.max(0,t.hp-attack.damage);effect(state,'hit',t.x,t.z);event(state,'hit',{material:'stone'});
@@ -433,69 +490,72 @@ function hitSeals(state,attack){
 // Cache heading arithmetic in the run's own numeric slots. Restoring an angle
 // changed by another action still happens even when the aiming vector is steady.
 function aimPlayer(player,numeric){
+  const slots=numericStorage(player);
   const dx=numeric[6],dz=numeric[7];
-  if(!numeric[11]||!Object.is(numeric[8],dx)||!Object.is(numeric[9],dz)){
+  if(!numeric[11]||((numeric[8]!==dx&&(numeric[8]===numeric[8]||dx===dx))||(dx===0&&1/numeric[8]!==1/dx))||((numeric[9]!==dz&&(numeric[9]===numeric[9]||dz===dz))||(dz===0&&1/numeric[9]!==1/dz))){
     numeric[8]=dx;numeric[9]=dz;numeric[10]=Math.atan2(dx,dz);numeric[11]=1;
   }
-  if(!Object.is(player.angle,numeric[10]))player.angle=numeric[10];
+  slots[PANGLE]=numeric[10];
 }
 function updatePlayer(state, input, numeric) {
-  const dt=numeric[4],p=state.player;
-  if(!Object.is(p.invuln,0))p.invuln=Math.max(0,p.invuln-dt);
-  if(!Object.is(p.cooldown,0))p.cooldown=Math.max(0,p.cooldown-dt);
-  if(!Object.is(p.afterDodge,0))p.afterDodge=Math.max(0,p.afterDodge-dt);
-  if(!Object.is(p.healCooldown,0))p.healCooldown=Math.max(0,p.healCooldown-dt);
-  if(!Object.is(p.actionTime,0))p.actionTime=Math.max(0,p.actionTime-dt);
-  if(p.energy!==p.maxEnergy||!(state.modifiers.regenMultiplier>=0))p.energy = Math.min(p.maxEnergy, p.energy + 20 * state.modifiers.regenMultiplier * dt * (p.action === 'dodge' || p.charge > 0 ? .25 : 1));
-  if (p.actionTime <= 0 && !RESTING_ACTIONS.includes(p.action)) { p.action = 'idle'; p.attack = null; }
-  let mx=typeof input.moveX==='number'?input.moveX:Number(input.moveX),mz=typeof input.moveZ==='number'?input.moveZ:Number(input.moveZ);
-  if(!mx)mx=0;if(!mz)mz=0;if(mx<-1)mx=-1;else if(mx>1)mx=1;if(mz<-1)mz=-1;else if(mz>1)mz=1;
-  const ml = length(mx, mz); if (ml > 1) { mx /= ml; mz /= ml; }
-  if (Number.isFinite(input.aimX) && Number.isFinite(input.aimZ) && length(input.aimX - p.x, input.aimZ - p.z) > .05) {
-    if (!p.attack && p.action !== 'dodge'){numeric[6]=input.aimX-p.x;numeric[7]=input.aimZ-p.z;aimPlayer(p,numeric);}
+  const dt=numeric[4],p=state.player,slots=numericStorage(p)||ownTypedNumericFields(p,PLAYER_NUMERIC),inputSlots=numericStorage(input),modifiers=numericStorage(state.modifiers)||ownTypedNumericFields(state.modifiers,MODIFIER_NUMERIC);
+  if(slots[PINVULN]!==0||1/slots[PINVULN]<0){numeric[19]=slots[PINVULN]-dt;slots[PINVULN]=numeric[19]>0?numeric[19]:numeric[19]===numeric[19]?0:NaN;}
+  if(slots[PCOOLDOWN]!==0||1/slots[PCOOLDOWN]<0){numeric[19]=slots[PCOOLDOWN]-dt;slots[PCOOLDOWN]=numeric[19]>0?numeric[19]:numeric[19]===numeric[19]?0:NaN;}
+  if(slots[PAFTER_DODGE]!==0||1/slots[PAFTER_DODGE]<0){numeric[19]=slots[PAFTER_DODGE]-dt;slots[PAFTER_DODGE]=numeric[19]>0?numeric[19]:numeric[19]===numeric[19]?0:NaN;}
+  if(slots[PHEAL_COOLDOWN]!==0||1/slots[PHEAL_COOLDOWN]<0){numeric[19]=slots[PHEAL_COOLDOWN]-dt;slots[PHEAL_COOLDOWN]=numeric[19]>0?numeric[19]:numeric[19]===numeric[19]?0:NaN;}
+  if(slots[PACTION_TIME]!==0||1/slots[PACTION_TIME]<0){numeric[19]=slots[PACTION_TIME]-dt;slots[PACTION_TIME]=numeric[19]>0?numeric[19]:numeric[19]===numeric[19]?0:NaN;}
+  if(slots[PENERGY]!==slots[PMAX_ENERGY]||!(modifiers[4]>=0))slots[PENERGY] = Math.min(slots[PMAX_ENERGY], slots[PENERGY] + 20 * modifiers[4] * dt * (p.action === 'dodge' || slots[PCHARGE] > 0 ? .25 : 1));
+  if (slots[PACTION_TIME] <= 0 && p.action!=='block'&&p.action!=='idle'&&p.action!=='run') { p.action = 'idle'; p.attack = null; }
+  // advance receives only this run's prepared controls record.
+  numeric[20]=inputSlots[0];numeric[21]=inputSlots[1];
+  if(!numeric[20])numeric[20]=0;if(!numeric[21])numeric[21]=0;if(numeric[20]<-1)numeric[20]=-1;else if(numeric[20]>1)numeric[20]=1;if(numeric[21]<-1)numeric[21]=-1;else if(numeric[21]>1)numeric[21]=1;
+  numeric[22]=Math.sqrt(numeric[20]*numeric[20]+numeric[21]*numeric[21]);if(numeric[22]>1){numeric[20]/=numeric[22];numeric[21]/=numeric[22];}
+  numeric[23]=inputSlots[2]-slots[PX];numeric[24]=inputSlots[3]-slots[PZ];
+  if (inputSlots[2]-inputSlots[2]===0 && inputSlots[3]-inputSlots[3]===0 && Math.sqrt(numeric[23]*numeric[23]+numeric[24]*numeric[24]) > .05) {
+    if (!p.attack && p.action !== 'dodge'){numeric[6]=numeric[23];numeric[7]=numeric[24];aimPlayer(p,numeric);}
   } else if (input.autoAim) {
-    let target=null;numeric[15]=Infinity;for(let ei=0;ei<state.enemies.length;ei++){const e=state.enemies[ei];const dx=p.x-e.x,dz=p.z-e.z,d=dx*dx+dz*dz;if(e.hp>0&&d<numeric[15]&&lineClearActors(state.room,p,e)){target=e;numeric[15]=d;}}for(let ti=0;ti<(state.objective?.targets.length||0);ti++){const t=state.objective.targets[ti];const dx=p.x-t.x,dz=p.z-t.z,d=dx*dx+dz*dz;if(state.objective.kind==='seals'&&!t.done&&d<numeric[15]&&sealVisible(state.room,p,t)){target=t;numeric[15]=d;}}
-    if (target && !p.attack && p.action !== 'dodge'){numeric[6]=target.x-p.x;numeric[7]=target.z-p.z;aimPlayer(p,numeric);}
-    else if (ml > .05){numeric[6]=mx;numeric[7]=mz;aimPlayer(p,numeric);}
-  } else if (ml > .05 && !AIM_LOCK_ACTIONS.includes(p.action)){numeric[6]=mx;numeric[7]=mz;aimPlayer(p,numeric);}
+    let target=null;numeric[15]=Infinity;for(let ei=0;ei<state.enemies.length;ei++){const e=state.enemies[ei],ev=numericStorage(e)||ownTypedNumericFields(e,ENEMY_NUMERIC);numeric[23]=slots[PX]-ev[0];numeric[24]=slots[PZ]-ev[1];numeric[25]=numeric[23]*numeric[23]+numeric[24]*numeric[24];if(ev[3]>0&&numeric[25]<numeric[15]&&lineClearActors(state.room,p,e)){target=e;numeric[15]=numeric[25];}}const objective=state.objective;if(objective&&objective.kind==='seals')for(let ti=0;ti<objective.targets.length;ti++){const t=objective.targets[ti],tv=numericStorage(t)||ownTypedNumericFields(t,TARGET_NUMERIC);numeric[23]=slots[PX]-tv[0];numeric[24]=slots[PZ]-tv[1];numeric[25]=numeric[23]*numeric[23]+numeric[24]*numeric[24];if(!t.done&&numeric[25]<numeric[15]&&sealVisible(state.room,p,t)){target=t;numeric[15]=numeric[25];}}
+    if (target && !p.attack && p.action !== 'dodge'){const tv=numericStorage(target);if(tv){numeric[6]=tv[0]-slots[PX];numeric[7]=tv[1]-slots[PZ];}else{numeric[6]=target.x-slots[PX];numeric[7]=target.z-slots[PZ];}aimPlayer(p,numeric);}
+    else if (numeric[22] > .05){numeric[6]=numeric[20];numeric[7]=numeric[21];aimPlayer(p,numeric);}
+  } else if (numeric[22] > .05 && p.action!=='light'&&p.action!=='charge'&&p.action!=='dodge'&&p.action!=='block'){numeric[6]=numeric[20];numeric[7]=numeric[21];aimPlayer(p,numeric);}
   // Dodge resolves before all attack windows in this simulation step, including same-frame impacts.
-  if (input.dodge && p.energy >= state.modifiers.dodgeCost && p.action !== 'dodge' && p.action !== 'death') {
-    p.energy -= state.modifiers.dodgeCost; p.action = 'dodge'; p.actionTime = .3; p.invuln = .32; p.attack = null; p.charge = 0; p.heldTime = 0;
-    p.dodgeX = ml > .05 ? mx / Math.max(ml, 1) : Math.sin(p.angle); p.dodgeZ = ml > .05 ? mz / Math.max(ml, 1) : Math.cos(p.angle);
-    p.afterDodge = 1.5; state.stats.dodges++; event(state, 'dodge'); effect(state, 'dodge', p.x, p.z);
+  if (input.dodge && slots[PENERGY] >= modifiers[2] && p.action !== 'dodge' && p.action !== 'death') {
+    slots[PENERGY] -= modifiers[2]; p.action = 'dodge'; slots[PACTION_TIME] = .3; slots[PINVULN] = .32; p.attack = null; slots[PCHARGE] = 0; slots[PHELD_TIME] = 0;
+    slots[PDODGE_X] = numeric[22] > .05 ? numeric[20] / Math.max(numeric[22], 1) : Math.sin(slots[PANGLE]); slots[PDODGE_Z] = numeric[22] > .05 ? numeric[21] / Math.max(numeric[22], 1) : Math.cos(slots[PANGLE]);
+    slots[PAFTER_DODGE] = 1.5; numericStorage(state.stats)[6]++; event(state, 'dodge'); effect(state, 'dodge', slots[PX], slots[PZ]);
   }
-  if (p.action === 'dodge'){numeric[12]=p.dodgeX*12*state.modifiers.dodgeMultiplier*dt;numeric[13]=p.dodgeZ*12*state.modifiers.dodgeMultiplier*dt;numeric[14]=p.radius;move(state,p,numeric);}
+  if (p.action === 'dodge'){numeric[12]=slots[PDODGE_X]*12*modifiers[1]*dt;numeric[13]=slots[PDODGE_Z]*12*modifiers[1]*dt;numeric[14]=slots[PRADIUS];move(state,p,numeric);}
   else {
-    const speed = 4.5 * state.modifiers.moveMultiplier * (p.action === 'block' ? .52 : p.attack ? .35 : p.charge > .25 ? .64 : 1);
-    numeric[12]=mx*speed*dt;numeric[13]=mz*speed*dt;numeric[14]=p.radius;move(state,p,numeric);
-    if (state.tutorial) state.tutorial.distance += numeric[5];
-    if (p.actionTime <= 0) {
+    numeric[26] = 4.5 * modifiers[0] * (p.action === 'block' ? .52 : p.attack ? .35 : slots[PCHARGE] > .25 ? .64 : 1);
+    numeric[12]=numeric[20]*numeric[26]*dt;numeric[13]=numeric[21]*numeric[26]*dt;numeric[14]=slots[PRADIUS];move(state,p,numeric);
+    if (state.tutorial) {const tutorial=numericStorage(state.tutorial);tutorial[0]+=numeric[5];}
+    if (slots[PACTION_TIME] <= 0) {
       if (input.block) {
-        if (!p.wasBlocking) {p.blockAge = 0;event(state,'guard');}
-        p.action = 'block'; p.blockAge += dt;
-      } else { p.action = ml > .05 ? 'run' : 'idle'; p.blockAge = 0; }
+        if (!p.wasBlocking) {slots[PBLOCK_AGE] = 0;event(state,'guard');}
+        p.action = 'block'; slots[PBLOCK_AGE] += dt;
+      } else { p.action = numeric[22] > .05 ? 'run' : 'idle'; slots[PBLOCK_AGE] = 0; }
     }
-    if (input.attackPressed && !input.block && p.actionTime <= 0) { p.heldTime = 0; attackPlayer(state, false); }
+    if (input.attackPressed && !input.block && slots[PACTION_TIME] <= 0) { slots[PHELD_TIME] = 0; attackPlayer(state, false); }
     if (input.attackHeld && !input.block) {
-      p.heldTime += dt;
-      if (p.heldTime > .34 && p.actionTime <= 0) { const ready=p.heldTime>=.65;if(ready&&!p.chargeReady){event(state,'charge-ready');effect(state,'parry',p.x,p.z);}p.chargeReady=ready;p.charge = clamp((p.heldTime - .34) / .8, 0, 1); p.action = 'charge'; }
+      slots[PHELD_TIME] += dt;
+      if (slots[PHELD_TIME] > .34 && slots[PACTION_TIME] <= 0) { const ready=slots[PHELD_TIME]>=.65;if(ready&&!p.chargeReady){event(state,'charge-ready');effect(state,'parry',slots[PX],slots[PZ]);}p.chargeReady=ready;slots[PCHARGE] = clamp((slots[PHELD_TIME] - .34) / .8, 0, 1); p.action = 'charge'; }
     }
     if (input.attackReleased) {
-      if (!input.block && p.heldTime >= .65 && p.action !== 'dodge') { p.cooldown = Math.max(0, p.cooldown); attackPlayer(state, true); }
-      p.heldTime = 0; p.charge = 0;
+      if (!input.block && slots[PHELD_TIME] >= .65 && p.action !== 'dodge') { slots[PCOOLDOWN] = Math.max(0, slots[PCOOLDOWN]); attackPlayer(state, true); }
+      slots[PHELD_TIME] = 0; slots[PCHARGE] = 0;
       if (!p.attack && p.action === 'charge') p.action = 'idle';
     }
-    if (!input.attackHeld && !input.attackReleased && p.charge && !p.attack) { p.charge = 0; p.heldTime = 0; p.action = 'idle'; }
+    if (!input.attackHeld && !input.attackReleased && slots[PCHARGE] && !p.attack) { slots[PCHARGE] = 0; slots[PHELD_TIME] = 0; p.action = 'idle'; }
   }
   if(!input.attackHeld)p.chargeReady=false;
   p.wasBlocking = Boolean(input.block) && p.action === 'block';
   if (p.attack) {
-    const attack = p.attack; const oldAge = attack.age; attack.age += dt;
-    if (attack.age >= attack.activeStart && oldAge <= attack.activeEnd) {
+    const attack = p.attack,attackValues=numericStorage(attack)||ownTypedNumericFields(attack,ATTACK_NUMERIC);const oldAge=attackValues[AAGE];attackValues[AAGE]+=dt;
+    if (attackValues[AAGE] >= attackValues[AACTIVE_START] && oldAge <= attackValues[AACTIVE_END]) {
       if(state.objective?.kind==='seals')hitSeals(state,attack);
       for (let ei=0;ei<state.enemies.length;ei++) {const enemy=state.enemies[ei];
-        if (enemy.hp <= 0 || attack.hitIds.includes(enemy.id)) continue;
-        if (shapeHits(attack, enemy) && lineClear(state.room, attack.x, attack.z, enemy.x, enemy.z)) {
+        if ((numericStorage(enemy)?.[3]??enemy.hp) <= 0 || attack.hitIds.includes(enemy.id)) continue;
+        if (shapeHits(attack, enemy) && lineClearActors(state.room,attack,enemy)) {
           attack.hitIds.push(enemy.id); damageEnemy(state, enemy, attack.damage, attack.charged ? 'charge' : 'light');
         }
       }
@@ -520,6 +580,7 @@ function beginAttack(state, enemy) {
   if (attack.targeted) { attack.x = state.player.x; attack.z = state.player.z; }
   // No heavy tell is shortened below 650 ms, including the second boss phase.
   attack.windup = Math.max(spec.boss || spec.damage >= 23 ? .65 : .35, attack.windup);
+  ownTypedNumericFields(attack,ATTACK_NUMERIC);
   enemy.attack = attack; enemy.attackHit = false; enemy.state = 'telegraph'; enemy.timer = attack.windup; enemy.stateDuration = attack.windup;
   event(state, 'ui', { cue: 'telegraph', text: spec.boss ? attack.name : null, source: enemy.type });
 }
@@ -534,84 +595,86 @@ function topology(room,radius){
 }
 function warmNavigation(room){knownRooms.add(room);colliderBounds(room);for(const radius of NAV_RADII)topology(room,radius);}
 export function findPath(room,from,to,radius=.5,output=[]){
-  const g=topology(room,radius);
-  let start=-1,goal=-1,sd=Infinity,gd=Infinity;for(let i=0;i<361;i++)if(g.valid[i]){const x=(i/19|0)-9,z=i%19-9,ds=length(x-from.x,z-from.z),dg=length(x-to.x,z-to.z);if(ds<sd&&lineClear(room,from.x,from.z,x,z,radius)){start=i;sd=ds;}if(dg<gd&&lineClear(room,to.x,to.z,x,z,radius)){goal=i;gd=dg;}}
+  const g=topology(room,radius),f=numericStorage(from),t=numericStorage(to),fx=f?f[0]:from.x,fz=f?f[1]:from.z,tx=t?t[0]:to.x,tz=t?t[1]:to.z;
+  let start=-1,goal=-1,sd=Infinity,gd=Infinity;for(let i=0;i<361;i++)if(g.valid[i]){const x=(i/19|0)-9,z=i%19-9,ds=length(x-fx,z-fz),dg=length(x-tx,z-tz);if(ds<sd&&lineClear(room,fx,fz,x,z,radius)){start=i;sd=ds;}if(dg<gd&&lineClear(room,tx,tz,x,z,radius)){goal=i;gd=dg;}}
   output.length=0;if(start<0||goal<0)return output;g.parents.fill(-2);g.parents[start]=-1;g.queue[0]=start;let end=1;
   for(let q=0;q<end&&g.parents[goal]===-2;q++){const i=g.queue[q];for(let d=0;d<4;d++){const n=g.links[i*4+d];if(n>=0&&g.parents[n]===-2){g.parents[n]=i;g.queue[end++]=n;}}}
   if(g.parents[goal]===-2)return output;let count=0;for(let i=goal;i!==start&&i>=0;i=g.parents[i])g.reverse[count++]=i;
   // Output owns its point records, reused on the next search for the same navigator.
   const pool=output._pool||(Object.defineProperty(output,'_pool',{value:[],enumerable:false}),output._pool);
-  for(let n=0;n<count;n++){const i=g.reverse[count-1-n],p=pool[n]||(pool[n]={x:0,z:0});p.x=(i/19|0)-9;p.z=i%19-9;output.push(p);}const p=pool[count]||(pool[count]={x:0,z:0});p.x=to.x;p.z=to.z;output.push(p);return output;
+  for(let n=0;n<count;n++){const i=g.reverse[count-1-n],p=pool[n]||(pool[n]={x:0,z:0}),values=numericStorage(p)||ownTypedNumericFields(p,['x','z']);values[0]=(i/19|0)-9;values[1]=i%19-9;output.push(p);}const p=pool[count]||(pool[count]={x:0,z:0}),values=numericStorage(p)||ownTypedNumericFields(p,['x','z']),target=numericStorage(to);if(target){values[0]=target[0];values[1]=target[1];}else{values[0]=to.x;values[1]=to.z;}output.push(p);return output;
 }
 
 function seek(state, enemy, numeric, flee) {
+  const slots=numericStorage(enemy);
   const dx=numeric[16],dz=numeric[17],dt=numeric[18];
   const spec = ENEMIES[enemy.type], d = length(dx, dz) || 1;
   const speed = spec.speed * (enemy.phase === 2 ? 1.12 : 1) * dt;
   let angle = heading(dx, dz) + (flee ? Math.PI : 0);
-  if (!flee && !lineClear(state.room, enemy.x, enemy.z, enemy.x + dx, enemy.z + dz, spec.radius + .08)) {
-    let nav=navigation.get(enemy);if(!nav){nav={timer:0,target:{x:0,z:0},points:[]};navigation.set(enemy,nav);}nav.timer-=dt;
-    if(nav.timer<=0||length(nav.target.x-enemy.x-dx,nav.target.z-enemy.z-dz)>1.5){nav.timer=.8;nav.target.x=enemy.x+dx;nav.target.z=enemy.z+dz;findPath(state.room,enemy,nav.target,spec.radius,nav.points);}
+  if (!flee && !lineClear(state.room, slots[0], slots[1], slots[0] + dx, slots[1] + dz, spec.radius + .08)) {
+    let nav=navigation.get(enemy);if(!nav){nav={values:new Float64Array(3),target:{x:0,z:0},points:[],head:0};ownTypedNumericFields(nav.target,['x','z']);navigation.set(enemy,nav);}nav.values[0]-=dt;
+    if(nav.values[0]<=0||length(nav.values[1]-slots[0]-dx,nav.values[2]-slots[1]-dz)>1.5){nav.values[0]=.8;nav.values[1]=slots[0]+dx;nav.values[2]=slots[1]+dz;const target=numericStorage(nav.target);target[0]=nav.values[1];target[1]=nav.values[2];findPath(state.room,enemy,nav.target,spec.radius,nav.points);nav.head=0;}
     const points=nav.points;
-    while(points.length>1&&distance(enemy,points[0])<.35)points.shift();
-    let next = points[0];
-    for (let i = points.length - 1; i >= 0; i--) if (lineClear(state.room, enemy.x, enemy.z, points[i].x, points[i].z, spec.radius + .06)) { next = points[i]; break; }
-    if (next) angle = heading(next.x - enemy.x, next.z - enemy.z);
+    while(points.length-nav.head>1&&distance(enemy,points[nav.head])<.35)nav.head++;
+    let next = points[nav.head];
+    for (let i = points.length - 1; i >= nav.head; i--) if (lineClearActors(state.room, enemy, points[i], spec.radius + .06)) { next = points[i]; break; }
+    if (next) angle = heading(next.x - slots[0], next.z - slots[1]);
   }
   const preferred = enemy.id.charCodeAt(enemy.id.length - 1) % 2 ? 1 : -1;
   for (let i=0;i<SEEK_OFFSETS.length;i++) {const offset=SEEK_OFFSETS[i]*preferred;
-    const x = enemy.x + Math.sin(angle + offset) * speed, z = enemy.z + Math.cos(angle + offset) * speed;
+    const x = slots[0] + Math.sin(angle + offset) * speed, z = slots[1] + Math.cos(angle + offset) * speed;
     if (!blocked(state.room, x, z, spec.radius + .05) && x > ARENA.min + spec.radius && x < ARENA.max - spec.radius && z > ARENA.min + spec.radius && z < ARENA.max - spec.radius) {
-      numeric[12]=x-enemy.x;numeric[13]=z-enemy.z;numeric[14]=spec.radius;move(state,enemy,numeric);break;
+      numeric[12]=x-slots[0];numeric[13]=z-slots[1];numeric[14]=spec.radius;move(state,enemy,numeric);break;
     }
   }
-  enemy.angle = heading(dx / d, dz / d);
+  slots[2] = heading(dx / d, dz / d);
 }
 
 function updateEnemy(state, enemy, numeric) {
-  const dt=numeric[4];
+  const dt=numeric[4],slots=numericStorage(enemy)||ownTypedNumericFields(enemy,ENEMY_NUMERIC),player=numericStorage(state.player);
   const spec = ENEMIES[enemy.type];
-  enemy.timer -= dt; enemy.shieldBroken = Math.max(0, enemy.shieldBroken - dt);
-  enemy.staggerCooldown = Math.max(0, (enemy.staggerCooldown || 0) - dt);
-  if (enemy.hp <= 0) return;
-  if (enemy.burn > 0) {
-    enemy.burn -= dt; enemy.burnTick += dt;
-    if (enemy.burnTick >= .5) { enemy.burnTick -= .5; damageEnemy(state, enemy, state.modifiers.burnDamage * .5, 'burn', { stagger: false, burn: false, bypassShield: true }); }
-  } else enemy.burnTick = 0;
-  if (enemy.hp <= 0) return;
-  if (spec.boss && enemy.phase === 1 && enemy.hp <= enemy.maxHp / 2) {
-    const response=Math.max(1.8*byId(DIFFICULTIES,state.difficulty).bossRecoveryMultiplier,enemy.state==='recover'?enemy.timer:0,enemy.attack?.recovery||0);enemy.phase = 2; enemy.state = 'recover'; enemy.timer = response; enemy.stateDuration = enemy.timer; enemy.attack = null;
-    effect(state, 'phase', enemy.x, enemy.z, { life: 1.2 }); event(state, 'ui', { text: `${spec.name} · 第二誓式`, cue: 'phase' });
+  slots[6] -= dt;slots[10]-=dt;if(slots[10]<=0)slots[10]=0;
+  // These are Math.max(0, value) in slots: preserve NaN and turn -0 into +0.
+  if(!slots[11])slots[11]=0;slots[11]-=dt;if(slots[11]<=0)slots[11]=0;
+  if (slots[3] <= 0) return;
+  if (slots[8] > 0) {
+    slots[8] -= dt; slots[9] += dt;
+    if (slots[9] >= .5) { slots[9] -= .5; damageEnemy(state, enemy, state.modifiers.burnDamage * .5, 'burn', { stagger: false, burn: false, bypassShield: true }); }
+  } else slots[9] = 0;
+  if (slots[3] <= 0) return;
+  if (spec.boss && enemy.phase === 1 && slots[3] <= slots[4] / 2) {
+    const response=Math.max(1.8*byId(DIFFICULTIES,state.difficulty).bossRecoveryMultiplier,enemy.state==='recover'?slots[6]:0,enemy.attack?.recovery||0);enemy.phase = 2; enemy.state = 'recover'; slots[6] = response; slots[7] = slots[6]; enemy.attack = null;
+    effect(state, 'phase', slots[0], slots[1], { life: 1.2 }); event(state, 'ui', { text: `${spec.name} · 第二誓式`, cue: 'phase' });
   }
-  if (state.tutorial && state.tutorial.step < 3) { enemy.state = 'idle'; enemy.timer = .5; return; }
-  if (enemy.state === 'idle' && enemy.timer <= 0) enemy.state = 'approach';
+  if (state.tutorial && state.tutorial.step < 3) { enemy.state = 'idle'; slots[6] = .5; return; }
+  if (enemy.state === 'idle' && slots[6] <= 0) enemy.state = 'approach';
   if (RECOVERY_STATES.includes(enemy.state)) {
-    if (enemy.timer <= 0) { enemy.state = 'approach'; enemy.attack = null; }
+    if (slots[6] <= 0) { enemy.state = 'approach'; enemy.attack = null; }
     return;
   }
   if (enemy.state === 'telegraph') {
-    if (enemy.timer <= 0) {
-      enemy.state = 'attack'; enemy.timer = enemy.attack.activeTime; enemy.stateDuration = enemy.timer;
+    if (slots[6] <= 0) {
+      enemy.state = 'attack'; slots[6] = enemy.attack.activeTime; slots[7] = slots[6];
       if (enemy.attack.projectiles) {
         for (let i = 0; i < enemy.attack.projectiles; i++) {
           const angle = enemy.attack.heading + (i - (enemy.attack.projectiles - 1) / 2) * .24;
-          state.projectiles.push({ id: uid(state), x: enemy.x, z: enemy.z, angle, speed: spec.boss ? 9 : 8, life: 2.5, source: enemy.attack.source, damage: enemy.attack.damage, ownerId: enemy.id });
+          state.projectiles.push({ id: uid(state), x: slots[0], z: slots[1], angle, speed: spec.boss ? 9 : 8, life: 2.5, source: enemy.attack.source, damage: enemy.attack.damage, ownerId: enemy.id });
         }
         event(state, 'ui', { cue: 'bolt' });
       }
     } else return;
   }
   if (enemy.state === 'attack') {
-    if (!enemy.attack.projectiles && !enemy.attackHit && shapeHits(enemy.attack, state.player) && lineClear(state.room, enemy.attack.x, enemy.attack.z, state.player.x, state.player.z)) {
+    if (!enemy.attack.projectiles && !enemy.attackHit && shapeHits(enemy.attack, state.player) && lineClearActors(state.room,enemy.attack,state.player)) {
       enemy.attackHit = true;
       playerDamage(state, enemy.attack.damage, enemy.attack.source, enemy, enemy);
     }
-    if (enemy.timer <= 0 && enemy.state === 'attack') { enemy.state = 'recover'; enemy.timer = enemy.attack.recovery; enemy.stateDuration = enemy.timer; enemy.attack = null; }
+    if (slots[6] <= 0 && enemy.state === 'attack') { enemy.state = 'recover'; slots[6] = enemy.attack.recovery; slots[7] = slots[6]; enemy.attack = null; }
     return;
   }
   if (enemy.state !== 'approach') return;
-  const dx = state.player.x - enemy.x, dz = state.player.z - enemy.z, d = length(dx, dz);
-  const visible = lineClear(state.room, enemy.x, enemy.z, state.player.x, state.player.z, .15);
+  const dx = player[0] - slots[0], dz = player[1] - slots[1], d = length(dx, dz);
+  const visible = lineClearActors(state.room, enemy, state.player, .15);
   const committed = committedCount(state);
   const nextMove = spec.boss ? spec.moves[enemy.moveIndex % spec.moves.length] : null;
   const range = nextMove ? (nextMove.targeted || nextMove.projectiles ? 13 : nextMove.range) : spec.reach;
@@ -622,7 +685,7 @@ function updateEnemy(state, enemy, numeric) {
     // Waiting melee combatants circle without committing additional attacks.
     const side = enemy.id.charCodeAt(enemy.id.length-1) % 2 ? 1 : -1;
     numeric[16]=dz*side;numeric[17]=-dx*side;numeric[18]=dt*.3;seek(state,enemy,numeric,false);
-    enemy.angle = heading(dx, dz);
+    slots[2] = heading(dx, dz);
   }
 }
 
@@ -634,11 +697,11 @@ function updateProjectiles(state, numeric) {
     projectile.x += Math.sin(projectile.angle) * projectile.speed * dt;
     projectile.z += Math.cos(projectile.angle) * projectile.speed * dt; projectile.life -= dt;
     if (!lineClear(state.room, oldX, oldZ, projectile.x, projectile.z, .1)) { projectile.life = 0; effect(state, 'stone', oldX, oldZ); event(state, 'hit', { material: 'stone', damage: 0 }); continue; }
-    const segment=scratch(state).segment;segment.x=oldX;segment.z=oldZ;segment.heading=projectile.angle;segment.range=projectile.speed*dt;
+    const segment=scratch(state).segment,segmentValues=numericStorage(segment);segmentValues[0]=oldX;segmentValues[1]=oldZ;segmentValues[2]=projectile.angle;segmentValues[3]=projectile.speed*dt;
     if (shapeHits(segment, state.player)) {
       projectile.life = 0;
       const enemy = state.enemies.find(e => e.id === projectile.ownerId);
-      const origin=scratch(state).origin;origin.x=oldX-Math.sin(projectile.angle);origin.z=oldZ-Math.cos(projectile.angle);playerDamage(state,projectile.damage,projectile.source,origin,enemy);
+      const origin=scratch(state).origin,originValues=numericStorage(origin);originValues[0]=oldX-Math.sin(projectile.angle);originValues[1]=oldZ-Math.cos(projectile.angle);playerDamage(state,projectile.damage,projectile.source,origin,enemy);
     }
   }
   compact(state.projectiles);
@@ -646,24 +709,24 @@ function updateProjectiles(state, numeric) {
 
 const movableEnemy = enemy => !COMMITTED_STATES.includes(enemy.state);
 function separateActors(state) {
-  const work=scratch(state),numeric=work.numeric,living=work.living;let livingCount=0;for(let i=0;i<state.enemies.length;i++)if(state.enemies[i].hp>0)living[livingCount++]=state.enemies[i];for(let i=livingCount;i<living.length;i++)living[i]=null;
+  const work=scratch(state),numeric=work.numeric,living=work.living;let livingCount=0;for(let i=0;i<state.enemies.length;i++)if(enemyAlive(state.enemies[i]))living[livingCount++]=state.enemies[i];for(let i=livingCount;i<living.length;i++)living[i]=null;
   const movable = movableEnemy;
   for (let iteration = 0; iteration < 2; iteration++) {
     for (let i = 0; i < livingCount; i++) {
-      const a = living[i];
+      const a = living[i],av=numericStorage(a)||ownTypedNumericFields(a,ENEMY_NUMERIC);
       for (let j = i + 1; j < livingCount; j++) {
-        const b = living[j], dx = b.x - a.x, dz = b.z - a.z, d = length(dx, dz), minimum = a.radius + b.radius + .04;
+        const b = living[j],bv=numericStorage(b)||ownTypedNumericFields(b,ENEMY_NUMERIC), dx = bv[0] - av[0], dz = bv[1] - av[1], d = length(dx, dz), minimum = av[5] + bv[5] + .04;
         if (d >= minimum || !movable(a) && !movable(b)) continue;
         const nx = d > .0001 ? dx / d : 1, nz = d > .0001 ? dz / d : 0;
         const part = movable(a) && movable(b) ? .5 : 1, correction = (minimum - d) * part;
-        if (movable(a)) {numeric[12]=-nx * correction;numeric[13]=-nz * correction;numeric[14]=a.radius;move(state,a,numeric);}
-        if (movable(b)) {numeric[12]=nx * correction;numeric[13]=nz * correction;numeric[14]=b.radius;move(state,b,numeric);}
+        if (movable(a)) {numeric[12]=-nx * correction;numeric[13]=-nz * correction;numeric[14]=av[5];move(state,a,numeric);}
+        if (movable(b)) {numeric[12]=nx * correction;numeric[13]=nz * correction;numeric[14]=bv[5];move(state,b,numeric);}
       }
-      const p = state.player, dx = a.x - p.x, dz = a.z - p.z, d = length(dx, dz), minimum = p.radius + a.radius;
+      const p = state.player,pv=numericStorage(p), dx = av[0] - pv[0], dz = av[1] - pv[1], d = length(dx, dz), minimum = pv[10] + av[5];
       if (d < minimum && p.action !== 'dodge') {
         const nx = d > .0001 ? dx / d : 1, nz = d > .0001 ? dz / d : 0;
-        if (movable(a)) {numeric[12]=nx * (minimum - d);numeric[13]=nz * (minimum - d);numeric[14]=a.radius;move(state,a,numeric);}
-        else {numeric[12]=-nx * (minimum - d);numeric[13]=-nz * (minimum - d);numeric[14]=p.radius;move(state,p,numeric);}
+        if (movable(a)) {numeric[12]=nx * (minimum - d);numeric[13]=nz * (minimum - d);numeric[14]=av[5];move(state,a,numeric);}
+        else {numeric[12]=-nx * (minimum - d);numeric[13]=-nz * (minimum - d);numeric[14]=pv[10];move(state,p,numeric);}
       }
     }
   }
@@ -679,7 +742,8 @@ const TUTORIAL_MESSAGES=Object.freeze([
 function updateTutorial(state) {
   const tutorial = state.tutorial;
   if (!tutorial || tutorial.done) return;
-  let complete=false;switch(tutorial.step){case 0:complete=tutorial.distance>1.5;break;case 1:complete=state.stats.damageDealt>0;break;case 2:complete=state.stats.dodges>0;break;case 3:complete=state.stats.parries>0;break;case 4:complete=true;for(let i=0;i<state.enemies.length;i++)if(state.enemies[i].hp>0)complete=false;}
+  const tutorialValues=numericStorage(tutorial),statsValues=numericStorage(state.stats);
+  let complete=false;switch(tutorial.step){case 0:complete=(tutorialValues?tutorialValues[0]:tutorial.distance)>1.5;break;case 1:complete=(statsValues?statsValues[0]:state.stats.damageDealt)>0;break;case 2:complete=(statsValues?statsValues[6]:state.stats.dodges)>0;break;case 3:complete=(statsValues?statsValues[2]:state.stats.parries)>0;break;case 4:complete=true;for(let i=0;i<state.enemies.length;i++){const enemy=state.enemies[i],values=numericStorage(enemy);if((values?values[3]:enemy.hp)>0)complete=false;}}
   if (complete) {
     tutorial.step++;
     tutorial.text = TUTORIAL_MESSAGES[tutorial.step] || '試煉完成。回到營地選擇路線，開始你的守誓之旅。';
@@ -689,7 +753,7 @@ function updateTutorial(state) {
     }
     if (tutorial.step >= 5) { tutorial.done = true; finishRun(state, true, 'tutorial'); }
   }
-  if (tutorial.step < 4) for (let i=0;i<state.enemies.length;i++){const enemy=state.enemies[i];if (enemy.hp <= 0) { enemy.hp = 12; enemy.state = 'idle'; enemy.timer = .8; }}
+  if (tutorial.step < 4) for (let i=0;i<state.enemies.length;i++){const enemy=state.enemies[i],values=numericStorage(enemy);if ((values?values[3]:enemy.hp) <= 0) { if(values){values[3]=12;values[6]=.8;}else{enemy.hp=12;enemy.timer=.8;}enemy.state = 'idle'; }}
 }
 
 function makeRewards(state) {
@@ -703,7 +767,7 @@ function makeRewards(state) {
 
 function clearRoom(state) {
   state.roomsCleared++; state.stats.rooms = state.roomsCleared;
-  if (!state.roomHits) state.stats.flawlessRooms++;
+  if (!state.roomHits) numericStorage(state.stats)[9]++;
   state.roomHistory.push({ id: state.room.id, name: state.room.name, risk: state.roomRisk, hits: state.roomHits, time: Math.round(state.roomElapsed),entryHp:state.entrySnapshot?.player.hp,exitHp:state.player.hp,kills:state.stats.kills-(state.entrySnapshot?.stats.kills||0),build:[...state.talents],objective:state.objective?.kind||'clear',mechanic:state.objective?.shape||state.objective?.kind||'clear' });
   state.projectiles = []; state.player.attack = null; state.player.action = 'idle'; state.player.actionTime = 0; state.player.charge = 0;
   event(state, 'room-clear', { flawless: state.roomHits === 0 });
@@ -761,11 +825,20 @@ function finishRun(state, won, reason) {
   event(state, won ? 'win' : 'loss'); state.entrySnapshot = snapshot(state);
 }
 
+function advanceRunClock(values,numeric){values[0]+=numeric[4];values[1]+=numeric[4];}
+
+// Isolate fractional effect aging from the orchestration calls below. The same
+// objects and subtraction order remain visible to compaction and presentation.
+function ageEffects(effects,numeric){for(let i=0;i<effects.length;i++)effects[i].life-=numeric[4];}
+
+// waveArrival can be a late-added public field: its slot is not guaranteed
+// installed by the original run owner. Preserve that snapshot boundary.
+function advanceWaveArrival(state,numeric){numeric[19]=Math.max(0,state.waveArrival-numeric[4]);state.waveArrival=numeric[19];return numeric[19]<=0;}
+
 function advance(state, input, numeric) {
   if (!ACTIVE_PHASES.includes(state.phase)) return;
-  const dt=numeric[4];
-  state.time += dt; state.roomElapsed += dt;
-  for (let i=0;i<state.effects.length;i++)state.effects[i].life-=dt;
+  advanceRunClock(numericStorage(state),numeric);
+  ageEffects(state.effects,numeric);
   compact(state.effects);if(state.effects.length>90){const skip=state.effects.length-90;for(let i=0;i<90;i++)state.effects[i]=state.effects[i+skip];state.effects.length=90;}
   updatePlayer(state, input, numeric);
   separateActors(state);
@@ -777,13 +850,12 @@ function advance(state, input, numeric) {
   updateProjectiles(state, numeric);updateObjective(state,numeric);
   if(state.phase!=='combat'&&state.phase!=='tutorial')return;
   const committed = committedCount(state);
-  state.stats.maxCommittedMelee = Math.max(state.stats.maxCommittedMelee, committed);
+  const statsValues=numericStorage(state.stats);if(statsValues[10]<=committed)statsValues[10]=committed;
   if (state.tutorial) { updateTutorial(state); return; }
   if (allDefeated(state.enemies)) {
     if (state.pendingWaves.length) {
       if(state.waveArrival==null){state.waveArrival=1;event(state,'ui',{text:`第 ${state.wave+1} 波即將進場 · 移動至開闊處`,cue:'wave'});}
-      state.waveArrival=Math.max(0,state.waveArrival-dt);
-      if(state.waveArrival<=0){spawnWave(state,state.pendingWaves.shift());state.waveArrival=null;event(state,'ui',{text:`第 ${state.wave} 波守衛進場 · 清除敵人`,cue:'wave'});}
+      if(advanceWaveArrival(state,numeric)){spawnWave(state,state.pendingWaves.shift());state.waveArrival=null;event(state,'ui',{text:`第 ${state.wave} 波守衛進場 · 清除敵人`,cue:'wave'});}
     } else if(objectiveDone(state))clearRoom(state);
   }
 }
@@ -813,7 +885,7 @@ function stepRun(state,input,work){
     const frozen = Math.min(slice, Math.max(0, state.hitStop || 0));
     state.hitStop = Math.max(0, (state.hitStop || 0) - frozen);
     if (slice - frozen <= .000001) continue;
-    const controls=work.controls;controls.moveX=input.moveX;controls.moveZ=input.moveZ;controls.aimX=typeof input.aimX==='number'?input.aimX:NaN;controls.aimZ=typeof input.aimZ==='number'?input.aimZ:NaN;controls.autoAim=input.autoAim;controls.attackHeld=input.attackHeld;controls.block=input.block;for(let ei=0;ei<EDGES.length;ei++){const key=EDGES[ei];controls[key]=!edgesConsumed&&pending[key];}
+    const controls=work.controls,cv=numericStorage(controls),iv=numericStorage(input);cv[0]=iv?iv[0]:Number(input.moveX);cv[1]=iv?iv[1]:Number(input.moveZ);cv[2]=typeof input.aimX==='number'?input.aimX:NaN;cv[3]=typeof input.aimZ==='number'?input.aimZ:NaN;controls.autoAim=input.autoAim;controls.attackHeld=input.attackHeld;controls.block=input.block;for(let ei=0;ei<EDGES.length;ei++){const key=EDGES[ei];controls[key]=!edgesConsumed&&pending[key];}
     numeric[4]=slice-frozen;advance(state, controls, numeric);
     edgesConsumed=true;for(let ei=0;ei<EDGES.length;ei++)pending[EDGES[ei]]=false;
   }
@@ -909,7 +981,10 @@ export function restoreRun(saved) {
       if(state.challenge==='crown-pilgrimage'&&state.roomsCleared<plan.rooms&&state.routeOptions.some(o=>!roomPool(state).some(r=>r.id===o.roomId)))return null;
     }
     state.rewardChoices = state.rewardOptions || []; state.routeChoices = state.routeOptions || [];
-    ownNumericFields(state,RUN_NUMERIC);ownNumericFields(state.player,PLAYER_NUMERIC);for(let i=0;i<state.enemies.length;i++)ownNumericFields(state.enemies[i],ENEMY_NUMERIC);
+    ownTypedNumericFields(state,RUN_NUMERIC);ownTypedNumericFields(state.player,PLAYER_NUMERIC);ownTypedNumericFields(state.stats,STATS_NUMERIC);if(state.tutorial)ownTypedNumericFields(state.tutorial,TUTORIAL_NUMERIC);if(state.objective){ownTypedNumericFields(state.objective,OBJECTIVE_NUMERIC);for(const target of state.objective.targets)ownTypedNumericFields(target,TARGET_NUMERIC);}
+    if(state.player.attack)ownTypedNumericFields(state.player.attack,ATTACK_NUMERIC);
+    if(state.objective?.attack)ownTypedNumericFields(state.objective.attack,ATTACK_NUMERIC);
+    for(let i=0;i<state.enemies.length;i++){const enemy=state.enemies[i];ownTypedNumericFields(enemy,ENEMY_NUMERIC);if(enemy.attack)ownTypedNumericFields(enemy.attack,ATTACK_NUMERIC);}
     state.paused = false; warmNavigation(state.room);scratch(state);refreshStats(state); state.entrySnapshot = snapshot(state);
     return state;
   } catch { return null; }

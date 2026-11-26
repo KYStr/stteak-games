@@ -2,6 +2,25 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import * as THREE from '../../../public/games/hollow-crown/vendor/three.module.js';
 import {ownTransforms,ownVector,prepareActorPresentation,prepareActorMatrices} from '../../../public/games/hollow-crown/actor-matrices.js';
 import {SceneView} from '../../../public/games/hollow-crown/scene.js';
+import {ownTypedNumericFields} from '../../../public/games/hollow-crown/numeric-fields.js';
+test('objective presentation reads current typed targets and charge without scalar getter crossings',()=>{
+ const markers=Array.from({length:2},()=>({group:ownTransforms(new THREE.Group()),core:ownTransforms(new THREE.Object3D()),ring:ownTransforms(new THREE.Mesh(new THREE.RingGeometry(.5,1),new THREE.MeshBasicMaterial()))}));
+ const target={x:2,z:-3,progress:.5,done:false},objective={kind:'beacons',targets:[target],chargeRequired:2},tv=ownTypedNumericFields(target,['x','z','progress','hp']),ov=ownTypedNumericFields(objective,['completed','chargeRequired','timer','cycles']);
+ for(const key of ['x','z','progress'])Object.defineProperty(target,key,{get(){throw Error('numeric target getter crossed');}});Object.defineProperty(objective,'chargeRequired',{get(){throw Error('numeric objective getter crossed');}});
+ const view=Object.assign(Object.create(SceneView.prototype),{objectiveMarkers:markers,hazardActor:{},warningGroups:new Map(),warningList:[],projectileList:[],effectList:[],sparkBatch:{},motionWork:new Float64Array(16)}),state={phase:'combat',objective,effects:[]};
+ view.updatePresentation(state,1,false);assert.deepEqual(markers[0].group.position.toArray(),[2,.06,-3]);assert.equal(markers[0].ring.scale.x,.55);assert.equal(markers[1].group.visible,false);
+ tv[0]=-4;tv[1]=6;tv[2]=1;ov[1]=4;target.done=true;view.updatePresentation(state,2,false);assert.deepEqual(markers[0].group.position.toArray(),[-4,.06,6]);assert.equal(markers[0].ring.scale.x,.55);assert.equal(markers[0].core.scale.x,.35);
+ // Replacing either owner must replace its backing store; mutating slots on an
+ // unchanged owner must still update the marker on the next presentation.
+ const replacement={x:7,z:-2,progress:2,done:false},replacementSlots=ownTypedNumericFields(replacement,['x','z','progress','hp']);objective.targets[0]=replacement;
+ view.updatePresentation(state,3,false);assert.deepEqual(markers[0].group.position.toArray(),[7,.06,-2]);assert.equal(markers[0].ring.scale.x,.7);assert.equal(markers[0].core.scale.x,1);
+ const next={kind:'beacons',targets:[replacement],chargeRequired:8},nextSlots=ownTypedNumericFields(next,['completed','chargeRequired','timer','cycles']);state.objective=next;
+ view.updatePresentation(state,4,false);assert.equal(markers[0].ring.scale.x,.55);nextSlots[1]=4;replacementSlots[2]=3;view.updatePresentation(state,5,false);assert.equal(markers[0].ring.scale.x,.4+.6*3/4);
+ next.kind='seals';view.updatePresentation(state,6,false);assert.equal(markers[0].ring.scale.x,.75);assert.equal(markers[0].core.rotation.y,Math.PI/4);
+ next.targets.length=0;view.updatePresentation(state,7,false);assert.equal(markers[0].group.visible,false);assert.equal(markers[0].targetOwner,null);assert.equal(markers[0].objectiveOwner,null);
+ state.objective=objective;objective.targets[0]=target;view.updatePresentation(state,8,false);assert.deepEqual(markers[0].group.position.toArray(),[-4,.06,6]);assert.equal(markers[0].core.scale.x,.35);
+ for(const m of markers){m.ring.geometry.dispose();m.ring.material.dispose();}
+});
 test('wave handoff returns obsolete actors first and reuses their exact objects without retaining attack state',()=>{
  let created=0;const view=Object.assign(Object.create(SceneView.prototype),{actors:new Map(),actorList:[],actorPool:new Map(),scene:new THREE.Scene(),softwareRenderer:false,healthGeometry:new THREE.PlaneGeometry(1,1),contactGeometry:new THREE.CircleGeometry(.5),healthBackMaterial:new THREE.MeshBasicMaterial(),healthFrontMaterial:new THREE.MeshBasicMaterial(),contactMaterial:new THREE.MeshBasicMaterial(),kit:{makeActor(){created++;return{group:new THREE.Group(),clips:[]};}}});
  const old=[];for(let i=0;i<4;i++){const a=view.createActor('old-'+i,'infantry');a.lastAttack={obsolete:true};old.push(a);}
@@ -86,6 +105,14 @@ test('owned typed render clocks survive the sampler wrapper and preserve animati
  const original=view.render;view.render=function(state,dt,cue){return original.call(this,state,dt,cue);};
  clock[8]=.02;view.render(state,clock,false);assert.equal(player.mixer.time,.02);assert.equal(view.motionClock[0],.02);assert.deepEqual(view.frames.toArray(),[20]);
  view.render(state,.01,false);assert.equal(player.mixer.time,.03);assert.deepEqual(view.frames.toArray(),[20,10]);clock[8]=0;view.render(state,clock,false);assert.equal(player.mixer.time,.03);assert.deepEqual(view.frames.toArray(),[20,10,0]);
+ view.camera=ownTransforms(view.camera);view.billboardOrientation=new Float64Array(8);view.billboardOrientation[0]=NaN;
+ const enemy=poseActor(),data={x:1,z:2,angle:0,hp:80,maxHp:100,state:'idle'};
+ for(let revision=1;revision<=5;revision++){
+  view.camera.rotation.set(revision*.1,-revision*.05,revision*.03);
+  view.render(state,clock,false);assert.equal(view.billboardOrientation[7],revision);
+  view.animateActor(enemy,data,clock);assert.deepEqual(enemy.health.quaternion.toArray(),view.camera.quaternion.toArray());assert.deepEqual(enemy.health.rotation.toArray(),view.camera.rotation.toArray());
+  view.render(state,clock,false);assert.equal(view.billboardOrientation[7],revision,'unchanged camera keeps its orientation revision');
+ }
 });
 
 test('prepared GPU uploads avoid matrix methods, userData and map lookups in every ordinary frame',()=>{
@@ -115,4 +142,56 @@ test('owned motion frame projects moving obstacles directly and preserves occlus
  for(const x of [0,2,-3]){const p={x,z:1};obstacles[0].group.position.set(x,0,2);obstacles[1].group.position.set(8,0,-5);const before=obstacles.map(o=>o.materials[0].opacity);view.updateSceneMotion({phase:'combat'},p,{reducedMotion:true},.02,false);playerPoint.set(p.x,.9,p.z).project(camera);assert.deepEqual([...view.projectionWork.slice(0,3)],playerPoint.toArray());
   for(let i=0;i<obstacles.length;i++){const o=obstacles[i];obstaclePoint.set(o.group.position.x,o.height*.55,o.group.position.z).project(camera);const occluded=o.group.position.z>p.z-.3&&Math.abs(obstaclePoint.x-playerPoint.x)<.07+o.w/28&&Math.abs(obstaclePoint.y-playerPoint.y)<.09+o.height/20,expected=before[i]+((occluded?.24:1)-before[i])*Math.min(1,.02*12);assert.equal(o.materials[0].opacity,expected);assert.equal(o.materials[0].depthWrite,expected>.97);}
  }
+});
+
+test('finite batch warmup submits live cone instances and restores culling/visibility on success and error',()=>{
+ const mesh=new THREE.InstancedMesh(new THREE.ConeGeometry(.2,.5,3),new THREE.MeshBasicMaterial(),4);
+ const actor={group:new THREE.Group()},view=Object.assign(Object.create(SceneView.prototype),{actorList:[actor],batchList:[{mesh}],scene:new THREE.Scene(),camera:new THREE.Camera()});
+ let renders=0;view.updateActorBatches=()=>{assert.equal(view.actorList[0],actor);mesh.count=4;mesh.visible=true;mesh.frustumCulled=true;};
+ view.renderer={render(){renders++;assert.equal(view.actorList[0],actor);assert.equal(mesh.count,4);assert.equal(mesh.visible,true);assert.equal(mesh.frustumCulled,false);}};
+ view.warmActorBatches();assert.equal(renders,1);assert.equal(mesh.visible,true);assert.equal(mesh.frustumCulled,true);assert.equal(view.actorList[0],actor);
+ view.renderer.render=()=>{throw Error('upload failed');};assert.throws(()=>view.warmActorBatches(),/upload failed/);assert.equal(mesh.frustumCulled,true);assert.equal(view.actorList[0],actor);
+ mesh.geometry.dispose();mesh.material.dispose();mesh.dispose();
+});
+
+test('warning ownership survives actor handoff and detaches when a warning is removed',()=>{
+ const view=Object.assign(Object.create(SceneView.prototype),{scene:new THREE.Scene(),warningGroups:new Map(),warningList:[],motionClock:new Float64Array(1)}),enemy={id:'same',state:'telegraph',attack:{shape:'cone',range:3}},first={id:'same'},second={id:'same'};
+ view.warning(enemy,false,first);const record=first.warningRecord;assert.equal(view.warningList.length,1);
+ view.warning(enemy,false,second);assert.equal(second.warningRecord,record);assert.equal(first.warningRecord,null);assert.equal(view.warningList.length,1);assert.equal(record.owner,second);
+ view.removeWarning('same');assert.equal(second.warningRecord,null);assert.equal(view.warningList.length,0);
+ view.warning(enemy,false,second);assert.equal(view.warningList.length,1);assert.equal(view.warningGroups.get('same'),second.warningRecord);
+});
+
+test('render roster checks in-place id/type changes and keeps steady actor mixers progressing without ownership lookups',async()=>{
+ const {NumericRing}=await import('../../../public/games/hollow-crown/ring-buffer.js');
+ const player={skin:undefined,group:{rotation:{}},health:{children:[{}]}},seen=[];
+ const view=Object.assign(Object.create(SceneView.prototype),{motionWork:new Float64Array(16),motionClock:new Float64Array(1),warningCue:{begin(){return null;},invalidate(){}},renderer:{render(){}},actors:new Map([['player',player]]),actorList:[player],actorRevision:0,warningList:[],frames:new NumericRing(),renderTimes:new NumericRing(),liveStamp:0,frameCount:0,buildRoom(){},updatePresentation(){},updateSceneMotion(){},updateActorBatches(){},animateActor(actor,data){seen.push([actor,data]);},warning(){},createActor(id,type){const actor={id,type};this.actors.set(id,actor);this.actorList.push(actor);this.actorRevision++;return actor;},removeActor(id){const actor=this.actors.get(id);this.actors.delete(id);this.actorList.splice(this.actorList.indexOf(actor),1);this.actorRevision++;}});
+ player.id='player';const state={phase:'combat',player:{},enemies:[{id:1,type:'soldier'}]};view.motionWork[3]=.02;
+ view.renderFrame(state,false);const first=view.rosterActors[0],sourceId=view.sourceId;
+ view.sourceId=()=>{throw Error('steady roster crossed sourceId');};view.renderFrame(state,false);assert.equal(view.rosterActors[0],first);assert.equal(seen.filter(([actor])=>actor===first).length,2);
+ const get=view.actors.get;view.actors.get=()=>{throw Error('steady actor map lookup');};view.renderFrame(state,false);assert.equal(seen.filter(([actor])=>actor===first).length,3);view.actors.get=get;
+ view.sourceId=sourceId;state.enemies[0]={id:2,type:'spear'};view.renderFrame(state,false);assert.equal(view.actors.has('1'),false);assert.equal(view.rosterActors[0].type,'lancer');
+ state.enemies[0].type='soldier';view.renderFrame(state,false);assert.equal(view.rosterActors[0].type,'infantry');
+ const before=view.rosterActors[0];view.removeActor('2');view.renderFrame(state,false);assert.notEqual(view.rosterActors[0],before);
+ state.enemies.length=0;view.renderFrame(state,false);assert.equal(view.rosterActors.length,0);assert.equal(view.actorList.length,1);
+});
+
+test('actor backing cache follows replacement entities and late typed preparation',()=>{
+ const view=Object.assign(Object.create(SceneView.prototype),{quality:'low',camera:new THREE.OrthographicCamera()}),actor=poseActor(),clock=new Float64Array([0,0,0,0,.02]);
+ const keys=['x','z','angle','hp','maxHp'];
+ const first={id:'same',x:1,z:2,angle:.4,hp:100,maxHp:100,state:'idle'};
+ view.animateActor(actor,first,clock);const firstValues=ownTypedNumericFields(first,keys);firstValues[0]=3;
+ Object.defineProperty(first,'x',{get(){throw Error('actor scalar getter crossed');}});
+ view.animateActor(actor,first,clock);assert.equal(actor.group.position.x,3);
+ const replacement={id:'same',x:-4,z:5,angle:.2,hp:100,maxHp:100,state:'idle'},next=ownTypedNumericFields(replacement,keys);
+ view.animateActor(actor,replacement,clock);assert.equal(actor.group.position.x,-4);next[0]=-7;view.animateActor(actor,replacement,clock);assert.equal(actor.group.position.x,-7);assert.equal(actor.numericOwner,replacement);
+});
+
+test('actor pose kernels bypass changed public numeric getters while mixer progresses every frame',async()=>{
+ const {ownTypedNumericFields}=await import('../../../public/games/hollow-crown/numeric-fields.js');
+ const view=Object.assign(Object.create(SceneView.prototype),{quality:'low',camera:new THREE.OrthographicCamera(),billboardOrientation:new Float64Array([0,0,0,1,0,0,0,0])}),actor=poseActor(),data={x:1,z:2,angle:.3,hp:80,maxHp:100,state:'idle'},slots=ownTypedNumericFields(data,['x','z','angle','hp','maxHp']);
+ for(const key of ['x','z','angle','hp','maxHp'])Object.defineProperty(data,key,{get(){throw Error('actor getter crossed: '+key);}});
+ let updates=0;const clock=new Float64Array([0,0,0,0,.017]);actor.mixer={update(delta){updates++;assert.equal(delta,.017);}};
+ for(let i=0;i<120;i++){slots[0]=i/7;slots[1]=-i/11;slots[2]=i/13;slots[3]=70+i/10;view.animateActorFrame(actor,data,clock,false);assert.equal(actor.group.position.x,slots[0]);assert.equal(actor.group.position.z,slots[1]);assert.equal(actor.group.rotation.y,slots[2]);assert.equal(actor.health.position.x,slots[0]);assert.equal(actor.healthFront.scale.x,.71*(slots[3]/100));}
+ assert.equal(updates,120);
 });

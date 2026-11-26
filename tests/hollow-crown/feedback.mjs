@@ -1,6 +1,7 @@
+import {finishFeedback} from './feedback-finalizer.mjs';
 import {watchLowEnergy,drainLowEnergy} from './transient-observations.mjs';
-import assert from 'node:assert/strict';import {writeFile} from 'node:fs/promises';import {installPilot} from './browser-pilot.js';import {harness,url,artifact} from './test-config.mjs';
-let page;
+import assert from 'node:assert/strict';import {installPilot} from './browser-pilot.js';import {harness,url,artifact} from './test-config.mjs';
+let page,terminalError;
 const runner=await harness(),report={errors:[],actions:[]};
 try{
  page=await runner.browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});await page.goto(url);await page.waitForFunction(()=>window.hollowCrownDiagnostics);
@@ -57,5 +58,4 @@ try{
    Object.assign(layout,{initial,moved,released,cancelled});
   }finally{await context.close();}
  }
- report.passed=!report.errors.length;
-}catch(e){report.failure=e.stack;report.snapshot=await page?.evaluate(()=>hollowCrownDiagnostics.snapshot()).catch(()=>null);await page?.screenshot({path:artifact('feedback-failure.png')}).catch(()=>{});process.exitCode=1;console.error(e);}finally{await writeFile(artifact('feedback.json'),JSON.stringify(report,null,2));await runner.cleanup();}
+}catch(e){terminalError=e;}finally{await finishFeedback(report,{error:terminalError,page,artifact,cleanup:()=>runner.cleanup()});}

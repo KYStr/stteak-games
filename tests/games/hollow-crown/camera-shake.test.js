@@ -20,3 +20,12 @@ test('ordinary camera shake updates bypass numeric object accessors and keep buf
  for(const key of ['age','duration','strength'])Object.defineProperty(shake,key,{get(){throw Error('numeric field read');},set(){throw Error('numeric field write');}});
  for(let i=0;i<30;i++)view.updateCameraShake(clock,true);assert.equal(shake.values[0],.18);assert.equal(shake.values[2],0);assert.equal(other.values[0],0);assert.notEqual(shake.values,other.values);
 });
+
+test('settled shake uses prepared storage, avoids clock scratch and skips positive zero writes',()=>{
+ const shake=prepareCameraShake({age:.18,duration:.18,strength:0,offset:ownVector(new T.Vector3())}),view=Object.assign(Object.create(SceneView.prototype),{cameraShake:shake,motionWork:new Float64Array(16)}),clock=new Float64Array([0,0,0,0,.016]);
+ view.updateCameraShake(clock,true);let writes=0;
+ view.shakeOffset=new Proxy(shake.offset.values,{set(target,key,value){writes++;target[key]=value;return true;}});
+ Object.defineProperty(view,'cameraShake',{get(){throw Error('idle owner boundary');}});Object.defineProperty(view,'motionWork',{get(){throw Error('idle scratch boundary');}});
+ for(let i=0;i<100;i++)view.updateCameraShake(clock,true);assert.equal(writes,0);
+ view.shakeOffset[0]=-0;writes=0;view.updateCameraShake(clock,true);assert.equal(writes,1);assert.ok(Object.is(view.shakeOffset[0],0));
+});
