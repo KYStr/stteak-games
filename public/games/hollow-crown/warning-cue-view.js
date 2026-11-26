@@ -1,4 +1,3 @@
-import {numericStorage} from './numeric-fields.js';
 import * as THREE from './vendor/three.module.js'; // 只沿用正式渲染數學，不建立額外renderer或狀態通道。
 const EMPTY_HEALTH=Object.freeze([]);
 const finite = value => Number.isFinite(value); // 非有限數值一律不能證明可見。
@@ -24,10 +23,8 @@ function stampCurrent(stamp, object) { // 每幀只核固定欄位，避免重�
 } // 結束快取有效性。
 function warningMaterial(material) { // 與原扇形可見材質的窄契約一致。
   if(!material)return false;
-  const values=numericStorage(material);
-  // Keep the typed value out of a tagged value/undefined conditional merge.
-  if(values){if(!Number.isFinite(values[0])||values[0]<.1||values[0]>1)return false;}
-  else if(!Number.isFinite(material.opacity)||material.opacity<.1||material.opacity>1)return false;
+  const opacity=material.opacity;
+  if(typeof opacity!=='number'||!Number.isFinite(opacity)||opacity<.1||opacity>1)return false;
   return !!material && !Array.isArray(material) && material.visible && material.transparent && material.depthTest === false && material.colorWrite && material.blending === THREE.NormalBlending && !material.map && !material.alphaMap && !material.alphaTest && !material.clippingPlanes?.length && !material.transmission && !material.wireframe; // 不把未知貼圖或裁剪當有可見填色。
 } // 結束警示材質守門。
 // Sequential homogeneous divides deliberately match Vector3.applyMatrix4/project.
@@ -110,9 +107,10 @@ export class WarningCueView { // 一般產品呈現helper，不接觸simulation 
         if (object.children.length + stackCount + visited > CUE_VIEW_LIMITS.nodes) return null; for(let i=0;i<object.children.length;i++)stack[stackCount++]=object.children[i]; // 入stack前也守固定量上限。
         if (!object.material) continue; const material = object.material; if (Array.isArray(material) || material.transmission > 0) return null; // 未知排序/傳輸變體不推論。
         if (!material.visible || !material.transparent || object.renderOrder < 10 || cue.parts.includes(object)) continue; // 原opaque及早透明不會蓋過depthTest:false警示。
-        const opacityValues=numericStorage(material);
-        if(opacityValues){if(opacityValues[0]===0)continue;if(!Number.isFinite(opacityValues[0]))return null;}
-        else{if(material.opacity===0)continue;if(!Number.isFinite(material.opacity))return null;}
+        const opacity=material.opacity;
+        if(typeof opacity!=='number'||!Number.isFinite(opacity)||opacity<0||opacity>1)return null;
+        if(opacity===0)continue;
+        if(opacity<.1)return null;
         if (!healthBacks.includes(object) || object.renderOrder !== 30 || object.isInstancedMesh) return null; // 唯一已核晚透明為healthBack30。
         let stamp = this.healthCache.get(object.geometry); if (!stamp) { stamp = geometryStamp(object.geometry); if (stamp) this.healthCache.set(object.geometry, stamp); } // 平面界只建立一次。
         if (!stampCurrent(stamp, object)) return null; const blocker=this.blocker;const projected=projectCueBounds(stamp.box,object.matrixWorld,this.camera,blocker,this.projectionWork); // 只比較保守矩形，不推深度或血量。

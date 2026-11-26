@@ -18,6 +18,14 @@ test('typed timing insertion preserves the numeric ring history',()=>{
  const a=new NumericRing(3),b=new NumericRing(3),clock=new Float64Array(1);for(let i=0;i<20;i++){clock[0]=i/7;a.push(clock[0]*1000);b.pushFrom(clock,0,1000);}assert.deepEqual(b.toArray(),a.toArray());
 });
 
+test('unscaled word timing insertion preserves wraparound, fractional values and IEEE bits',()=>{
+ const a=new NumericRing(3),b=new NumericRing(3),clock=new Float64Array(1),words=new Uint16Array(clock.buffer);
+ for(const value of [.123456789,0,-0,Infinity,-Infinity,NaN,Number.MIN_VALUE,1/7,9.87654321]){
+  clock[0]=value;a.push(clock[0]);b.pushWords(words,0);assert.deepEqual(b.toArray(),a.toArray());
+  assert.deepEqual([...new Uint16Array(b.values.buffer)],[...new Uint16Array(a.values.buffer)]);
+ }
+});
+
 test('prepared input slots preserve fractional controls and fixed-step results',async()=>{
  const {ownTypedNumericFields}=await import('../../../public/games/hollow-crown/numeric-fields.js');
  const {stepFromClock}=await import('../../../public/games/hollow-crown/rules.js');
@@ -38,7 +46,7 @@ test('prepared input slots preserve fractional controls and fixed-step results',
 test('RAF callback owns one successor and retains fractional timing and full request id in typed slots',async()=>{
  const {readFile}=await import('node:fs/promises'),{runInNewContext}=await import('node:vm');
  const source=await readFile(new URL('../../../public/games/hollow-crown/main.js',import.meta.url),'utf8'),body=source.slice(source.indexOf('function tick(now)'),source.indexOf('function tickFrame()'));
- const frameClock=new Float64Array(11);let requests=0,kernels=0;const context={disposed:false,renderUnavailable:false,frameClock,requestAnimationFrame(callback){assert.equal(callback,context.tick);requests++;return 2**32+17;},tickFrame(){kernels++;assert.equal(frameClock[9],1234.56789);}};
+ const frameClock=new Float64Array(11);let requests=0,kernels=0;const context={disposed:false,renderUnavailable:false,frameClock,requestAnimationFrame(callback){assert.equal(callback,context.tick);assert.equal(frameClock[9],1234.56789,'native timestamp is stored before registering the successor');requests++;return 2**32+17;},tickFrame(){kernels++;assert.equal(frameClock[9],1234.56789);}};
  runInNewContext(body,context);context.tick(1234.56789);assert.equal(requests,1);assert.equal(kernels,1);assert.equal(frameClock[10],2**32+17);
  context.disposed=true;context.tick(99);assert.equal(requests,1);assert.equal(kernels,1);context.disposed=false;context.renderUnavailable=true;context.tick(99);assert.equal(requests,1);
 });
@@ -48,14 +56,40 @@ test('frame orchestration retains independent samples, appended events, HUD cade
  const source=await readFile(new URL('../../../public/games/hollow-crown/main.js',import.meta.url),'utf8'),body=source.slice(source.indexOf('function tickFrame()'),source.indexOf('function dispatchEventCue'));
  const calls=[],frameClock=new Float64Array(11);frameClock[0]=100;frameClock[9]=223.456;
  const run={phase:'combat',player:{},events:[],tutorial:true},input={},cue={};let sampled=10;
- const context={frameClock,run,paused:false,overlay:'',disposed:false,document:{hidden:false},profile:{settings:{autoAim:true}},toastUntil:999,toastNode:{hidden:true},camp:{},
-  timing:{frames:{pushFrom(clock,index,scale){calls.push('frame');assert.equal(clock[index]*scale,123.45599999999999);}},updates:{pushFrom(clock,index){calls.push('update timing');assert.equal(clock[index],3);}}},
+ const context={frameClock,frameClockBits:new Uint16Array(frameClock.buffer),run,paused:false,overlay:'',disposed:false,document:{hidden:false},profile:{settings:{autoAim:true}},toastUntil:999,toastNode:{hidden:true},camp:{},
+  timing:{frames:{pushFrom(clock,index,scale){calls.push('frame');assert.equal(clock[index]*scale,123.45599999999999);}},updates:{pushWords(words,index){calls.push('update timing');assert.equal(new Float64Array(words.buffer)[index],3);}}},
   controls:{read(player,autoAim){calls.push('input');assert.equal(player,run.player);assert.equal(autoAim,true);return input;}},
-  writePerformanceNow(clock,index,start=-1){calls.push('now');clock[index]=sampled-(start<0?0:clock[start]);sampled+=3;},
+  performance:{now(){calls.push('now');const value=sampled;sampled+=3;return value;}},
   stepFromClock(state,controls,clock,index){calls.push('step');assert.equal(state,run);assert.equal(controls,input);assert.equal(clock[index],.12345599999999998);run.events.push('first');},
   dispatchEventCue(event){calls.push(event);if(event==='first')run.events.push('appended');},syncPhase(){calls.push('phase');},updateHud(){calls.push('HUD');},
   view:{recordFrame(clock,index){calls.push('budget');assert.equal(index,4);},render(state,clock,enabled){calls.push('render');assert.equal(state,run);assert.equal(clock[8],clock[5]);assert.equal(enabled,true);return cue;}},
   warningCueUI:{present(candidate,enabled){calls.push('present');assert.equal(candidate,cue);assert.equal(enabled,true);}}};
- runInNewContext(body,context);context.tickFrame();
+ runInNewContext((await readFile(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8')).replace('export function','function')+body,context);context.tickFrame();
  assert.deepEqual(calls,['frame','budget','now','input','step','now','update timing','first','appended','phase','HUD','render','present']);assert.equal(run.events.length,0);assert.equal(frameClock[1],frameClock[9]);assert.equal(frameClock[3],frameClock[9]);
+});
+
+test('effects age before stable compaction and retain the newest 90 positive survivors',async()=>{
+ const {startTutorial}=await import('../../../public/games/hollow-crown/rules.js');
+ const {ownTypedNumericFields}=await import('../../../public/games/hollow-crown/numeric-fields.js');
+ const state=startTutorial(),effects=state.effects;
+ for(let i=0;i<150;i++){
+  const item={id:i,type:'hit',x:0,z:0,life:i%7===0?.005:1+i/1000};
+  if(i%2===0)ownTypedNumericFields(item,['life']);effects.push(item);
+ }
+ // Non-number setter state must preserve ordinary subtraction/coercion too.
+ effects[2].life='1.25';effects[4].life=NaN;effects[6].life=Infinity;
+ const expected=effects.map(item=>({item,life:item.life-.01})).filter(entry=>entry.life>0).slice(-90);
+ step(state,{},.01);
+ assert.equal(state.effects,effects);assert.equal(effects.length,90);
+ assert.deepEqual(effects.map(item=>item.id),expected.map(entry=>entry.item.id));
+ for(let i=0;i<effects.length;i++)assert.ok(Object.is(effects[i].life,expected[i].life));
+});
+
+test('caller effect accessors keep age-all-then-compact ordering',async()=>{
+ const {startTutorial}=await import('../../../public/games/hollow-crown/rules.js');
+ const state=startTutorial(),calls=[];
+ for(let i=0;i<3;i++){let value=i===1?.005:1;state.effects.push({id:i,type:'hit',x:0,z:0,get life(){calls.push('read '+i);return value;},set life(next){calls.push('write '+i);value=next;}});}
+ step(state,{},.01);
+ assert.deepEqual(calls,['read 0','write 0','read 1','write 1','read 2','write 2','read 0','read 1','read 2']);
+ assert.deepEqual(state.effects.map(item=>item.id),[0,2]);
 });

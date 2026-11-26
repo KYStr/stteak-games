@@ -1,3 +1,4 @@
+import {capturePage} from './capture-page.mjs';
 import {finishFeedback} from './feedback-finalizer.mjs';
 import {watchLowEnergy,drainLowEnergy} from './transient-observations.mjs';
 import assert from 'node:assert/strict';import {installPilot} from './browser-pilot.js';import {harness,url,artifact} from './test-config.mjs';
@@ -18,9 +19,10 @@ try{
   await page.setViewportSize(viewport);await page.waitForTimeout(500);await page.keyboard.down('KeyJ');await page.waitForFunction(()=>document.querySelector('#action-label').textContent.includes('蓄力就緒'));
   assert.match(await page.locator('#action-label').innerText(),/蓄力就緒/);
   const boxes=await page.evaluate(()=>{const rect=id=>{const r=document.getElementById(id).getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom};};return {action:rect('action-feedback'),instructions:rect('tutorial-copy')};});
+  (report.chargeHudGeometry||=[]).push(await page.locator('#action-feedback').evaluate(el=>{const rect=node=>{const r=node.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom};};return {viewport:{width:innerWidth,height:innerHeight},action:rect(el),hud:[...document.querySelectorAll('.vitals,.room-label,#pause-button,#loadout,#toast,#save-notice')].map(node=>({node:node.id||node.className,box:rect(node),hidden:node.hidden}))};}));
   const disjoint=(a,b)=>a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom;
   assert.ok(await page.locator('#action-feedback').evaluate(el=>{const a=el.getBoundingClientRect();return [...document.querySelectorAll('.vitals,.room-label,#pause-button,#loadout,#toast,#save-notice')].every(node=>{const b=node.getBoundingClientRect();return !b.width||!b.height||a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom;});}),'training feedback clears every visible HUD item at '+viewport.width);
-  assert.ok(disjoint(boxes.action,boxes.instructions),'charge feedback clears tutorial at '+viewport.width);await page.screenshot({path:artifact('tutorial-charge-'+viewport.width+'.png')});await page.keyboard.up('KeyJ');
+  assert.ok(disjoint(boxes.action,boxes.instructions),'charge feedback clears tutorial at '+viewport.width);await capturePage(page,{path:artifact('tutorial-charge-'+viewport.width+'.png')});await page.keyboard.up('KeyJ');
   await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run.player.actionTime<=0);await page.keyboard.down('KeyK');await page.waitForFunction(()=>document.querySelector('#action-label').textContent.includes('格擋中'));assert.match(await page.locator('#action-label').innerText(),/格擋中/);assert.ok(await page.locator('#action-feedback').evaluate(el=>{const a=el.getBoundingClientRect(),b=document.getElementById('tutorial-copy').getBoundingClientRect();return a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom;}),'feedback clears tutorial instructions');await page.keyboard.up('KeyK');await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run.player.action!=='block');
   // Observe the label, authoritative energy and layout together before input:
   // regeneration may clear the label before the next browser round trip.
@@ -36,7 +38,7 @@ try{
  await page.evaluate(()=>{feedback.cues=[];feedback.effects=[];feedback.seenEffects.clear();});await installPilot(page);await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run.tutorial.step>=3,null,{timeout:120000});await page.evaluate(()=>acceptancePilot.stop());
  const hits=await page.evaluate(()=>hollowCrownDiagnostics.snapshot().run.stats.hits);await page.waitForFunction(h=>hollowCrownDiagnostics.snapshot().run.stats.hits>h,hits,{timeout:20000});await installPilot(page);await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run.phase==='result',null,{timeout:120000});await page.evaluate(()=>acceptancePilot.stop());
  const events=await page.evaluate(()=>({cues:feedback.cues,effects:feedback.effects}));report.combatFeedback=[];for(const type of ['hit','parry','hurt','death']){const cue=events.cues.find(c=>c.type===type),effect=events.effects.find(e=>e.type===type&&e.t>=cue?.t);assert.ok(cue&&effect,type+' has an audio cue and authoritative scene effect');const jsMs=cue.t-cue.updateRead,sceneMs=effect.t-cue.t;assert.ok(jsMs<=50,type+' update-to-audio <=50ms');assert.ok(sceneMs<=100,type+' cue-to-scene <=100ms');report.combatFeedback.push({type,jsMs,sceneMs});}
- await page.screenshot({path:artifact('feedback-reduced-motion.png')});await page.close();
+ await capturePage(page,{path:artifact('feedback-reduced-motion.png')});await page.close();
  // Real touch contexts expose controls that a desktop viewport resize cannot test.
  report.touchLayouts=[];
  for(const viewport of [{width:390,height:844},{width:800,height:450}]){
@@ -45,11 +47,11 @@ try{
    page=await context.newPage();page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});await page.goto(url);await page.waitForFunction(()=>window.hollowCrownDiagnostics);await page.locator('[data-action="tutorial"]').first().tap();await page.waitForTimeout(500);
    assert.equal(await page.locator('#touch-controls').isVisible(),true);
    const geometry=await page.evaluate(()=>{const rect=el=>{const r=el.getBoundingClientRect();return{left:r.left,right:r.right,top:r.top,bottom:r.bottom};};return{tutorial:rect(document.querySelector('#tutorial')),aim:rect(document.querySelector('#aim-stick')),controls:[...document.querySelectorAll('#move-stick,#aim-stick,#attack,#guard,#evade')].filter(el=>el.getClientRects().length&&getComputedStyle(el).visibility!=='hidden').map(rect)};});
-   const layout={viewport,geometry};report.touchLayouts.push(layout);await page.screenshot({path:artifact('tutorial-real-touch-'+viewport.width+'.png')});
+   const layout={viewport,geometry};report.touchLayouts.push(layout);await capturePage(page,{path:artifact('tutorial-real-touch-'+viewport.width+'.png')});
    const disjoint=(a,b)=>a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom;
    assert.ok(geometry.controls.every(r=>disjoint(r,geometry.tutorial)),'all real touch controls clear tutorial at '+viewport.width);
    if(viewport.width===390)assert.ok(geometry.aim.top-geometry.tutorial.bottom>=12,'portrait touch aim clearance >=12px');
-   await page.screenshot({path:artifact('tutorial-real-touch-'+viewport.width+'.png')});
+   await capturePage(page,{path:artifact('tutorial-real-touch-'+viewport.width+'.png')});
    const box=await page.locator('#move-stick').boundingBox(),cx=box.x+box.width/2,cy=box.y+box.height/2,session=await context.newCDPSession(page),initial=await page.evaluate(()=>hollowCrownDiagnostics.snapshot().run.player.x);
    await session.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:cx,y:cy}]});await session.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:cx+28,y:cy}]});await page.waitForTimeout(700);
    const moved=await page.evaluate(()=>hollowCrownDiagnostics.snapshot().run.player.x);assert.ok(moved>initial+.3,'real touch drag moves player');

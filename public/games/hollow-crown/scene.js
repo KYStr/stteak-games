@@ -1,7 +1,7 @@
-import {prepareCameraShake} from './camera-shake.js';
 import {writePerformanceNow} from './performance-clock.js';
+import {prepareCameraShake} from './camera-shake.js';
 import {advanceActorMixer} from './animation-clock.js';
-import {ownNumericFields,ownTypedNumericFields,numericStorage} from './numeric-fields.js';
+import {ownNumericFields,ownTypedNumericFields,numericStorage,numericTypeStorage} from './numeric-fields.js';
 import {clamp} from './numeric.js';
 import {prepareCameraMatrices,prepareActorMatrices,updateActorMatrices,setEulerAxis,copyOrientation,copyOrientationSlots,writeEulerQuaternion,ownTransforms,ownVector,prepareActorPresentation,lookAtCamera,setEuler} from './actor-matrices.js';
 import { NumericRing } from './ring-buffer.js';
@@ -56,6 +56,40 @@ function writeActorPose(pose,history,work){
   if(position[0]!==work[0]||position[1]!==.015||position[2]!==work[1]){position[0]=work[0];position[1]=.015;position[2]=work[1];}
   if(rotation[1]!==work[2]){rotation[1]=work[2];writeEulerQuaternion(rotation,pose.quaternion);}
 }
+// Return only an action name; fractional pose arithmetic never stays live
+// across mixer/presentation calls in the orchestration method.
+function actorAction(work,values,data,history,first,isPlayer){
+  const raw=isPlayer?data.action:data.state;let action=actionAliases[raw]||'idle';
+  if(isPlayer&&raw==='charge'&&data.attack)action='light';
+  if((!raw||raw==='idle')&&!first&&((work[0]-history[0])**2+(work[1]-history[1])**2)>.000001)action='run';
+  if(values)work[3]=values[3];else work[3]=data.hp;
+  return work[3]<=0?'death':action;
+}
+function readSparkAge(effect,record,work){
+  // No fractional scalar arguments/returns at the finite/clamp call boundary.
+  const values=numericTypeStorage(effect)?.[0]?numericStorage(effect):null;if(values)work[16]=values[0];else work[16]=effect.life;
+  if(work[16]-work[16]!==0)work[16]=0;
+  work[16]=1-work[16]/record.start;
+  work[16]=Math.max(0,Math.min(1,work[16]));
+}
+function writeSparkPose(effect,position,scale,work,index){
+  work[17]=index/7*Math.PI*2;work[18]=(1-work[16])*.85;
+  position[0]=finite(effect.x)+Math.sin(work[17])*work[16]*.8;
+  position[1]=.38+work[16]*.7;
+  position[2]=finite(effect.z)+Math.cos(work[17])*work[16]*.8;
+  scale[0]=work[18];scale[1]=work[18];scale[2]=work[18];
+  work[11]=index+work[16]*3;work[12]=work[16]*2;work[13]=index;
+}
+// A single numeric kernel owns the active envelope and limiter. Its boolean
+// return keeps fractional intermediates out of the object/presentation boundary.
+function updateCameraShake(values,work){
+  values[0]=Math.min(values[1],values[0]+work[7]);
+  if(values[0]>=values[1]){values[2]=0;return false;}
+  work[14]=(1-values[0]/values[1])**2;work[15]=values[2]*work[14];
+  work[8]=Math.sin(values[0]*83+1.1)*work[15];work[9]=Math.cos(values[0]*71+.4)*work[15]*.6;
+  work[10]=Math.sqrt(work[8]*work[8]+work[9]*work[9]);if(work[10]===0)work[7]=1;else work[7]=1/work[10];work[14]=work[10]<.09?work[10]:.09;
+  work[8]=work[8]*work[7]*work[14];work[9]=work[9]*work[7]*work[14];return true;
+}
 export class SceneView {
   constructor(canvas,options={}) {
     this.canvas=canvas;this.options=options;this.frameClock=options.frameClock||null;this.preferredQuality=options.quality||'auto';this.quality='high';this.disposed=false;
@@ -71,7 +105,7 @@ export class SceneView {
     this.warningCue=new WarningCueView(this.renderer,this.scene,this.camera); // 同一主renderer的私有提交receipt，不增加畫面或pass。
     this.cameraShake=prepareCameraShake({age:.18,duration:.18,strength:0,offset:ownVector(new THREE.Vector3())});this.shakeValues=this.cameraShake.values;this.shakeOffset=this.cameraShake.offset.values;
     this.assetErrors=new Set();this.kit=createKit(THREE,{simpleLighting:this.softwareRenderer,simpleGeometry:this.softwareRenderer,textureBaseUrl:new URL('./assets/textures/',import.meta.url),onTextureError:file=>this.handleTextureError(file)});this.actors=new Map();this.playerActor=null;this.playerActorRevision=-1;this.actorList=[];this.actorRevision=0;this.rosterIds=[];this.rosterTypes=[];this.rosterActors=[];this.rosterRevision=-1;this.healthRevision=-1;this.actorBatches=new Map();this.batchList=[];this.sourceIds=new Map();this.warningList=[];this.projectileList=[];this.effectList=[];this.warningGroups=new Map();this.warningGeometryCache=new Map();this.projectileGroups=new Map();this.effectGroups=new Map();this.extraGeometries=[];this.extraMaterials=[];
-    this.actorGeometryCache=new Map();this.propGeometryCache=new Map();this.roomRoot=new THREE.Group();this.roomRoot.name='room-visuals';this.scene.add(this.roomRoot);this.decorationRoot=new THREE.Group();this.decorationRoot.name='room-theme-decoration';this.scene.add(this.decorationRoot);this.obstacles=[];this.roomSignature='';this.frames=new NumericRing(720);this.renderTimes=new NumericRing(720);this.healthBacks=[];this.actorPool=new Map();this.motionClock=new Float64Array(1);this.actorTime=new Float64Array(5);this.motionWork=new Float64Array(16);this.motionWork[0]=NaN;this.motionWork[1]=NaN;this.projectionWork=new Float64Array(6);this.motionPoint=new Float64Array(3);this.billboardOrientation=new Float64Array(8);this.billboardOrientation[0]=NaN;this.cameraWork=new Float64Array(17);this.frameCount=0;this.liveStamp=0;
+    this.actorGeometryCache=new Map();this.propGeometryCache=new Map();this.roomRoot=new THREE.Group();this.roomRoot.name='room-visuals';this.scene.add(this.roomRoot);this.decorationRoot=new THREE.Group();this.decorationRoot.name='room-theme-decoration';this.scene.add(this.decorationRoot);this.obstacles=[];this.roomSignature='';this.frames=new NumericRing(720);this.renderTimes=new NumericRing(720);this.healthBacks=[];this.actorPool=new Map();this.motionClock=new Float64Array(1);this.actorTime=new Float64Array(5);this.motionWork=new Float64Array(19);this.motionWords=new Uint16Array(this.motionWork.buffer);this.motionWork[0]=NaN;this.motionWork[1]=NaN;this.projectionWork=new Float64Array(6);this.motionPoint=new Float64Array(3);this.billboardOrientation=new Float64Array(8);this.billboardOrientation[0]=NaN;this.cameraWork=new Float64Array(17);this.frameCount=0;this.liveStamp=0;
     this.ambient=new THREE.HemisphereLight(0xb6d3e4,0x24222a,2.5);this.scene.add(this.ambient);
     this.sun=new THREE.DirectionalLight(0xffd4a1,3.1);this.sun.position.set(-7,16,-6);this.sun.castShadow=true;
     Object.assign(this.sun.shadow.camera,{left:-15,right:15,top:15,bottom:-15,near:.5,far:45});this.sun.shadow.bias=-.0004;this.sun.shadow.normalBias=.035;this.sun.shadow.mapSize.set(1024,1024);this.scene.add(this.sun);
@@ -79,7 +113,7 @@ export class SceneView {
     this.lanternLight=new THREE.PointLight(0xff8038,4,12,2);this.lanternLight.position.set(0,3,-7);this.scene.add(this.lanternLight);
     this.staticRoot=new THREE.Group();this.scene.add(this.staticRoot);this.buildEnvironment();
     if(this.softwareRenderer){this.bakeStatic(this.staticRoot);this.rigidStream=new RigidBatch(THREE);this.scene.add(this.rigidStream.mesh);}
-    this.playerMarker=ownTransforms(this.makeRing(.68,.77,0xd7c28d,.85));this.playerMarkerOpacity=ownTypedNumericFields(this.playerMarker.material,['opacity']);this.playerMarker.rotation.x=-Math.PI/2;this.playerMarker.position.y=.035;this.scene.add(this.playerMarker);
+    this.playerMarker=ownTransforms(this.makeRing(.68,.77,0xd7c28d,.85));ownNumericFields(this.playerMarker.material,['opacity']);this.playerMarker.rotation.x=-Math.PI/2;this.playerMarker.position.y=.035;this.scene.add(this.playerMarker);
     this.facingMarker=new THREE.Mesh(this.ownGeometry(new THREE.ConeGeometry(.12,.35,3)),this.ownMaterial(new THREE.MeshBasicMaterial({color:0xf2d5a4,depthTest:false})));ownTransforms(this.facingMarker);this.facingMarker.rotation.x=Math.PI/2;this.facingMarker.renderOrder=21;this.scene.add(this.facingMarker);
     // 圖形context切換只清呈現receipt，恢復後必等下一個主render。
     this.onContextLost=e=>{e.preventDefault();this.contextLost=true;this.warningCue.invalidate();options.onCueClear?.();options.onContextLost?.();};this.onContextRestored=()=>{this.contextLost=false;this.warningCue.invalidate();options.onCueClear?.();options.onContextRestored?.();}; // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
@@ -141,15 +175,10 @@ export class SceneView {
     if(shakeIdle(values,clock))return;
     const work=this.motionWork;if(typeof clock==='number')work[7]=clock;else work[7]=clock[4];
     if(!enabled){values[0]=values[1];values[2]=0;return;}
-    values[0]=Math.min(values[1],values[0]+work[7]);
-    if(values[0]>=values[1]){values[2]=0;return;}
-    // Keep the envelope, amplitude and limiter in view-owned storage across the
-    // transcendental calls; retain the exact original arithmetic and clamping.
-    work[14]=(1-values[0]/values[1])**2;work[15]=values[2]*work[14];
-    work[8]=Math.sin(values[0]*83+1.1)*work[15];work[9]=Math.cos(values[0]*71+.4)*work[15]*.6;
-    work[10]=Math.sqrt(work[8]*work[8]+work[9]*work[9]);work[7]=1/(work[10]||1);work[14]=work[10]<.09?work[10]:.09;
-    if(offset){offset[0]=work[8]*work[7]*work[14];offset[2]=work[9]*work[7]*work[14];}else{this.cameraShake.offset.x=work[8]*work[7]*work[14];this.cameraShake.offset.y=0;this.cameraShake.offset.z=work[9]*work[7]*work[14];}
+    if(!updateCameraShake(values,work))return;
+    if(offset){offset[0]=work[8];offset[2]=work[9];}else this.cameraShake.offset.set(work[8],0,work[9]);
   }
+
   handleTextureError(file){
     if(this.disposed)return;
     this.scene.traverse(node=>{for(const m of Array.isArray(node.material)?node.material:node.material?[node.material]:[]){if(m.userData.stoneFallbackRoughness===undefined)continue;m.map=null;m.normalMap=null;m.roughnessMap=null;m.roughness=m.userData.stoneFallbackRoughness;m.needsUpdate=true;}});
@@ -216,7 +245,7 @@ export class SceneView {
       const o=obstacles[index];const group=new THREE.Group();group.name='obstacle-'+index;group.position.set(finite(o.x),0,finite(o.z));const materials=[];
       const radius=finite(o.r,.7),w=finite(o.w,radius*2),d=finite(o.d,radius*2),height=finite(o.h,o.r?1.7:.9);
       const template=this.instanceProp(o.r?'pillar':'wall',[[0,0,0]],this.quality==='low');template.scale.set(w/(o.r?1.15:2),height/(o.r?3.02:1.1),d/(o.r?1.15:.5));
-      template.traverse(node=>{if(node.isMesh){node.material=node.material.clone();node.material.transparent=true;materials.push(node.material);}});group.add(template);group.userData.collisionSource=o;this.roomRoot.add(group);ownTransforms(group);const opacitySlots=[];for(let i=0;i<materials.length;i++)opacitySlots.push(ownTypedNumericFields(materials[i],['opacity']));this.obstacles.push(ownNumericFields({group,materials,opacitySlots,w,d,height},['w','d','height']));
+      template.traverse(node=>{if(node.isMesh){node.material=node.material.clone();node.material.transparent=true;materials.push(node.material);}});group.add(template);group.userData.collisionSource=o;this.roomRoot.add(group);ownTransforms(group);const opacitySlots=[];for(let i=0;i<materials.length;i++){ownNumericFields(materials[i],['opacity']);opacitySlots.push(new Float64Array([materials[i].opacity]));}this.obstacles.push(ownNumericFields({group,materials,opacitySlots,w,d,height},['w','d','height']));
     }
     this.altar.visible=true;
     if(themeId==='ember'){
@@ -284,7 +313,7 @@ export class SceneView {
     if(a.numericOwner!==data||!a.numericValues){a.numericOwner=data;a.numericValues=numericStorage(data);}
     const pose=a.presentation,values=a.numericValues,work=pose.numeric;
     const first=a.first,translated=readActorPose(work,values,data,a.positionHistory,first);
-    const raw=isPlayer?data.action:data.state;let action=actionAliases[raw]||'idle';if(isPlayer&&raw==='charge'&&data.attack)action='light';if((!raw||raw==='idle')&&!first&&((work[0]-a.positionHistory[0])**2+(work[1]-a.positionHistory[1])**2)>.000001)action='run';work[3]=values?values[3]:data.hp;if(work[3]<=0)action='death';
+    const action=actorAction(work,values,data,a.positionHistory,first,isPlayer);
     writeActorPose(pose,a.positionHistory,work);a.first=false;
     if(action!==a.current||isPlayer&&data.attack&&data.attack!==a.lastAttack)this.setActorAction(a,data,action,isPlayer);
     a.lastAttack=data.attack;advanceActorMixer(a.mixer,clock);
@@ -298,7 +327,7 @@ export class SceneView {
     const healthWasVisible=a.health.visible;
     if(isPlayer||dead)a.health.visible=false;
     else{
-      work[4]=values?values[4]:Number.isFinite(data.maxHp)?data.maxHp:1;work[5]=(values?work[3]-work[3]===0:Number.isFinite(data.hp))?work[3]:1;if(work[4]-work[4]!==0||work[4]<1)work[4]=1;a.health.visible=work[5]<work[4];
+      if(values){work[4]=values[4];work[5]=work[3];if(work[5]-work[5]!==0)work[5]=1;}else{work[4]=Number.isFinite(data.maxHp)?data.maxHp:1;work[5]=Number.isFinite(data.hp)?data.hp:1;}if(work[4]-work[4]!==0||work[4]<1)work[4]=1;a.health.visible=work[5]<work[4];
       if(a.health.visible){
         if(translated||!healthWasVisible){pose.healthPosition[0]=work[0];pose.healthPosition[1]=a.type==='crown'?3.2:a.type==='bellwarden'?3:a.type==='cinderbug'?1.1:2;pose.healthPosition[2]=work[1];}
         if(this.billboardOrientation){const orientation=this.billboardOrientation,q=pose.healthQuaternion,e=pose.healthRotation;
@@ -307,7 +336,7 @@ export class SceneView {
         if(a.positionHistory[2]!==work[5]||a.positionHistory[3]!==work[4]){work[6]=work[5]/work[4];a.positionHistory[2]=work[5];a.positionHistory[3]=work[4];pose.frontScale[0]=.71*work[6];pose.frontPosition[0]=-.355*(1-work[6]);}
       }
     }
-    if(isPlayer){if(translated){const marker=this.playerMarker.position.values;marker[0]=work[0];marker[1]=.035;marker[2]=work[1];}if(translated||a.positionHistory[4]!==work[2]){a.positionHistory[4]=work[2];const facing=this.facingMarker.position.values;facing[0]=work[0]+Math.sin(work[2])*.93;facing[1]=.07;facing[2]=work[1]+Math.cos(work[2])*.93;a.positionHistory[5]=-work[2];setEulerAxis(this.facingMarker,2,a.positionHistory,5);}const opacity=this.playerMarkerOpacity||(this.playerMarkerOpacity=numericStorage(this.playerMarker.material)||ownTypedNumericFields(this.playerMarker.material,['opacity']));opacity[0]=(values?values[8]:data.invuln)>0?.45:.85;}
+    if(isPlayer){if(translated){const marker=this.playerMarker.position.values;marker[0]=work[0];marker[1]=.035;marker[2]=work[1];}if(translated||a.positionHistory[4]!==work[2]){a.positionHistory[4]=work[2];const facing=this.facingMarker.position.values;facing[0]=work[0]+Math.sin(work[2])*.93;facing[1]=.07;facing[2]=work[1]+Math.cos(work[2])*.93;a.positionHistory[5]=-work[2];setEulerAxis(this.facingMarker,2,a.positionHistory,5);}if(values)work[7]=values[8];else work[7]=data.invuln;this.playerMarker.material.opacity=work[7]>0?.45:.85;}
   }
   deathVisible(a){return a.actions.death.time<.8;}
 
@@ -387,7 +416,9 @@ export class SceneView {
     const outline=new THREE.LineSegments(outlineGeometry,new THREE.LineBasicMaterial({color:0xffc99c,transparent:true,opacity:.75,depthTest:false,depthWrite:false}));outline.renderOrder=11;group.add(outline);
     const tickMaterial=material.clone(),tick=new THREE.InstancedMesh(tickGeometry,tickMaterial,shape==='line'?6:16),dummy=new THREE.Object3D();
     for(let i=0;i<tick.count;i++){if(shape==='line'){dummy.position.set((i%2?1:-1)*width*.44,.02,range*(.2+Math.floor(i/2)*.27));dummy.rotation.y=0;}else{const a=shape==='cone'?(-angle/2+i/15*angle):i/16*Math.PI*2;dummy.position.set(Math.sin(a)*(shape==='cone'?range:radius)*.92,.02,Math.cos(a)*(shape==='cone'?range:radius)*.92);dummy.rotation.y=a;}dummy.updateMatrix();tick.setMatrixAt(i,dummy.matrix);}tick.renderOrder=12;group.add(tick);this.scene.add(group);
-    ownTransforms(group);ownNumericFields(outline.material,['opacity']);const opacity=ownTypedNumericFields(material,['opacity']),tickOpacity=ownTypedNumericFields(tickMaterial,['opacity']);group.position.y=.045;const record={id,colorState:null,dimensions:new Float64Array([range,width,radius,angle,inner]),pose:new Float64Array(5),opacity,tickOpacity,group,geometries:template.geometries,sharedGeometries:template.shared,material,tickMaterial,outlineMaterial:outline.material,signature,shape,attackRef:null,cueKind:'none',cue:undefined,disposed:false};this.warningGroups.set(id,record);list.push(record);if(cueEligible)this.warningCue.attach(record,fill,outline,tick);return record;
+    // Vendor uniform refresh reads ordinary double fields; typed opacity accessors
+    // received recurring allocation attribution in r7. Scratch remains record-owned.
+    ownTransforms(group);ownNumericFields(outline.material,['opacity']);ownNumericFields(material,['opacity']);ownNumericFields(tickMaterial,['opacity']);const opacity=new Float64Array([material.opacity]),tickOpacity=new Float64Array([tickMaterial.opacity]);group.position.y=.045;const record={id,colorState:null,dimensions:new Float64Array([range,width,radius,angle,inner]),pose:new Float64Array(5),opacity,tickOpacity,group,geometries:template.geometries,sharedGeometries:template.shared,material,tickMaterial,outlineMaterial:outline.material,signature,shape,attackRef:null,cueKind:'none',cue:undefined,disposed:false};this.warningGroups.set(id,record);list.push(record);if(cueEligible)this.warningCue.attach(record,fill,outline,tick);return record;
   }
   warning(enemy,cueEligible,owner){
     const attack=enemy.attack,visible=enemy.state==='telegraph'||enemy.state==='attack',id=owner?owner.id:this.sourceId(enemy.id);let record=owner?.warningRecord;if(!record)record=this.warningGroups.get(id);
@@ -410,7 +441,7 @@ export class SceneView {
     if(pose[1]-pose[1]!==0){if(enemyValues)pose[1]=enemyValues[0];else pose[1]=Number.isFinite(enemy.x)?enemy.x:NaN;}
     if(pose[2]-pose[2]!==0){if(enemyValues)pose[2]=enemyValues[1];else pose[2]=Number.isFinite(enemy.z)?enemy.z:NaN;}
     if(pose[3]-pose[3]!==0){if(enemyValues)pose[3]=enemyValues[2];else pose[3]=Number.isFinite(enemy.angle)?enemy.angle:NaN;}
-    for(let i=1;i<=3;i++)if(pose[i]-pose[i]!==0)pose[i]=0;const position=record.group.position.values;if(position[0]!==pose[1]||position[1]!==.045||position[2]!==pose[2]){position[0]=pose[1];position[1]=.045;position[2]=pose[2];}if(record.group.rotation.values[1]!==pose[3]){pose[0]=pose[3];setEulerAxis(record.group,1,pose,0);}pose[4]=this.motionClock?this.motionClock[0]:this.elapsed;record.opacity[0]=enemy.state==='attack'?.46:.22+.08*Math.sin(pose[4]*12);if(record.colorState!==enemy.state){record.material.color.set(enemy.state==='attack'?0xffb377:0xe77c50);record.tickMaterial.color.copy(record.material.color);record.colorState=enemy.state;}record.tickOpacity[0]=record.opacity[0];
+    for(let i=1;i<=3;i++)if(pose[i]-pose[i]!==0)pose[i]=0;const position=record.group.position.values;if(position[0]!==pose[1]||position[1]!==.045||position[2]!==pose[2]){position[0]=pose[1];position[1]=.045;position[2]=pose[2];}if(record.group.rotation.values[1]!==pose[3]){pose[0]=pose[3];setEulerAxis(record.group,1,pose,0);}pose[4]=this.motionClock?this.motionClock[0]:this.elapsed;record.opacity[0]=enemy.state==='attack'?.46:.22+.08*Math.sin(pose[4]*12);if(record.colorState!==enemy.state){record.material.color.set(enemy.state==='attack'?0xffb377:0xe77c50);record.tickMaterial.color.copy(record.material.color);record.colorState=enemy.state;}record.tickOpacity[0]=record.opacity[0];record.material.opacity=record.opacity[0];record.tickMaterial.opacity=record.tickOpacity[0];
   }
   createEffectRecord(effect,shakeEnabled){if(shakeEnabled)this.queueCameraShake(effect.type);const record={id:effect.id,start:Math.max(.05,finite(effect.life,.4)),stamp:0};this.effectGroups.set(effect.id,record);this.effectList.push(record);return record;}
   updatePresentation(state,stamp,shakeEnabled,warningsPruned=false){
@@ -436,10 +467,9 @@ export class SceneView {
     for(let bi=0;bi<(state.projectiles?.length||0);bi++){const b=state.projectiles[bi];const id=b.id;let obj=this.projectileGroups.get(id);if(!obj){obj=ownTransforms(new THREE.Mesh(this.boltGeometry,this.boltMaterial));obj.name='physical-crossbow-bolt';this.scene.add(obj);this.projectileGroups.set(id,obj);obj.userData.id=id;this.projectileList.push(obj);}obj.userData.stamp=stamp;const position=obj.position.values,rotation=obj.rotation.values;position[0]=finite(b.x);position[1]=.68;position[2]=finite(b.z);rotation[0]=Math.PI/2;rotation[1]=0;rotation[2]=-finite(b.angle);writeEulerQuaternion(rotation,obj.quaternion.values);}
     for(let i=this.projectileList.length-1;i>=0;i--){const obj=this.projectileList[i];this.pruneProjectile(obj,obj.userData.id);}
     let sparkCount=0;const effects=state.effects;
-    for(let ei=Math.max(0,(effects?.length||0)-28);ei<(effects?.length||0);ei++){const e=effects[ei];const id=e.id;let record=this.effectGroups.get(id);if(!record)record=this.createEffectRecord(e,shakeEnabled);record.stamp=stamp;const t=clamp(1-finite(e.life,0)/record.start,0,1);
-      if(settings.flash!==false)for(let i=0;i<7;i++){const a=i/7*Math.PI*2,d=this.sparkDummy,size=(1-t)*.85,work=this.motionWork;
-        d.position.values[0]=finite(e.x)+Math.sin(a)*t*.8;d.position.values[1]=.38+t*.7;d.position.values[2]=finite(e.z)+Math.cos(a)*t*.8;d.scale.values[0]=size;d.scale.values[1]=size;d.scale.values[2]=size;
-        work[11]=i+t*3;work[12]=t*2;work[13]=i;setEuler(d,work,11);updateActorMatrices(this.sparkNodes);
+    for(let ei=Math.max(0,(effects?.length||0)-28);ei<(effects?.length||0);ei++){const e=effects[ei];const id=e.id;let record=this.effectGroups.get(id);if(!record)record=this.createEffectRecord(e,shakeEnabled);record.stamp=stamp;readSparkAge(e,record,this.motionWork);
+      if(settings.flash!==false)for(let i=0;i<7;i++){const d=this.sparkDummy,work=this.motionWork;
+        writeSparkPose(e,d.position.values,d.scale.values,work,i);setEuler(d,work,11);updateActorMatrices(this.sparkNodes);
         const target=this.sparkBatch.instanceMatrix.array,source=d.matrix.elements,at=sparkCount++*16;for(let k=0;k<16;k++)target[at+k]=source[k];
       }
     }
@@ -467,7 +497,7 @@ export class SceneView {
     this.updateCameraShake(this.motionWork,shakeEnabled);const shake=this.cameraShake.offset.values;
     const cameraY=cameraPosition[1]+((camp&&this.aspect>=1?14:23)-cameraPosition[1])*smooth;cameraPosition[0]=focus[0]+shake[0];cameraPosition[1]=cameraY;cameraPosition[2]=focus[2]+22+shake[2];targetPosition[0]=focus[0]+shake[0];targetPosition[1]=0;targetPosition[2]=focus[2]+shake[2];lookAtCamera(this.camera,this.lookTarget,this.cameraWork);this.camera.updateMatrixWorld();
     const points=this.projectionWork,input=this.motionPoint||(this.motionPoint=new Float64Array(3)),inverse=this.camera.matrixWorldInverse.elements,projection=this.camera.projectionMatrix.elements;input[0]=px;input[1]=.9;input[2]=pz;projectMotionSlots(input,points,0,inverse,projection);
-    for(let oi=0;oi<this.obstacles.length;oi++){const o=this.obstacles[oi],position=o.group.position.values;input[0]=position[0];input[1]=o.height*.55;input[2]=position[2];projectMotionSlots(input,points,3,inverse,projection);const occluded=position[2]>pz-.3&&Math.abs(points[3]-points[0])<.07+o.w/28&&Math.abs(points[4]-points[1])<.09+o.height/20;const alpha=occluded?.24:1;for(let mi=0;mi<o.materials.length;mi++){const m=o.materials[mi],opacity=o.opacitySlots?o.opacitySlots[mi]:numericStorage(m)||ownTypedNumericFields(m,['opacity']);opacity[0]+=(alpha-opacity[0])*Math.min(1,dt*12);m.depthWrite=opacity[0]>.97;}}
+    for(let oi=0;oi<this.obstacles.length;oi++){const o=this.obstacles[oi],position=o.group.position.values;input[0]=position[0];input[1]=o.height*.55;input[2]=position[2];projectMotionSlots(input,points,3,inverse,projection);const occluded=position[2]>pz-.3&&Math.abs(points[3]-points[0])<.07+o.w/28&&Math.abs(points[4]-points[1])<.09+o.height/20;const alpha=occluded?.24:1;for(let mi=0;mi<o.materials.length;mi++){const m=o.materials[mi],opacity=o.opacitySlots?o.opacitySlots[mi]:null;if(opacity){opacity[0]+=(alpha-opacity[0])*Math.min(1,dt*12);m.opacity=opacity[0];m.depthWrite=opacity[0]>.97;}else{m.opacity+=(alpha-m.opacity)*Math.min(1,dt*12);m.depthWrite=m.opacity>.97;}}}
     const dustCount=this.quality==='low'?10:38;this.dust.count=dustCount;const dustArray=this.dust.instanceMatrix.array,dustMatrix=this.dustDummy.matrix.elements;
     for(let i=0;i<dustCount;i++){const t=settings.reducedMotion?0:this.motionClock[0],d=this.dustDummy,size=.5+(i%4)*.3;
       d.position.values[0]=Math.sin(i*5.31)*10+Math.sin(t*.25+i)*.3;d.position.values[1]=((t*.18+i*.39)%4)+.3;d.position.values[2]=Math.cos(i*8.77)*10;
@@ -523,7 +553,7 @@ export class SceneView {
   readRenderDelta(dt){if(this.frameClock&&dt===this.frameClock)this.motionWork[3]=dt[8];else this.motionWork[3]=finite(dt,1/60);}
   advanceMotionClock(){const work=this.motionWork;work[4]=work[3]<=0?0:work[3]>.1?.1:work[3];this.motionClock[0]+=work[4];}
 
-  recordRenderTiming(){const work=this.motionWork;writePerformanceNow(work,6,5);this.frames.pushFrom(work,3,1000);this.renderTimes.pushFrom(work,6);this.frameCount++;}
+  recordRenderTiming(){const work=this.motionWork;writePerformanceNow(work,6,5);this.frames.pushFrom(work,3,1000);this.renderTimes.pushWords(this.motionWords,6);this.frameCount++;}
 
   recordFrame(ms,index){if(index===undefined)index=-1;if(this.budget.record(ms,index))this.resize();}
   resize(){ // 只去除重複畫布尺寸提交，不改原清cue或投影。

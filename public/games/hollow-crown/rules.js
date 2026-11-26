@@ -1,4 +1,4 @@
-import {ownTypedNumericFields,numericStorage} from './numeric-fields.js';
+import {ownTypedNumericFields,numericStorage,numericTypeStorage} from './numeric-fields.js';
 import {clamp,minimumRadius} from './numeric.js';
 import { OBJECTIVES, objectiveInstruction, roomPool, journeyPlan, crownType, ARENA, RULE_VERSION, ROOMS, TUTORIAL_ROOM, BOSS_ROOM, ROUTES, TALENTS, STARTING_TALENTS, CHALLENGES, DIFFICULTIES, STORIES, ENDINGS, ENEMIES } from './content.js';
 const ROOM_ENTRY_PHASES=Object.freeze(['camp', 'route']);
@@ -48,7 +48,7 @@ function enemyAlive(enemy){const values=numericStorage(enemy);if(values)return v
 
 function committedCount(state){let n=0;for(let i=0;i<state.enemies.length;i++){const e=state.enemies[i];if(enemyAlive(e)&&!ENEMIES[e.type].ranged&&(e.state==='telegraph'||e.state==='attack'))n++;}return n;}
 function allDefeated(enemies){for(let i=0;i<enemies.length;i++)if(enemyAlive(enemies[i]))return false;return true;}
-function compact(items){let n=0;for(let i=0;i<items.length;i++)if(items[i].life>0)items[n++]=items[i];items.length=n;}
+function compact(items){let n=0;for(let i=0;i<items.length;i++){const values=numericTypeStorage(items[i])?.[0]?numericStorage(items[i]):null;if(values?values[0]>0:items[i].life>0)items[n++]=items[i];}items.length=n;}
 
 const length = (x, z) => Math.sqrt(x*x+z*z);
 const distance = (a, b) => length(a.x - b.x, a.z - b.z);
@@ -58,7 +58,8 @@ const copy = value => JSON.parse(JSON.stringify(value));
 const byId = (list,id) => {for(let i=0;i<list.length;i++)if(list[i].id===id)return list[i];};
 const uid = state => ++state.serial;
 const event = (state, type, data = {}) => { state.events.push({ type, ...data }); };
-const effect = (state, type, x, z, extra = {}) => state.effects.push({ id: uid(state), type, x, z, life: .45, ...extra });
+const EFFECT_NUMERIC=Object.freeze(['life']);
+const effect = (state, type, x, z, extra = {}) => {const item={ id: uid(state), type, x, z, life: .45, ...extra };ownTypedNumericFields(item,EFFECT_NUMERIC);return state.effects.push(item);};
 
 export function random(state) {
   let x = state.rng | 0; x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
@@ -99,6 +100,7 @@ export function createRun({ seed = Date.now() >>> 0, route = 'ash', startTalent 
     stats: { damageDealt: 0, damageTaken: 0, damageSources: {}, damageByAction: {}, parries: 0, blocks: 0, hits: 0, attacks: 0, dodges: 0, kills: 0, rooms: 0, flawlessRooms: 0, maxCommittedMelee: 0 },
     result: null, tutorial: null, settings: {}, entrySnapshot: null,
   };
+  if(!Object.hasOwn(state,'waveArrival'))state.waveArrival=null;
   ownTypedNumericFields(state,RUN_NUMERIC);ownTypedNumericFields(state.player,PLAYER_NUMERIC);
   ownTypedNumericFields(state.stats,STATS_NUMERIC);refreshStats(state);
   enterRoom(state, ROOMS[0].id, 'steady');
@@ -381,23 +383,28 @@ function typedShapeHits(shape,a,t,radiusSlot,hasRange,hasRadius){
     // Line hits use projected distances only. Keep the exact sqrt arithmetic
     // for circular/conical boundaries, without calculating it for every line.
     if(shape!=='line')w[3]=Math.sqrt(w[1]*w[1]+w[2]*w[2]);
-    w[4]=hasRange?a[3]:hasRadius?a[6]:0;
-    if(shape==='circle')return w[3]<=(hasRadius?a[6]:w[4])+w[0];
+    if(hasRange)w[4]=a[3];else if(hasRadius)w[4]=a[6];else w[4]=0;
+    if(shape==='circle'){if(hasRadius)w[10]=a[6];else w[10]=w[4];return w[3]<=w[10]+w[0];}
     if(shape==='ring')return w[3]<=a[6]+w[0]&&w[3]+w[0]>=a[7];
-    w[5]=a[2]||0;
-    if(shape==='line'){
-      w[10]=Math.sin(w[5]);w[11]=Math.cos(w[5]);w[6]=w[1]*w[10]+w[2]*w[11];
-      w[7]=Math.abs(w[1]*w[11]-w[2]*w[10]);
-      return w[6]>=-w[0]&&w[6]<=w[4]+w[0]&&w[7]<=(a[4]||.8)/2+w[0];
-    }
-    if(shape==='cone'){
-      if(w[3]>w[4]+w[0])return false;if(w[3]<=w[0])return true;
-      w[8]=Math.atan2(w[1],w[2])-w[5];
-      w[10]=Math.sin(w[8]);w[11]=Math.cos(w[8]);w[9]=Math.abs(Math.atan2(w[10],w[11]));
-      w[10]=Math.min(1,w[0]/w[3]);w[11]=Math.asin(w[10]);
-      return w[9]<=(a[5]||1.2)/2+w[11];
-    }
+    w[5]=a[2];if(!w[5])w[5]=0;
+    if(shape==='line')return typedLineHits(a,w);
+    if(shape==='cone')return typedConeHits(a,w);
     return false;
+}
+// Keep each trigonometric path small enough to retain unboxed intermediates.
+// Arithmetic order and inclusive shape boundaries match the public scalar path.
+function typedLineHits(a,w){
+  w[10]=Math.sin(w[5]);w[11]=Math.cos(w[5]);w[6]=w[1]*w[10]+w[2]*w[11];
+  w[7]=Math.abs(w[1]*w[11]-w[2]*w[10]);
+  w[10]=a[4];if(!w[10])w[10]=.8;
+  return w[6]>=-w[0]&&w[6]<=w[4]+w[0]&&w[7]<=w[10]/2+w[0];
+}
+function typedConeHits(a,w){
+  if(w[3]>w[4]+w[0])return false;if(w[3]<=w[0])return true;
+  w[8]=Math.atan2(w[1],w[2])-w[5];
+  w[10]=Math.sin(w[8]);w[11]=Math.cos(w[8]);w[9]=Math.abs(Math.atan2(w[10],w[11]));
+  w[10]=Math.min(1,w[0]/w[3]);w[11]=Math.asin(w[10]);
+  w[10]=a[5];if(!w[10])w[10]=1.2;return w[9]<=w[10]/2+w[11];
 }
 
 function killEnemy(state, enemy) {
@@ -700,7 +707,9 @@ function updateProjectiles(state, numeric) {
     const segment=scratch(state).segment,segmentValues=numericStorage(segment);segmentValues[0]=oldX;segmentValues[1]=oldZ;segmentValues[2]=projectile.angle;segmentValues[3]=projectile.speed*dt;
     if (shapeHits(segment, state.player)) {
       projectile.life = 0;
-      const enemy = state.enemies.find(e => e.id === projectile.ownerId);
+      // An inline predicate captures projectile, creating a context even on
+      // frames with no projectiles. Preserve find's first-match semantics.
+      let enemy;for(let ei=0;ei<state.enemies.length;ei++)if(state.enemies[ei].id===projectile.ownerId){enemy=state.enemies[ei];break;}
       const origin=scratch(state).origin,originValues=numericStorage(origin);originValues[0]=oldX-Math.sin(projectile.angle);originValues[1]=oldZ-Math.cos(projectile.angle);playerDamage(state,projectile.damage,projectile.source,origin,enemy);
     }
   }
@@ -829,11 +838,13 @@ function advanceRunClock(values,numeric){values[0]+=numeric[4];values[1]+=numeri
 
 // Isolate fractional effect aging from the orchestration calls below. The same
 // objects and subtraction order remain visible to compaction and presentation.
-function ageEffects(effects,numeric){for(let i=0;i<effects.length;i++)effects[i].life-=numeric[4];}
+// Source-owned effects age in their existing slots. Caller-supplied effects
+// keep ordinary property arithmetic, including coercion and accessors.
+function ageEffects(effects,numeric){for(let i=0;i<effects.length;i++){const item=effects[i],values=numericTypeStorage(item)?.[0]?numericStorage(item):null;if(values)values[0]-=numeric[4];else item.life-=numeric[4];}}
 
-// waveArrival can be a late-added public field: its slot is not guaranteed
-// installed by the original run owner. Preserve that snapshot boundary.
-function advanceWaveArrival(state,numeric){numeric[19]=Math.max(0,state.waveArrival-numeric[4]);state.waveArrival=numeric[19];return numeric[19]<=0;}
+// Nullable countdown is installed before numeric ownership. Initialize through
+// the public setter, then keep fractional countdown work in its owned slot.
+function advanceWaveArrival(state,numeric){const values=numericStorage(state);numeric[19]=Math.max(0,values[3]-numeric[4]);values[3]=numeric[19];return numeric[19]<=0;}
 
 function advance(state, input, numeric) {
   if (!ACTIVE_PHASES.includes(state.phase)) return;
@@ -854,7 +865,7 @@ function advance(state, input, numeric) {
   if (state.tutorial) { updateTutorial(state); return; }
   if (allDefeated(state.enemies)) {
     if (state.pendingWaves.length) {
-      if(state.waveArrival==null){state.waveArrival=1;event(state,'ui',{text:`第 ${state.wave+1} 波即將進場 · 移動至開闊處`,cue:'wave'});}
+      if(!numericTypeStorage(state)[3]){state.waveArrival=1;event(state,'ui',{text:`第 ${state.wave+1} 波即將進場 · 移動至開闊處`,cue:'wave'});}
       if(advanceWaveArrival(state,numeric)){spawnWave(state,state.pendingWaves.shift());state.waveArrival=null;event(state,'ui',{text:`第 ${state.wave} 波守衛進場 · 清除敵人`,cue:'wave'});}
     } else if(objectiveDone(state))clearRoom(state);
   }
@@ -878,18 +889,23 @@ export function stepFromClock(state,input,clock,index){
   const work=scratch(state);work.numeric[2]=dt<.5?dt:.5;return stepRun(state,input,work);
 }
 function stepRun(state,input,work){
-  const pending=work.pending,numeric=work.numeric;const count=Math.ceil(numeric[2]/.02);numeric[3]=numeric[2]/count;const slice=numeric[3];
+  const pending=work.pending,numeric=work.numeric;const count=Math.ceil(numeric[2]/.02);numeric[3]=numeric[2]/count;
   for(let i=0;i<EDGES.length;i++){const key=EDGES[i];pending[key]=Boolean(pending[key]||input[key]);}
   let edgesConsumed = false;
   for (let i = 0; i < count; i++) {
-    const frozen = Math.min(slice, Math.max(0, state.hitStop || 0));
-    state.hitStop = Math.max(0, (state.hitStop || 0) - frozen);
-    if (slice - frozen <= .000001) continue;
+    if(!prepareSubstep(state,numeric))continue;
     const controls=work.controls,cv=numericStorage(controls),iv=numericStorage(input);cv[0]=iv?iv[0]:Number(input.moveX);cv[1]=iv?iv[1]:Number(input.moveZ);cv[2]=typeof input.aimX==='number'?input.aimX:NaN;cv[3]=typeof input.aimZ==='number'?input.aimZ:NaN;controls.autoAim=input.autoAim;controls.attackHeld=input.attackHeld;controls.block=input.block;for(let ei=0;ei<EDGES.length;ei++){const key=EDGES[ei];controls[key]=!edgesConsumed&&pending[key];}
-    numeric[4]=slice-frozen;advance(state, controls, numeric);
+    advance(state, controls, numeric);
     edgesConsumed=true;for(let ei=0;ei<EDGES.length;ei++)pending[EDGES[ei]]=false;
   }
   return state;
+}
+// The slice must survive advance and the next controls/ownership lookups. Keep
+// it in scratch, and finish hit-stop arithmetic before crossing those calls.
+function prepareSubstep(state,numeric){
+  const frozen=Math.min(numeric[3],Math.max(0,state.hitStop||0));
+  state.hitStop=Math.max(0,(state.hitStop||0)-frozen);
+  numeric[4]=numeric[3]-frozen;return !(numeric[4]<=.000001);
 }
 
 function snapshot(state) {
@@ -981,6 +997,7 @@ export function restoreRun(saved) {
       if(state.challenge==='crown-pilgrimage'&&state.roomsCleared<plan.rooms&&state.routeOptions.some(o=>!roomPool(state).some(r=>r.id===o.roomId)))return null;
     }
     state.rewardChoices = state.rewardOptions || []; state.routeChoices = state.routeOptions || [];
+    if(!Object.hasOwn(state,'waveArrival'))state.waveArrival=null;
     ownTypedNumericFields(state,RUN_NUMERIC);ownTypedNumericFields(state.player,PLAYER_NUMERIC);ownTypedNumericFields(state.stats,STATS_NUMERIC);if(state.tutorial)ownTypedNumericFields(state.tutorial,TUTORIAL_NUMERIC);if(state.objective){ownTypedNumericFields(state.objective,OBJECTIVE_NUMERIC);for(const target of state.objective.targets)ownTypedNumericFields(target,TARGET_NUMERIC);}
     if(state.player.attack)ownTypedNumericFields(state.player.attack,ATTACK_NUMERIC);
     if(state.objective?.attack)ownTypedNumericFields(state.objective.attack,ATTACK_NUMERIC);

@@ -1,6 +1,7 @@
-import {warmExpedition} from './startup-warmup.js';
-import {numericStorage} from './numeric-fields.js';
 import {writePerformanceNow} from './performance-clock.js';
+import {warmExpedition} from './startup-warmup.js';
+import {numericStorage,numericTypeStorage,numericWords} from './numeric-fields.js';
+import {copyNumberWords,sameNumberWords} from './scalar-words.js';
 import { NumericRing } from './ring-buffer.js';
 import { SceneView } from './scene.js';
 import { WarningCueUI } from './warning-cue-ui.js'; // 一般玩家的公開提示文字與形狀。
@@ -155,7 +156,11 @@ function updateVisibility(){document.body.dataset.tutorial=String(Boolean(run?.t
 // DOM writes and formatting happen only when the displayed value changes. The
 // cache contains primitives, never an obsolete run/room/enemy reference.
 const hudTalentIds=[];
+// Current rules fix HP at 120 and energy at 100/120. Reuse every displayed
+// integer string; exceptional caller values retain the previous formatting.
+const hudHpText=Array.from({length:121},(_,i)=>`${i} / 120`),hudEnergyText=Array.from({length:121},(_,i)=>String(i));
 const hudNumbers=new Float64Array(17);hudNumbers.fill(NaN);
+const hudNumberBits=new Uint16Array(hudNumbers.buffer);
 const hudNodes=Object.create(null),hudValues=Object.create(null),hudStrings=Object.create(null);
 function hudNode(id){return hudNodes[id]||(hudNodes[id]=$(id));}
 function hudText(id,text){if(hudStrings[id]!==text){hudStrings[id]=text;hudNode(id).textContent=text;}}
@@ -184,51 +189,88 @@ function hudWidth(index,mode){
 }
 function hudWriteWidth(index){hudNode(hudMeterIds[index]).style.width=meterWidths[hudMeterValues[index]];}
 function hudReadNumbers(pv,rv){hudWork[3]=Math.ceil(pv[3]);hudWork[4]=Math.floor(pv[5]);hudWork[5]=Math.floor(rv[0]);}
-
-function updateHudMeters(pv,rv){
-  hudReadNumbers(pv,rv);if(hudNumbers[0]!==hudWork[3]||hudNumbers[1]!==pv[4]){hudNumbers[0]=hudWork[3];hudNumbers[1]=pv[4];hudText('hp-text',`${hudWork[3]} / ${pv[4]}`);}
-  hudWork[0]=pv[3];hudWork[1]=pv[4];hudWidth(0,0);hudWork[0]=pv[5];hudWork[1]=pv[6];hudWidth(1,1);
-  if(hudNumbers[2]!==hudWork[4]){hudNumbers[2]=hudWork[4];hudText('energy-text',String(hudWork[4]));}
+// Finish numeric comparisons before entering the string-returning branch.
+function hudHpChanged(pw){
+  if(sameNumberWords(hudNumberBits,0,hudWorkBits,3)&&sameNumberWords(hudNumberBits,1,pw,4))return false;
+  copyNumberWords(hudWorkBits,3,hudNumberBits,0);copyNumberWords(pw,4,hudNumberBits,1);return true;
 }
+function hudHpLabel(pv,pw){
+  if(!hudHpChanged(pw))return null;
+  return pv[4]===120&&hudWork[3]>=0&&hudWork[3]<=120?hudHpText[hudWork[3]|0]:`${hudWork[3]|0} / ${pv[4]|0}`;
+}
+function hudEnergyChanged(){
+  if(sameNumberWords(hudNumberBits,2,hudWorkBits,4))return false;
+  copyNumberWords(hudWorkBits,4,hudNumberBits,2);return true;
+}
+function hudEnergyLabel(){
+  if(!hudEnergyChanged())return null;return hudWork[4]>=0&&hudWork[4]<=120?hudEnergyText[hudWork[4]|0]:String(hudWork[4]|0);
+}
+// Only references, integer indices and prepared strings cross DOM call sites.
+// Each numeric read/store kernel ends before the next potentially allocating call.
+function hudPlayerMeter(pw,energy){copyNumberWords(pw,energy?5:3,hudWorkBits,0);copyNumberWords(pw,energy?6:4,hudWorkBits,1);}
+function hudChargeMeter(pw){copyNumberWords(pw,17,hudWorkBits,0);hudWork[1]=.65;}
+function hudBossMeter(bw){copyNumberWords(bw,3,hudWorkBits,0);copyNumberWords(bw,4,hudWorkBits,1);}
+
+function updateHudMeters(pv,rv,pw){
+  hudReadNumbers(pv,rv);const hp=hudHpLabel(pv,pw);if(hp!==null)hudText('hp-text',hp);
+  hudPlayerMeter(pw,false);hudWidth(0,0);hudPlayerMeter(pw,true);hudWidth(1,1);
+  const energy=hudEnergyLabel();if(energy!==null)hudText('energy-text',energy);
+}
+
+// Keep fractional objective values inside a numeric comparison/copy kernel;
+// the DOM orchestration receives only a changed flag, never a tagged double.
+function hudObjectiveCountsChanged(obj){
+  const values=obj&&numericStorage(obj);
+  hudWork[0]=values?values[0]:obj?obj.completed:0;hudWork[1]=obj?obj.targets.length:0;
+  const changed=!sameNumberWords(hudNumberBits,15,hudWorkBits,0)||!sameNumberWords(hudNumberBits,16,hudWorkBits,1);
+  if(changed){copyNumberWords(hudWorkBits,0,hudNumberBits,15);copyNumberWords(hudWorkBits,1,hudNumberBits,16);}return changed;
+}
+// Keep the displayed-second comparison and remembered value in prepared words.
+function hudTimeChanged(){return !sameNumberWords(hudNumberBits,4,hudWorkBits,5);}
+function hudRememberTime(){copyNumberWords(hudWorkBits,5,hudNumberBits,4);}
+function hudEnemyAlive(enemy){return numericStorage(enemy)[3]>0;}
+function hudCharging(pv,p){return pv[17]>.34&&!p.attack;}
+function hudChargeReady(pv){return pv[17]>=.65;}
+function hudLowEnergy(pv){return pv[5]<24;}
 
 function updateHud(){
   if(!run)return;
-  const p=run.player,pv=numericStorage(p),rv=numericStorage(run),obj=run.objective;
+  const p=run.player,pv=numericStorage(p),pw=numericWords(p),rv=numericStorage(run),obj=run.objective;
   // These are every input to objectiveInstruction, including absence. Retain
   // only displayed primitives so replacement objectives/runs cannot go stale.
   if(!hudValues.instructionInitialized||hudValues.hasObjective!==!!obj||hudValues.objectiveKind!==obj?.kind||hudValues.objectiveShape!==obj?.shape||hudValues.instructionMastered!==obj?.mastered){
     hudValues.instructionInitialized=true;hudValues.hasObjective=!!obj;hudValues.objectiveKind=obj?.kind;hudValues.objectiveShape=obj?.shape;hudValues.instructionMastered=obj?.mastered;hudValues.instruction=objectiveInstruction(obj);
   }
-  const instruction=hudValues.instruction,ov=obj&&numericStorage(obj);hudWork[0]=obj?(ov?ov[0]:obj.completed):0;hudWork[1]=obj?obj.targets.length:0;
-  if(!hudValues.tipInitialized||hudValues.tipInstruction!==instruction||hudNumbers[15]!==hudWork[0]||hudNumbers[16]!==hudWork[1]||hudValues.attackName!==obj?.attack?.name||hudValues.mastered!==obj?.mastered){
-    hudValues.tipInitialized=true;hudValues.tipInstruction=instruction;hudNumbers[15]=hudWork[0];hudNumbers[16]=hudWork[1];hudValues.attackName=obj?.attack?.name;hudValues.mastered=obj?.mastered;
+  const instruction=hudValues.instruction,countsChanged=hudObjectiveCountsChanged(obj);
+  if(!hudValues.tipInitialized||hudValues.tipInstruction!==instruction||countsChanged||hudValues.attackName!==obj?.attack?.name||hudValues.mastered!==obj?.mastered){
+    hudValues.tipInitialized=true;hudValues.tipInstruction=instruction;hudValues.attackName=obj?.attack?.name;hudValues.mastered=obj?.mastered;
     hudText('combat-tip',obj?instruction+(obj.targets.length?` · ${hudNumbers[15]}/${hudNumbers[16]}`:'')+(obj.attack&&!obj.mastered?` · ${obj.attack.name}`:''):'清除守衛 → 選擇餘燼 → 前往王座');
   }
-  updateHudMeters(pv,rv);
+  updateHudMeters(pv,rv,pw);
   hudText('room-name',run.room.name);
   if(hudNumbers[3]!==run.roomIndex||hudValues.challenge!==run.challenge||hudValues.training!==!!run.tutorial){
     const plan=journeyPlan(run);hudNumbers[3]=run.roomIndex;hudValues.challenge=run.challenge;hudValues.training=!!run.tutorial;
     hudText('chapter',run.tutorial?'守誓者的試煉':run.roomIndex>=plan.rooms?`第 ${run.roomIndex-plan.rooms+1} 頂王冠 / ${plan.crowns}`:`${plan.acts>1?`${chapterName(run)} · `:''}第 ${Number(run.roomIndex)+1} 房 / ${plan.rooms}`);
   }
-  let alive=0,boss=null;for(let i=0;i<run.enemies.length;i++){const e=run.enemies[i],ev=numericStorage(e);if(ev[3]>0){alive++;if(!boss&&ENEMIES[e.type]?.boss)boss=e;}}
-  const arriving=run.waveArrival!=null;
-  if(hudNumbers[4]!==hudWork[5]||hudNumbers[5]!==alive||hudNumbers[6]!==run.wave||hudNumbers[7]!==run.pendingWaves.length||hudValues.arriving!==arriving||hudValues.autoAim!==profile.settings.autoAim||hudValues.statusRoom!==run.room.id||hudValues.statusTraining!==!!run.tutorial){
-    hudNumbers[4]=hudWork[5];hudNumbers[5]=alive;hudNumbers[6]=run.wave;hudNumbers[7]=run.pendingWaves.length;hudValues.arriving=arriving;hudValues.autoAim=profile.settings.autoAim;hudValues.statusRoom=run.room.id;hudValues.statusTraining=!!run.tutorial;
-    hudText('room-status',run.tutorial?'跟隨下方引導，失誤可繼續練習':`${run.room.id==='crown-arena'?'王座守衛':`${arriving?'增援抵達前 · ':''}第 ${run.wave} / ${run.wave+run.pendingWaves.length} 波 · ${alive} 位敵人`} · ${formatTime(rv[0])} · ${profile.settings.autoAim?'自動鎖定':'手動瞄準'}`);
+  let alive=0,boss=null;for(let i=0;i<run.enemies.length;i++){const e=run.enemies[i];if(hudEnemyAlive(e)){alive++;if(!boss&&ENEMIES[e.type]?.boss)boss=e;}}
+  const arriving=numericTypeStorage(run)[3]===1;
+  if(hudTimeChanged()||hudNumbers[5]!==alive||hudNumbers[6]!==run.wave||hudNumbers[7]!==run.pendingWaves.length||hudValues.arriving!==arriving||hudValues.autoAim!==profile.settings.autoAim||hudValues.statusRoom!==run.room.id||hudValues.statusTraining!==!!run.tutorial){
+    hudRememberTime();hudNumbers[5]=alive;hudNumbers[6]=run.wave;hudNumbers[7]=run.pendingWaves.length;hudValues.arriving=arriving;hudValues.autoAim=profile.settings.autoAim;hudValues.statusRoom=run.room.id;hudValues.statusTraining=!!run.tutorial;
+    hudText('room-status',run.tutorial?'跟隨下方引導，失誤可繼續練習':`${run.room.id==='crown-arena'?'王座守衛':`${arriving?'增援抵達前 · ':''}第 ${run.wave} / ${run.wave+run.pendingWaves.length} 波 · ${alive} 位敵人`} · ${formatTime(hudWork[5]|0)} · ${profile.settings.autoAim?'自動鎖定':'手動瞄準'}`);
   }
   hudHidden('journey',!!overlay||!!run.tutorial);if(hudValues.journeyChallenge!==run.challenge||hudNumbers[8]!==run.roomIndex||hudValues.journeyRoute!==run.route||hudValues.journeyInstruction!==instruction){const plan=journeyPlan(run);hudValues.journeyInstruction=instruction;hudValues.journeyChallenge=run.challenge;hudNumbers[8]=run.roomIndex;hudValues.journeyRoute=run.route;$('journey').innerHTML=`<span class="eyebrow">${plan.acts>1?chapterName(run):plan.crowns===2?'雙冠遠征':esc(ROUTES.find(r=>r.id===run.route)?.name)} · 歸還王冠</span><div class="journey-nodes ${plan.acts>1?'extended':''}">${Array.from({length:plan.rooms+plan.crowns},(_,i)=>i<plan.rooms?String(i+1):'冠').map((name,i)=>`<span class="${run.roomIndex>i?'done':run.roomIndex===i?'current':''}" aria-label="${i>=plan.rooms?'王座':'第 '+(i+1)+' 房'}${run.roomIndex>i?'已完成':run.roomIndex===i?'進行中':''}">${run.roomIndex>i?'✓':name}</span>`).join('')}</div><small>${esc(instruction)}</small>`;}
-  const charging=pv[17]>.34&&!p.attack,ready=pv[17]>=.65;
-  const actionText=charging?(ready?'蓄力就緒 · 放開刺擊':'蓄力中 · 繼續按住'):p.action==='block'?'格擋中 · 移動減速':p.action==='dodge'?'閃避 · 無敵時間':pv[5]<24?'精力不足 · 輕刺不耗能':'';
+  const charging=hudCharging(pv,p),ready=hudChargeReady(pv);
+  const actionText=charging?(ready?'蓄力就緒 · 放開刺擊':'蓄力中 · 繼續按住'):p.action==='block'?'格擋中 · 移動減速':p.action==='dodge'?'閃避 · 無敵時間':hudLowEnergy(pv)?'精力不足 · 輕刺不耗能':'';
   hudHidden('action-feedback',!!overlay||!actionText);
   if(hudValues.ready!==ready){hudValues.ready=ready;hudNode('action-feedback').dataset.ready=ready?'true':'false';}
-  hudText('action-label',actionText);hudWork[0]=pv[17];hudWork[1]=.65;hudWidth(2,2);hudHidden('charge-track',!charging);
+  hudText('action-label',actionText);hudChargeMeter(pw);hudWidth(2,2);hudHidden('charge-track',!charging);
   const talents=run.talents||p.talents;let talentChanged=hudTalentIds.length!==talents.length;for(let i=0;i<talents.length;i++)if(hudTalentIds[i]!==talents[i]){hudTalentIds[i]=talents[i];talentChanged=true;}if(talentChanged){hudTalentIds.length=talents.length;const list=talents.join(',');$('loadout').innerHTML=list.split(',').filter(Boolean).map(id=>`<span class="chip">${esc(TALENTS.find(t=>t.id===id)?.name||id)}</span>`).join('');}
   if(run.tutorial&&(hudNumbers[9]!==run.tutorial.step||hudValues.tutorialText!==run.tutorial.text)){
     hudNumbers[9]=run.tutorial.step;hudValues.tutorialText=run.tutorial.text;
     $('tutorial-copy').innerHTML=`<strong>試煉 ${Number(run.tutorial.step)+1} / 5</strong>　${esc(run.tutorial.text)}<small>J／左鍵刺擊 · K／右鍵格擋 · Space 閃避 · Esc 設定練習窗口</small>`;
   }
   hudHidden('boss-hud',!boss||!!overlay);
-  if(boss){const bv=numericStorage(boss);if(hudValues.bossType!==boss.type||hudNumbers[10]!==boss.phase){hudValues.bossType=boss.type;hudNumbers[10]=boss.phase;hudText('boss-name',`${ENEMIES[boss.type]?.name} · 第 ${boss.phase||1} 階段`);}hudWork[0]=bv[3];hudWork[1]=bv[4];hudWidth(3,2);
+  if(boss){if(hudValues.bossType!==boss.type||hudNumbers[10]!==boss.phase){hudValues.bossType=boss.type;hudNumbers[10]=boss.phase;hudText('boss-name',`${ENEMIES[boss.type]?.name} · 第 ${boss.phase||1} 階段`);}hudBossMeter(numericWords(boss));hudWidth(3,2);
     if(hudValues.bossState!==boss.state||hudValues.bossMove!==boss.attack?.name){hudValues.bossState=boss.state;hudValues.bossMove=boss.attack?.name;hudText('boss-move',boss.state==='telegraph'?`⚠ ${boss.attack?.name||'即將出招'} — 讓出危險區`:boss.state==='recover'?'破綻 · 現在刺擊':'讀取他的動作');}
   }
 }
@@ -267,12 +309,18 @@ document.addEventListener('visibilitychange',()=>{clearWarningCue();if(document.
 window.addEventListener('blur',()=>{clearWarningCue();if(run&&run.phase!=='result'&&!paused)pause();else sound.pause();}); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
 window.addEventListener('keydown',e=>{if(e.key!=='Tab'||!overlay)return;const focusables=Array.from($('overlay').querySelectorAll('button,input,select,textarea,a[href],[tabindex]')).filter(el=>!el.matches(':disabled')&&el.tabIndex>=0&&!el.closest('[hidden],[inert]')&&el.getClientRects().length>0&&getComputedStyle(el).visibility!=='hidden');if(!focusables.length)return;const first=focusables[0],last=focusables.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}});
 window.addEventListener('resize',()=>{view?.resize();updateVisibility();});
-window.addEventListener('pointerdown',e=>{if(e.pointerType==='touch'&&!touchActive){touchActive=true;updateVisibility();}});
+window.addEventListener('pointerdown',e=>{
+  if(e.pointerType!=='touch'&&e.pointerType!=='mouse'&&e.pointerType!=='pen')return;
+  const touch=e.pointerType==='touch';if(touchActive!==touch){touchActive=touch;updateVisibility();}
+});
 window.addEventListener('pagehide',()=>{motionPreference.removeEventListener('change',onMotionChange);cancelAnimationFrame(frameClock[10]);clearWarningCue();warningCueUI.dispose();if(disposed)return;disposed=true;controls?.dispose();sound.dispose();view?.dispose();bridge.dispose();}); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload();});
 $('world').addEventListener('webglcontextlost',e=>{e.preventDefault();renderUnavailable=true;paused=true;flushInput();sound.pause();bridge.state('paused');setOverlay('graphics-error');});
 const toastNode=$('toast');
 const frameClock=new Float64Array([performance.now(),0,0,0,0,0,0,0,0,0,0]); // last tick, HUD, throttle, actual scene submission
+// Four 16-bit words per slot: preserve fractional timestamps between calls
+// without loading a tagged number in the DOM/render orchestration below.
+const frameClockBits=new Uint16Array(frameClock.buffer);
 function back(){
   if(renderUnavailable)return;
   if(overlay==='confirm'){setOverlay(confirmReturn);return;}
@@ -286,23 +334,23 @@ function back(){
 function syncMuteControl(){const button=$('overlay').querySelector('[data-action="mute"]');if(button){button.setAttribute('aria-pressed',String(profile.settings.muted));button.textContent=`${profile.settings.muted?'恢復聲音':'全部靜音'} · M`;}}
 function toggleMute(){profile.settings.muted=!profile.settings.muted;sound.update(profile.settings);persist();syncMuteControl();toast(profile.settings.muted?'已靜音 · M 恢復聲音':'聲音已恢復');}
 window.addEventListener('keydown',e=>{if(e.code==='KeyM'&&!e.repeat&&!TEXT_INPUT_TAGS.includes(e.target.tagName)){e.preventDefault();toggleMute();}});
-function tick(now){if(disposed||renderUnavailable)return;frameClock[10]=requestAnimationFrame(tick);frameClock[9]=now;tickFrame();}
+function tick(now){if(disposed||renderUnavailable)return;frameClock[9]=now;frameClock[10]=requestAnimationFrame(tick);tickFrame();}
 function tickFrame(){advanceFrameClock();if(!document.hidden&&!overlay&&!paused){timing.frames.pushFrom(frameClock,4,1000);view.recordFrame(frameClock,4);}
   if(run&&!paused&&!overlay&&(run.phase==='combat'||run.phase==='tutorial')){
     writePerformanceNow(frameClock,6);stepFromClock(run,controls.read(run.player,profile.settings.autoAim),frameClock,5);recordUpdateTiming();
     for(let eventIndex=0;eventIndex<run.events.length;eventIndex++){const event=run.events[eventIndex];dispatchEventCue(event);}run.events.length=0;
     syncPhase();
   }
-  if(hudDue()){updateHud();frameClock[1]=frameClock[9];}if(frameClock[9]>toastUntil&&!toastNode.hidden)toastNode.hidden=true;
-  if(document.hidden||overlay&&overlayThrottled())return;frameClock[2]=frameClock[9];
-  const cueEnabled=!!run?.tutorial&&!paused&&!overlay&&!document.hidden&&!disposed;presentationClock();const cue=view.render(run||camp,frameClock,cueEnabled);frameClock[3]=frameClock[9];warningCueUI.present(cue,cueEnabled);
+  if(hudDue()){updateHud();for(let i=0;i<4;i++)frameClockBits[4+i]=frameClockBits[36+i];}if(frameClock[9]>toastUntil&&!toastNode.hidden)toastNode.hidden=true;
+  if(document.hidden||overlay&&overlayThrottled())return;for(let i=0;i<4;i++)frameClockBits[8+i]=frameClockBits[36+i];
+  const cueEnabled=!!run?.tutorial&&!paused&&!overlay&&!document.hidden&&!disposed;presentationClock();const cue=view.render(run||camp,frameClock,cueEnabled);for(let i=0;i<4;i++)frameClockBits[12+i]=frameClockBits[36+i];warningCueUI.present(cue,cueEnabled);
 }
 // Small typed-store kernels keep fractional clock intermediates out of the
 // orchestration function's live values across simulation, DOM and vendor calls.
 function advanceFrameClock(){frameClock[4]=(frameClock[9]-frameClock[0])/1000;frameClock[0]=frameClock[9];frameClock[5]=frameClock[4]<.15?frameClock[4]:.15;}
 function hudDue(){return frameClock[9]-frameClock[1]>90;}
 function overlayThrottled(){return frameClock[9]-frameClock[2]<100;}
-function recordUpdateTiming(){writePerformanceNow(frameClock,7,6);timing.updates.pushFrom(frameClock,7);}
+function recordUpdateTiming(){writePerformanceNow(frameClock,7,6);timing.updates.pushWords(frameClockBits,7);}
 function presentationClock(){if(paused)frameClock[8]=0;else if(overlay){frameClock[8]=(frameClock[9]-(frameClock[3]||frameClock[9]))/1000;if(frameClock[8]>.15)frameClock[8]=.15;}else frameClock[8]=frameClock[5];}
 
 function dispatchEventCue(event){sound.cue(event.type,event.cue==='phase'||event.cue==='wave'?event.cue:event.material==='armor'||event.material==='shield'?'metal':event.material);if(event.type==='parry')toast('精準反擊');if(event.type==='hurt')toast(`受到 ${sourceName(event.source)} 的攻擊`);if((event.type==='objective'||event.type==='hazard'||event.type==='ui'&&!event.source&&event.cue!=='tutorial')&&event.text)toast(event.text);}

@@ -13,7 +13,7 @@ for(const errors of [[],['synthetic collected page error']])test(`feedback termi
       import {finishFeedback} from ${JSON.stringify(module)};
       import {writeFile} from 'node:fs/promises';
       const artifact=name=>${JSON.stringify(dir)}+'/'+name;
-      const page={evaluate:async()=>({fixture:true}),screenshot:async({path})=>writeFile(path,'screenshot')};
+      const page={evaluate:async()=>({fixture:true}),url:()=> 'fixture:',viewportSize:()=>({width:1280,height:720}),context:()=>({newCDPSession:async()=>({send:async()=>({data:Buffer.from('screenshot').toString('base64')}),detach:async()=>{}})})};
       await finishFeedback({errors:${JSON.stringify(errors)}},{page,artifact,cleanup:()=>writeFile(artifact('cleanup'),'done')});
     `],{encoding:'utf8'});
     assert.equal(child.status,errors.length?1:0,child.stderr);

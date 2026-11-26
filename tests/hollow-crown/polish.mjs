@@ -1,3 +1,6 @@
+import {capturePage} from './capture-page.mjs';
+import {pointerEmulation} from './pointer-emulation.mjs';
+import {observeLoadout} from './loadout-observations.mjs';
 import {captureFreshNotice} from './transient-observations.mjs';
 // Targeted visual assertions; the boss checkpoint is an offline fixture, not victory evidence.
 import assert from 'node:assert/strict';
@@ -7,14 +10,15 @@ import {freshProfile} from '../../public/games/hollow-crown/storage.js';
 import {installPilot} from './browser-pilot.js';
 import {origin,url,artifact,harness} from './test-config.mjs';
 const fixture=createRun({seed:4837,challenge:'long-watch',difficulty:'pilgrim'});
-for(let i=0;i<6;i++){for(const enemy of fixture.enemies)enemy.hp=0;fixture.pendingWaves=[];step(fixture,{},.02);if(fixture.story)chooseStory(fixture,fixture.story.choices[0].id);chooseReward(fixture,'restore');const next=fixture.routeOptions[0];enterRoom(fixture,next.roomId,next.risk);}
+for(let i=0;i<6;i++){for(const enemy of fixture.enemies)enemy.hp=0;fixture.pendingWaves=[];step(fixture,{},.02);if(fixture.story)chooseStory(fixture,fixture.story.choices[0].id);chooseReward(fixture,i<3?fixture.rewardOptions[0].id:'restore');const next=fixture.routeOptions[0];enterRoom(fixture,next.roomId,next.risk);}
 const profile=freshProfile();profile.tutorialDone=true;profile.checkpoint={run:checkpoint(fixture),runId:'polish-fixture',credited:{rooms:0,parries:0,flawless:0}};
-let runner,browser;const errors=[];const report={};
+let runner,browser,touchPointer,mousePointer;const errors=[];const report={};
 try{
   runner=await harness();browser=runner.browser;
   const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push(e.text())});
+  touchPointer=await pointerEmulation(page,true);
   const ready=()=>page.waitForFunction(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.metrics().render.frameSamples>=3);
-  const shot=name=>page.screenshot({path:artifact(name+'.png')});
+  const shot=name=>capturePage(page,{path:artifact(name+'.png')});
   await page.goto(url);await ready();
   report.camp=await page.locator('.camp-panel').evaluate(el=>({height:el.clientHeight,content:el.scrollHeight}));
   assert.ok(report.camp.content<=report.camp.height+2,'camp choices and instructions fit at 1280×720');
@@ -23,7 +27,7 @@ try{
   await shot('camp-1280');await page.setViewportSize({width:1920,height:1080});await shot('camp-1920');
   await page.setViewportSize({width:390,height:844});await shot('camp-mobile');
   await page.setViewportSize({width:1280,height:720});await page.evaluate(value=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(value)),profile);
-  await page.reload();await ready();await page.click('[data-action="continue"]');
+  await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');
   await page.waitForFunction(()=>document.querySelector('#room-status').textContent.includes('王座守衛'));
   assert.doesNotMatch(await page.locator('#room-status').innerText(),/0 \/ 0/);
   const notice=await page.evaluate(captureFreshNotice),{toast,boss}=notice;report.bossNotice=notice;
@@ -32,16 +36,22 @@ try{
   // substituted for a normal gameplay screenshot.
   report.hudContrast=[];report.hudLayouts=[];
   for(const viewport of [{width:1280,height:720},{width:1920,height:1080},{width:390,height:844},{width:800,height:450}]){
-    await page.setViewportSize(viewport);await page.waitForTimeout(150);
+    await page.setViewportSize(viewport);
+    // Each unpiloted layout starts at the same live boss entrance. Capture
+    // latency must not turn a later viewport into a result-screen measurement.
+    await page.evaluate(value=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(value)),profile);
+    await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');
+    await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.phase==='combat'&&hollowCrownDiagnostics.snapshot().overlay==='');
+    await page.waitForTimeout(150);
     const measurements=await page.evaluate(()=>{
-      const selectors=['#room-status','#boss-name','#boss-move'],roots=['.room-label','#boss-hud'];
+      const selectors=['#room-status','#boss-name','#boss-move',...Array.from(document.querySelectorAll('#loadout .chip'),(_,i)=>'#loadout .chip:nth-child('+(i+1)+')')],roots=['.room-label','#boss-hud'];
       const color=text=>{const numbers=text.match(/[\d.]+/g)?.map(Number);if(!numbers||numbers.length<3)throw Error('Unsupported computed color: '+text);return [numbers[0],numbers[1],numbers[2],numbers[3]??1];};
       const luminance=c=>c.slice(0,3).map(n=>{const v=n/255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;}).reduce((sum,n,i)=>sum+n*[.2126,.7152,.0722][i],0);
       const composite=(c,under)=>c.slice(0,3).map((v,i)=>v*c[3]+under[i]*(1-c[3]));
       const contrast=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
       const bounds=el=>{const r=el.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
       const labels=selectors.map(selector=>{
-        const el=document.querySelector(selector),parent=el.parentElement,foreground=color(getComputedStyle(el).color),backdrop=color(getComputedStyle(parent).backgroundColor),range=document.createRange();range.selectNodeContents(el);const text=range.getBoundingClientRect(),box=parent.getBoundingClientRect();
+        const el=document.querySelector(selector),parent=el.matches('#loadout .chip')?el:el.parentElement,foreground=color(getComputedStyle(el).color),backdrop=color(getComputedStyle(parent).backgroundColor),range=document.createRange();range.selectNodeContents(el);const text=range.getBoundingClientRect(),box=parent.getBoundingClientRect();
         return {selector,foreground,backdrop,text:{left:text.left,right:text.right,top:text.top,bottom:text.bottom,width:text.width,height:text.height},box:bounds(parent),covered:text.width>0&&text.height>0&&box.left<=text.left&&box.right>=text.right&&box.top<=text.top&&box.bottom>=text.bottom,contrasts:[[255,255,255],[173,170,164]].map(under=>{const bg=composite(backdrop,under);return {under,ratio:contrast(composite(foreground,bg),bg)};})};
       });
       // Temporarily remove only the new paint declarations, then measure the
@@ -50,19 +60,21 @@ try{
       for(const el of elements){el.style.background='transparent';el.style.borderRadius='0px';}
       const original=elements.map(bounds);
       elements.forEach((el,i)=>saved[i]===null?el.removeAttribute('style'):el.setAttribute('style',saved[i]));
-      const visible=['.room-label','#boss-hud','.vitals','#journey','#action-feedback','#tutorial','#touch-controls'];
+      const visible=['.room-label','#boss-hud','.vitals','#journey','#action-feedback','#tutorial','#loadout','#touch-controls'];
       const panels=visible.map(selector=>{const el=document.querySelector(selector),style=el&&getComputedStyle(el);return el&&!el.hidden&&style.display!=='none'&&style.visibility!=='hidden'?{selector,...bounds(el)}:null;}).filter(Boolean);
       const overlaps=[];for(let i=0;i<panels.length;i++)for(let j=i+1;j<panels.length;j++){const a=panels[i],b=panels[j];if(a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top)overlaps.push([a.selector,b.selector]);}
       const touch=document.getElementById('touch-controls'),touchStyle=getComputedStyle(touch),touchVisible=!touch.hidden&&touchStyle.display!=='none'&&touchStyle.visibility==='visible';
       const touchTargets=touchVisible?['#move-stick','#aim-stick','#guard','#attack','#evade'].map(selector=>({selector,...bounds(document.querySelector(selector))})):[];
-      return {labels,before,original,panels,overlaps,touchTargets,coarse:matchMedia('(pointer: coarse)').matches};
+      return {labels,before,original,panels,overlaps,touchTargets,touchHidden:touch.hidden,coarse:matchMedia('(pointer: coarse)').matches,fine:matchMedia('(pointer: fine)').matches,maxTouchPoints:navigator.maxTouchPoints};
     });
     report.hudLayouts.push({viewport,...measurements}); // Preserve failing viewport measurements too.
     assert.deepEqual(measurements.before,measurements.original,'backdrop leaves HUD rectangles unchanged');
     for(const panel of measurements.panels){assert.ok(panel.left>=0&&panel.right<=viewport.width+.5&&panel.top>=0&&panel.bottom<=viewport.height+.5,`${panel.selector} stays in ${viewport.width}×${viewport.height}`);}
     assert.deepEqual(measurements.overlaps,[],`HUD panels do not overlap at ${viewport.width}×${viewport.height}`);
-    assert.equal(measurements.coarse,true,'polish exercises coarse-pointer HUD layouts');
+    assert.equal(measurements.touchHidden,false,'touch input shows the control root');
+    assert.ok(measurements.maxTouchPoints>0,'touch boss page has native touch emulation');
     assert.equal(measurements.touchTargets.length,5,'all five touch targets are visible in live boss play');
+    const chips=measurements.labels.filter(label=>label.selector.startsWith('#loadout'));assert.ok(chips.length,'live loadout chips measured');for(const chip of chips){assert.ok(chip.covered,'chip backdrop covers text');for(const sample of chip.contrasts)assert.ok(sample.ratio>=4.5,'chip contrast >=4.5');for(const target of measurements.touchTargets){const box=chip.box;assert.ok(box.right<=target.left||box.left>=target.right||box.bottom<=target.top||box.top>=target.bottom,`${chip.selector} clears ${target.selector}`);}}
     const journey=measurements.panels.find(panel=>panel.selector==='#journey');assert.ok(journey,'journey remains visible');
     for(const target of measurements.touchTargets){
       assert.ok(target.width>0&&target.height>0&&target.left>=0&&target.right<=viewport.width+.5&&target.top>=0&&target.bottom<=viewport.height+.5,`${target.selector} stays visible in ${viewport.width}×${viewport.height}`);
@@ -74,7 +86,10 @@ try{
   await page.setViewportSize({width:1280,height:720});
   // Screenshot/CDP work can leave this unpiloted boss fixture near death.
   // Re-enter the same saved entrance for the independent navigation assertion.
-  await page.reload();await ready();await page.click('[data-action="continue"]');
+  // Death can clear localStorage's checkpoint; reload alone cannot restore it.
+  // This remains an offline fixture, never a campaign progression capture.
+  await page.evaluate(value=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(value)),profile);
+  await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');
   await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.phase==='combat'&&hollowCrownDiagnostics.snapshot().overlay==='');
   await shot('boss-combat');
   report.settingsNavigation=[await page.evaluate(()=>hollowCrownDiagnostics.snapshot())];
@@ -85,7 +100,51 @@ try{
   await page.click('[data-action="settings"]');report.settingsNavigation.push(await page.evaluate(()=>hollowCrownDiagnostics.snapshot()));
   assert.equal(report.settingsNavigation.at(-1).overlay,'settings');await page.keyboard.press('Escape');assert.equal((await page.evaluate(()=>hollowCrownDiagnostics.snapshot())).overlay,'pause');
   // Stable tutorial play allows 30 seconds of real adaptation at each desktop size.
-  const load=async state=>{const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'visual-fixture',credited:{rooms:0,parries:0,flawless:0}};await page.evaluate(p=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p)),p);await page.reload();await ready();await page.click('[data-action="continue"]');await page.waitForTimeout(600);};
+  const load=async state=>{const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'visual-fixture',credited:{rooms:0,parries:0,flawless:0}};await page.evaluate(p=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p)),p);await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');await page.waitForTimeout(600);};
+  report.loadoutLayouts=[];
+  // Hardware capabilities can remain coarse even on a mouse-driven page.
+  // Exercise actual pointer events and assert the game's visible modality.
+  const mouseContext=await browser.newContext({viewport:{width:1280,height:720},hasTouch:false,isMobile:false});
+  const mouse=await mouseContext.newPage();
+  const pointer=()=>({coarse:matchMedia('(pointer: coarse)').matches,fine:matchMedia('(pointer: fine)').matches,maxTouchPoints:navigator.maxTouchPoints});
+  report.mouseContextPointerBefore=await mouse.evaluate(pointer);
+  mousePointer=await pointerEmulation(mouse,false);
+  report.mouseContextPointerAfter=await mouse.evaluate(pointer);
+  await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));
+  try{
+    for(const [input,target] of [['touch',page],['mouse',mouse]])for(const [kind,state] of [['full',fixture],['tutorial',startTutorial()]]){
+      const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'loadout-'+kind,credited:{rooms:0,parries:0,flawless:0}};
+      await target.goto(url);
+      for(const viewport of [{width:1280,height:720},{width:1920,height:1080},{width:390,height:844},{width:800,height:450}]){
+        await target.setViewportSize(viewport);await (input==='touch'?touchPointer:mousePointer).apply();
+        await target.evaluate(p=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p)),p);
+        await target.reload();await target.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render.frameSamples>=3);await target.locator('[data-action="continue"]')[input==='touch'?'tap':'click']();
+        await target.waitForFunction(()=>{const s=hollowCrownDiagnostics.snapshot();return !s.overlay&&(s.run?.phase==='combat'||s.run?.phase==='tutorial');});
+        await target.waitForFunction(()=>document.querySelectorAll('#loadout .chip').length>0);
+        const measurement=await target.evaluate(observeLoadout);report.loadoutLayouts.push({input,kind,...measurement});
+        await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));
+        assert.equal(measurement.touchHidden,input==='mouse','control root follows the last real pointer input');
+        assert.equal(measurement.visible,true);assert.equal(measurement.chips.length,kind==='full'?4:1);assert.equal(measurement.overflow,false);
+        assert.ok(measurement.box.left>=0&&measurement.box.right<=viewport.width+.5&&measurement.box.top>=0&&measurement.box.bottom<=viewport.height+.5,'loadout inside viewport');
+        for(const chip of measurement.chips){assert.deepEqual(chip.intersections,[]);for(const ratio of chip.contrasts)assert.ok(ratio>=4.5,'painted chip text contrast >=4.5');}
+        if(input==='touch')assert.equal(measurement.controls.length,5);else assert.equal(measurement.controls.length,0,'ordinary mouse layout keeps touch controls hidden');
+      }
+    }
+  }finally{try{await mousePointer.clear();}finally{mousePointer=null;await mouseContext.close();}}
+  // The same touch-capable page must follow real mouse -> touch use, even if
+  // the host keeps reporting a coarse primary pointer throughout.
+  await page.evaluate(value=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(value)),profile);
+  await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');
+  await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.phase==='combat'&&hollowCrownDiagnostics.snapshot().overlay==='');
+  await page.keyboard.press('Escape');
+  report.modalitySwitches=[];
+  for(const input of ['mouse','touch']){
+    if(input==='touch')await page.keyboard.press('Escape');
+    await page.locator('.primary[data-action="resume"]')[input==='touch'?'tap':'click']();
+    const state=await page.evaluate(observeLoadout);report.modalitySwitches.push({input,touchHidden:state.touchHidden,targets:state.controls.length,pointer:state.pointer});
+    assert.equal(state.touchHidden,input==='mouse','same-page controls follow last real pointer');
+    assert.equal(state.controls.length,input==='mouse'?0:5,'same-page target visibility follows last real pointer');
+  }
   report.adapted=[];
   for(const width of [1280,1920]){
     await page.setViewportSize({width,height:width*9/16});await load(startTutorial());await page.waitForTimeout(30000);const m=await page.evaluate(()=>hollowCrownDiagnostics.metrics());assert.ok(m.render.drawingBuffer[0]>=768);assert.ok(m.render.drawingBuffer[1]>=432);report.adapted.push({width,...m});await shot('adapted-'+width);
@@ -121,4 +180,8 @@ try{
   await page.evaluate(()=>warningVisual.view.dispose());
   assert.deepEqual(errors,[]);report.passed=true;console.log('PASS responsive layouts, adapted resolution, all rooms/crowns, reward comparisons, warning overlap and tutorial cue callback');
 }catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;console.error(e);
-}finally{report.errors=errors;await writeFile(artifact('polish.json'),JSON.stringify(report,null,2)+'\n');await runner?.cleanup();}
+}finally{
+  const cleared=await Promise.allSettled([touchPointer?.clear(),mousePointer?.clear()]);
+  for(const result of cleared)if(result.status==='rejected'){errors.push('pointer cleanup: '+String(result.reason));report.passed=false;process.exitCode=1;}
+  report.errors=errors;await writeFile(artifact('polish.json'),JSON.stringify(report,null,2)+'\n');await runner?.cleanup();
+}

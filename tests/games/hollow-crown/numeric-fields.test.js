@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {ownNumericFields,ownTypedNumericFields,numericStorage} from '../../../public/games/hollow-crown/numeric-fields.js';
+import {ownNumericFields,ownTypedNumericFields,numericStorage,numericTypeStorage} from '../../../public/games/hollow-crown/numeric-fields.js';
 test('numeric layout preparation preserves identity, descriptors, absent fields and serialized schema',()=>{
  const value={x:-0,z:.25,time:0,nan:NaN,infinity:Infinity,optional:null,text:'keep'},keys=Object.keys(value),descriptors=Object.getOwnPropertyDescriptors(value),json=JSON.stringify(value);
  assert.equal(ownNumericFields(value,['x','z','time','nan','infinity','optional','text','absent']),value);
@@ -50,4 +50,11 @@ test('beacon simulation uses target and objective slots while snapshots retain s
  assert.equal(target.done,true);assert.equal(ov[0],1);assert.equal(tv[2],ov[1]);
  for(const [owner,key,descriptor] of descriptors)Object.defineProperty(owner,key,descriptor);
  const saved=JSON.parse(JSON.stringify(state));assert.equal(saved.objective.completed,1);assert.equal(saved.objective.targets[0].progress,ov[1]);assert.equal(saved.objective.targets[0].x,tv[0]);
+});
+
+test('nullable owner type storage follows setters without reading fractional public values',()=>{
+ const object={value:null},slots=ownTypedNumericFields(object,['value']),types=numericTypeStorage(object);
+ assert.equal(types[0],0);object.value=.3;assert.equal(types[0],1);assert.equal(slots[0],.3);
+ for(const value of [null,undefined,'0.3']){object.value=value;assert.equal(types[0],0);assert.equal(object.value,value);}
+ object.value=2;slots[0]=1.125;assert.equal(types[0],1);assert.equal(object.value,1.125);assert.equal(numericTypeStorage(object),types);
 });

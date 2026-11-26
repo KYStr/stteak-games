@@ -16,9 +16,9 @@ test('elapsed performance sampling reads its own end time and preserves the star
 });
 test('typed RAF timestamp preserves one scheduled frame, update-only timing and overlay throttle',()=>{
  let scheduled=0,updates=0,presentations=0,elapsed=0;const samples=[],clocks=[],clock=new Float64Array(11),state={phase:'tutorial',tutorial:{},player:{},events:[]};
- const context={disposed:false,renderUnavailable:false,frameClock:clock,document:{hidden:false},overlay:null,paused:false,run:state,camp:{},toastUntil:1000,profile:{settings:{autoAim:true}},
+ const context={disposed:false,renderUnavailable:false,frameClock:clock,frameClockBits:new Uint16Array(clock.buffer),document:{hidden:false},overlay:null,paused:false,run:state,camp:{},toastUntil:1000,profile:{settings:{autoAim:true}},
   requestAnimationFrame(callback){assert.equal(typeof callback,'function');return ++scheduled;},performance:{now(){elapsed+=3;return elapsed;}},writePerformanceNow(slots,index,start=-1){slots[index]=context.performance.now()-(start<0?0:slots[start]);},controls:{read(){return{};}},stepFromClock(run,input,work,index){assert.equal(run,state);clocks.push(work[index]);updates++;},
-  timing:{frames:{pushFrom(){}},updates:{pushFrom(work,index){samples.push(work[index]);}}},syncPhase(){},updateHud(){},$(){return{hidden:true};},
+  timing:{frames:{pushFrom(){}},updates:{pushWords(words,index){samples.push(new Float64Array(words.buffer)[index]);}}},syncPhase(){},updateHud(){},$(){return{hidden:true};},
   view:{recordFrame(){},render(run,work){elapsed+=50;assert.equal(run,state);assert.equal(work[8],.016);return null;}},warningCueUI:{present(){presentations++;}}};
  vm.runInNewContext(frameSource+';tick(16);',context);assert.equal(scheduled,1);assert.equal(clock[10],1);assert.equal(updates,1);assert.deepEqual(clocks,[.016]);assert.deepEqual(samples,[3]);assert.equal(presentations,1);assert.equal(clock[9],16);
  context.overlay='pause';vm.runInNewContext('tick(32)',context);assert.equal(scheduled,2);assert.equal(updates,1);assert.equal(presentations,1);

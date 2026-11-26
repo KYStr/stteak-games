@@ -33,7 +33,7 @@ test('wave handoff returns obsolete actors first and reuses their exact objects 
 test('warning fill and instanced ticks keep distinct synchronized materials and release their own resources',()=>{
  const view=Object.assign(Object.create(SceneView.prototype),{warningGroups:new Map(),scene:new THREE.Scene(),elapsed:1});
  const enemy={id:'teacher',x:0,z:0,state:'telegraph',attack:{shape:'cone',range:3,width:1,radius:3,angle:1.5,innerRadius:0}};
- view.warning(enemy);const record=view.warningGroups.get('teacher'),[fill,,ticks]=record.group.children;assert.notEqual(fill.material,ticks.material,'normal and instanced shader flags must not share one material cache');assert.equal(fill.material.opacity,ticks.material.opacity);
+ view.warning(enemy);const record=view.warningGroups.get('teacher'),[fill,,ticks]=record.group.children;assert.notEqual(fill.material,ticks.material,'normal and instanced shader flags must not share one material cache');assert.equal(fill.material.opacity,ticks.material.opacity);assert.equal(Object.getOwnPropertyDescriptor(fill.material,'opacity').get,undefined,'vendor receives an ordinary numeric material field');
  const geometry=fill.geometry;enemy.state='attack';view.warning(enemy);assert.equal(record,view.warningGroups.get('teacher'));assert.equal(fill.geometry,geometry);assert.equal(fill.material.opacity,ticks.material.opacity);assert.equal(fill.material.color.getHex(),ticks.material.color.getHex());
  let disposed=0;for(const material of [record.material,record.tickMaterial,record.outlineMaterial])material.addEventListener('dispose',()=>disposed++);view.disposeWarning(record);assert.equal(disposed,3);
 });
@@ -91,16 +91,17 @@ test('canonical numeric source ids are cached without changing string identity o
 test('presentation prunes warnings, projectiles and effects through stable lists without Map callbacks',()=>{
  const view=Object.assign(Object.create(SceneView.prototype),{scene:new THREE.Scene(),actors:new Map([['a',{}]]),warningGroups:new Map(),warningList:[],warningGeometryCache:new Map(),sourceIds:new Map(),projectileGroups:new Map(),projectileList:[],effectGroups:new Map(),effectList:[],objectiveMarkers:[],hazardActor:{id:'objective-hazard'},boltGeometry:new THREE.BoxGeometry(),boltMaterial:new THREE.MeshBasicMaterial(),sparkDummy:new THREE.Object3D(),sparkBatch:new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial(),196),motionClock:new Float64Array(1)});
  for(let i=0;i<2;i++)view.objectiveMarkers.push({group:new THREE.Group(),core:new THREE.Mesh(),ring:new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial())});
- view.motionWork=new Float64Array(16);view.sparkNodes=prepareActorMatrices(view.sparkDummy);
+ view.motionWork=new Float64Array(19);view.sparkNodes=prepareActorMatrices(view.sparkDummy);
  view.warning({id:'a',x:0,z:0,state:'telegraph',attack:{shape:'cone',range:3}});const state={phase:'combat',settings:{},projectiles:[{id:1,x:0,z:0,angle:0}],effects:[{id:2,type:'hit',x:0,z:0,life:.4}]};
  for(const map of [view.warningGroups,view.projectileGroups,view.effectGroups])map.forEach=()=>{throw Error('hot pruning must not use Map.forEach');};
- view.liveStamp=1;view.updatePresentation(state,1,false);assert.equal(view.projectileList.length,1);assert.equal(view.effectList.length,1);assert.equal(view.warningList.length,1);
+ view.liveStamp=1;view.updatePresentation(state,1,false);assert.equal(view.projectileList.length,1);assert.equal(view.effectList.length,1);assert.equal(view.warningList.length,1);assert.ok([...view.sparkBatch.instanceMatrix.array.slice(0,7*16)].every(Number.isFinite));
  state.projectiles=[];state.effects=[];view.actors.clear();view.liveStamp=2;view.updatePresentation(state,2,false);assert.equal(view.projectileList.length,0);assert.equal(view.effectList.length,0);assert.equal(view.warningList.length,0);assert.equal(view.warningGroups.size,0);assert.equal(view.projectileGroups.size,0);assert.equal(view.effectGroups.size,0);
 });
 
 test('owned typed render clocks survive the sampler wrapper and preserve animation/timing',async()=>{
  const {NumericRing}=await import('../../../public/games/hollow-crown/ring-buffer.js'),clock=new Float64Array(9),player=poseActor();player.actions.idle.play();
  const view=Object.assign(Object.create(SceneView.prototype),{frameClock:clock,motionWork:new Float64Array(16),motionClock:new Float64Array(1),warningCue:{invalidate(){},begin(){return null;}},renderer:{render(){}},actors:new Map([['player',player]]),actorList:[player],warningList:[],liveStamp:0,frames:new NumericRing(),renderTimes:new NumericRing(),frameCount:0,quality:'low',camera:new THREE.OrthographicCamera(),playerMarker:ownTransforms(new THREE.Mesh()),facingMarker:ownTransforms(new THREE.Mesh()),buildRoom(){},updatePresentation(){},updateSceneMotion(){},updateActorBatches(){}});
+ view.motionWords=new Uint16Array(view.motionWork.buffer);
  player.id='player';const state={phase:'combat',enemies:[],player:{x:0,z:3,angle:0,hp:100,maxHp:100,action:'idle'}};
  const original=view.render;view.render=function(state,dt,cue){return original.call(this,state,dt,cue);};
  clock[8]=.02;view.render(state,clock,false);assert.equal(player.mixer.time,.02);assert.equal(view.motionClock[0],.02);assert.deepEqual(view.frames.toArray(),[20]);
@@ -166,6 +167,7 @@ test('render roster checks in-place id/type changes and keeps steady actor mixer
  const {NumericRing}=await import('../../../public/games/hollow-crown/ring-buffer.js');
  const player={skin:undefined,group:{rotation:{}},health:{children:[{}]}},seen=[];
  const view=Object.assign(Object.create(SceneView.prototype),{motionWork:new Float64Array(16),motionClock:new Float64Array(1),warningCue:{begin(){return null;},invalidate(){}},renderer:{render(){}},actors:new Map([['player',player]]),actorList:[player],actorRevision:0,warningList:[],frames:new NumericRing(),renderTimes:new NumericRing(),liveStamp:0,frameCount:0,buildRoom(){},updatePresentation(){},updateSceneMotion(){},updateActorBatches(){},animateActor(actor,data){seen.push([actor,data]);},warning(){},createActor(id,type){const actor={id,type};this.actors.set(id,actor);this.actorList.push(actor);this.actorRevision++;return actor;},removeActor(id){const actor=this.actors.get(id);this.actors.delete(id);this.actorList.splice(this.actorList.indexOf(actor),1);this.actorRevision++;}});
+ view.motionWords=new Uint16Array(view.motionWork.buffer);
  player.id='player';const state={phase:'combat',player:{},enemies:[{id:1,type:'soldier'}]};view.motionWork[3]=.02;
  view.renderFrame(state,false);const first=view.rosterActors[0],sourceId=view.sourceId;
  view.sourceId=()=>{throw Error('steady roster crossed sourceId');};view.renderFrame(state,false);assert.equal(view.rosterActors[0],first);assert.equal(seen.filter(([actor])=>actor===first).length,2);
@@ -194,4 +196,21 @@ test('actor pose kernels bypass changed public numeric getters while mixer progr
  let updates=0;const clock=new Float64Array([0,0,0,0,.017]);actor.mixer={update(delta){updates++;assert.equal(delta,.017);}};
  for(let i=0;i<120;i++){slots[0]=i/7;slots[1]=-i/11;slots[2]=i/13;slots[3]=70+i/10;view.animateActorFrame(actor,data,clock,false);assert.equal(actor.group.position.x,slots[0]);assert.equal(actor.group.position.z,slots[1]);assert.equal(actor.group.rotation.y,slots[2]);assert.equal(actor.health.position.x,slots[0]);assert.equal(actor.healthFront.scale.x,.71*(slots[3]/100));}
  assert.equal(updates,120);
+});
+
+test('spark kernel preserves all seven uploaded transforms as effects age and respects flash setting',()=>{
+ const dummy=ownTransforms(new THREE.Object3D()),reference=new THREE.Object3D();
+ const view=Object.assign(Object.create(SceneView.prototype),{scene:new THREE.Scene(),objectiveMarkers:[{group:{}},{group:{}}],hazardActor:{},warningGroups:new Map(),warningList:[],projectileList:[],effectGroups:new Map(),effectList:[],sparkDummy:dummy,sparkNodes:prepareActorMatrices(dummy),sparkBatch:new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial(),196),motionWork:new Float64Array(19)});
+ const effect={id:1,type:'hit',x:2.3,z:-4.2,life:.45},state={phase:'combat',settings:{},effects:[effect]};
+ for(const life of [.45,.4,.2,0]){
+  effect.life=life;view.liveStamp=(view.liveStamp||0)+1;view.updatePresentation(state,view.liveStamp,false);assert.equal(view.sparkBatch.count,7);
+  const t=Math.max(0,Math.min(1,1-life/.45));
+  for(let i=0;i<7;i++){
+   const angle=i/7*Math.PI*2,size=(1-t)*.85;
+   reference.position.set(effect.x+Math.sin(angle)*t*.8,.38+t*.7,effect.z+Math.cos(angle)*t*.8);reference.scale.setScalar(size);reference.rotation.set(i+t*3,t*2,i);reference.updateMatrix();
+   const expected=new Float32Array(reference.matrix.elements),actual=view.sparkBatch.instanceMatrix.array.subarray(i*16,(i+1)*16);
+   for(let k=0;k<16;k++)assert.ok(Math.abs(actual[k]-expected[k])<=1e-6,`life ${life}, spark ${i}, matrix ${k}`);
+  }
+ }
+ state.settings.flash=false;view.updatePresentation(state,view.liveStamp,false);assert.equal(view.sparkBatch.count,0);assert.equal(view.sparkBatch.visible,false);
 });

@@ -99,3 +99,32 @@ test('fixed root membership still checks the current id and mutation validation 
 test('non-string overlay content fails closed while CSS whitespace remains empty',()=>{
  const f=fixture(),overlay=f.nodes.get('overlay');for(const text of [' \t\n','\u00a0\u2000\ufeff']){overlay.textContent=text;assert.equal(f.present(),'扇形提示：蓄勢');}overlay.textContent=null;assert.equal(f.present(),'觀察場上動作');assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');
 });
+
+test('touch mask expansion preserves fractional bounds and aliasing without shrinking safety radius',async()=>{
+ const {readFile}=await import('node:fs/promises'),{runInNewContext}=await import('node:vm');
+ const source=await readFile(new URL('../../../public/games/hollow-crown/warning-cue-ui.js',import.meta.url),'utf8');
+ const context={};runInNewContext(source.slice(source.indexOf('function expandTouchBounds('),source.indexOf('export class WarningCueUI')),context);
+ for(const box of [[.125,100.375,200.625,300.875],[-0,0,-49,49],[-Infinity,Infinity,NaN,Number.MAX_VALUE]])for(const alias of [false,true]){
+  const input=new Float64Array(box),out=alias?input:new Float64Array(4),expected=[box[0]-49,box[1]+49,box[2]-49,box[3]+49];
+  assert.equal(context.expandTouchBounds(input,out),out);assert.deepEqual([...out],expected);
+ }
+});
+
+test('root inventory refreshes auxiliary membership and validation with fixed scratch storage',()=>{
+ const f=fixture(),snapshot=f.ui.rootSnapshot,aux=snapshot.auxiliaries,items=aux.items;
+ const makeScript=()=>({tagName:'SCRIPT',parentElement:f.document.body,ownerDocument:f.document,namespaceURI:'http://www.w3.org/1999/xhtml',id:'',className:'',hidden:false,childElementCount:0,shadowRoot:null,
+  getAttribute(){return null;},hasAttribute(){return false;},getAnimations(){return [];},getClientRects(){return [];},getBoundingClientRect(){return {left:0,right:0,top:0,bottom:0,width:0,height:0};},
+  computed:{...f.nodes.get('world').computed,display:'none',visibility:'visible',contentVisibility:'visible',position:'static',backgroundImage:'none',backgroundColor:'transparent',borderTopWidth:'0px',borderRightWidth:'0px',borderBottomWidth:'0px',borderLeftWidth:'0px',animationName:'none',transitionDuration:'0s',content:'none'}});
+ f.ui.window.getComputedStyle=(element,pseudo)=>pseudo?{...element.computed,display:'inline'}:element.computed;
+ const roots=Array.from({length:4},makeScript);f.document.body.children.push(...roots);
+ for(let i=0;i<20;i++){
+  assert.equal(f.ui.inspectRoots(),snapshot);assert.equal(snapshot.valid,true);assert.equal(aux.items,items);assert.equal(aux.size,4);
+  for(const root of roots)assert.equal(aux.rootAuxHas(root),true);
+ }
+ // A previously accepted root must be rechecked without a mutation callback.
+ roots[0].computed.backgroundImage='url(unknown)';assert.equal(f.ui.inspectRoots().valid,false);assert.equal(aux.size,0);
+ roots[0].computed.backgroundImage='none';assert.equal(f.ui.inspectRoots().valid,true);
+ f.document.body.children.pop();assert.equal(f.ui.inspectRoots().valid,true);assert.equal(aux.size,3);assert.equal(aux.rootAuxHas(roots[3]),false);assert.equal(items[3],null);
+ f.document.body.children.push(roots[3],makeScript());assert.equal(f.ui.inspectRoots().valid,false,'fifth auxiliary exceeds the unchanged root budget');
+ f.document.body.children.splice(-5);assert.equal(f.ui.inspectRoots().valid,true);assert.equal(aux.size,0);assert.ok(items.every(item=>item===null));
+});

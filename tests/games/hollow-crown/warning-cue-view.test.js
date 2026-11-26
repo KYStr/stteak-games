@@ -63,3 +63,24 @@ test('late unknown transparent objects are rechecked when opacity changes in the
  let token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token)?.kind,'windup');object.material.opacity=.5;
  token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token),null);
 });
+
+import {ownTypedNumericFields} from '../../../public/games/hollow-crown/numeric-fields.js';
+test('typed warning opacity uses current public type, range and descriptor regardless of slot order',()=>{
+ for(const keys of [['opacity'],['roughness','opacity']]){
+  const f=fixture(),m=f.record.cue.parts[0].material;m.roughness=.7;ownTypedNumericFields(m,keys);
+  for(const value of [.3,undefined,null,'0.3',NaN,Infinity,.05,1.1]){m.opacity=value;const token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token)?.kind??null,value===.3?'windup':null,String(value));}
+  Object.defineProperty(m,'opacity',{value:undefined,configurable:true});const token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token),null);
+ }
+});
+test('typed late transparent blocker rejects invalid current opacity before skipping zero',()=>{
+ for(const keys of [['opacity'],['roughness','opacity']]){
+  const f=fixture(),m=new T.MeshBasicMaterial({transparent:true,opacity:0}),back=new T.Mesh(new T.BoxGeometry(),m);m.roughness=0;ownTypedNumericFields(m,keys);back.renderOrder=30;f.view.scene.add(back);f.view.scene.updateMatrixWorld(true);
+  for(const value of [0,.3,undefined,null,'0',NaN,Infinity,.05,1.1]){m.opacity=value;const token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token)?.kind??null,value===0?'windup':null,String(value));}
+  Object.defineProperty(m,'opacity',{value:null,configurable:true});const token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token),null);
+ }
+});
+
+test('separated typed health back validates opacity before geometry acceptance',()=>{
+ const f=fixture(),material=new T.MeshBasicMaterial({transparent:true,opacity:.3}),back=new T.Mesh(new T.BoxGeometry(.5,.01,.5),material);material.roughness=0;ownTypedNumericFields(material,['roughness','opacity']);back.renderOrder=30;back.position.x=.51;f.view.scene.add(back);f.view.scene.updateMatrixWorld(true);
+ for(const value of [.3,0,undefined,null,'0.3',NaN,Infinity,.05,1.1]){material.opacity=value;const token=f.view.begin(f.record,true);f.submit();assert.equal(f.view.finish(token,[back])?.kind??null,value===.3||value===0?'windup':null,String(value));}
+});

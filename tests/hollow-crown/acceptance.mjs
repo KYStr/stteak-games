@@ -1,3 +1,5 @@
+import {capturePage} from './capture-page.mjs';
+import {observeBossPhases,stopBossObservation} from './boss-phase-observer.mjs';
 import assert from 'node:assert/strict';
 import {sampleMotion,emulateMotion,waitForMotionMedia} from './motion-observations.mjs';
 import {writeFile} from 'node:fs/promises';
@@ -11,7 +13,7 @@ async function collect(name,fn){try{await fn();gates.push({name,passed:true});}c
 const check=(label)=>{checks.push(label);console.log('PASS '+label);};
 const snapshot=()=>page.evaluate(()=>({...hollowCrownDiagnostics.snapshot(),hidden:document.hidden}));
 const wait=(fn,timeout=20000)=>page.waitForFunction(fn,null,{timeout});
-const shot=async name=>page.screenshot({path:artifact(name+'.png')});
+const shot=async name=>capturePage(page,{path:artifact(name+'.png')});
 const sleep=ms=>page.waitForTimeout(ms);
 async function activeWait(label,predicate,{activeLimit=180,wallLimit=900000}={}){
  const start=performance.now(),initial=(await snapshot()).run?.time||0;let lastActive=initial,lastProgress=start,state;
@@ -63,15 +65,28 @@ try{
   await page.evaluate(()=>{window.activeRaf={raw:[],windows:[],last:performance.now(),active:false,raf:0};function sample(t){const p=activeRaf;if(!p.active)return;if(document.body.dataset.menu==='false')p.raw.push(t-p.last);p.last=t;p.raf=requestAnimationFrame(sample);}window.startRafSampling=()=>{activeRaf.active=true;activeRaf.last=performance.now();activeRaf.raf=requestAnimationFrame(sample);};window.stopRafSampling=()=>{activeRaf.active=false;cancelAnimationFrame(activeRaf.raf);};});
   await page.keyboard.press('Escape');await page.click('[data-action="leave-confirm"]');await page.click('[data-action="confirm"]');await sleep(1000);
   await installPilot(page);await page.evaluate(()=>acceptancePilot.stop()); // Same controller factory installed and stopped at both retention endpoints.
+  await page.evaluate(observeBossPhases);await page.evaluate(stopBossObservation); // Compile and release observation at both retention endpoints.
   const before=await memory(),beforeSameScene=await page.evaluate(()=>hollowCrownDiagnostics.metrics());report.beforeInventory=await inventory();await writeFile(artifact('retention-before-inventory.json'),JSON.stringify(report.beforeInventory,null,2));await heapSnapshot('retention-before');await page.click('[data-action="continue"]');await page.evaluate(()=>startRafSampling());
-  const soakStart=performance.now(),performanceWindows=[];await installPilot(page);
-  let lastLog=performance.now(),lastActive=0,lastProgress=performance.now();const bossCaptures=new Set();report.bossCaptures=[];
+  const soakStart=performance.now(),performanceWindows=report.performanceWindows=[];
+  await page.evaluate(observeBossPhases);await installPilot(page);
+  let lastLog=performance.now(),lastActive=0,lastProgress=performance.now();const bossCaptures=new Set();report.bossCaptures=[];report.bossScreenshots=[];
   while(performance.now()-soakStart<3600000){
-    await sleep(1000);performanceWindows.push(await page.evaluate(()=>hollowCrownDiagnostics.metrics()));s=await snapshot();if(s.run.time>lastActive){lastActive=s.run.time;lastProgress=performance.now();}if(!s.paused&&!s.hidden&&performance.now()-lastProgress>60000)throw Error('Full expedition stalled/incomplete '+JSON.stringify({active:lastActive,wallMs:performance.now()-soakStart,hp:s.run.player.hp}));for(const boss of s.run.enemies.filter(e=>e.hp>0&&['regent','arbiter'].includes(e.type))){const key=boss.type+'-phase-'+boss.phase;if(!bossCaptures.has(key)){bossCaptures.add(key);report.bossCaptures.push({key,at:s.run.time});for(const width of [1280,1920]){await page.setViewportSize({width,height:width*9/16});await shot(key+'-'+width);}await page.setViewportSize({width:1280,height:720});}}
+    await sleep(1000);performanceWindows.push(await page.evaluate(()=>hollowCrownDiagnostics.metrics()));s=await snapshot();if(s.run.time>lastActive){lastActive=s.run.time;lastProgress=performance.now();}if(!s.paused&&!s.hidden&&performance.now()-lastProgress>60000)throw Error('Full expedition stalled/incomplete '+JSON.stringify({active:lastActive,wallMs:performance.now()-soakStart,hp:s.run.player.hp}));const boundary=await page.evaluate(()=>window.bossPhaseObservation.pending);
+    if(boundary){
+      report.bossObserved=await page.evaluate(()=>window.bossPhaseObservation.observed);
+      try{
+        const pausedSnapshot=await snapshot();assert.equal(pausedSnapshot.paused,true,'phase observer pauses actual game before transfer');
+        assert.equal(pausedSnapshot.overlay,'pause');
+        const files=[];for(const width of [1280,1920]){await page.setViewportSize({width,height:width*9/16});await shot(boundary.key+'-'+width);const path=boundary.key+'-'+width+'.png';files.push(path);report.bossScreenshots.push({key:boundary.key,width,path});}
+        bossCaptures.add(boundary.key);report.bossCaptures.push({...boundary,files});
+      }catch(error){(report.bossCaptureErrors||=[]).push({key:boundary.key,error:error.stack});}
+      finally{await page.setViewportSize({width:1280,height:720});await page.click('[data-action="resume"]');await page.evaluate(()=>{bossPhaseObservation.pending=null;});await installPilot(page);}
+    }
     if(performance.now()-lastLog>15000){console.log(`PLAY room=${s.run.roomIndex+1} phase=${s.run.phase} hp=${s.run.player.hp.toFixed(0)} time=${s.run.time.toFixed(0)}`);lastLog=performance.now();}
     if(s.run.phase==='result')break;
   }
-  s=await snapshot();assert.equal(s.run.result?.won,true,'Twin Crown keyboard pilot must win');assert.match(await page.locator('.results').innerText(),/12 \/ 12/);assert.equal(s.run.roomHistory.length,14);assert.equal(bossCaptures.size,4,'both phases of both crowns captured');assert.equal(s.profile.wins,1);assert.ok(s.profile.skins.includes('cinder'));await shot('twin-crown-victory');
+  report.bossObservation=await page.evaluate(stopBossObservation);
+  s=await snapshot();assert.equal(s.run.result?.won,true,'Twin Crown keyboard pilot must win');assert.match(await page.locator('.results').innerText(),/12 \/ 12/);assert.equal(s.run.roomHistory.length,14);assert.equal(s.profile.wins,1);assert.ok(s.profile.skins.includes('cinder'));await shot('twin-crown-victory');
   report.functionalPilot={limitation:"Reads exact threat countdowns; functional smoke only, no build/depth credit",time:s.run.time,kills:s.run.stats.kills,hits:s.run.stats.hits,rooms:s.run.roomHistory};check('full twelve-room / two-boss expedition wins through keyboard input and settles once');
   await page.evaluate(()=>acceptancePilot.stop());await page.click('[data-action="replay"]');assert.equal((await snapshot()).run.seed,seedNumber);assert.notEqual((await snapshot()).runId,runId);
   // Continue live combat for at least three wall-clock minutes including the completed run.
@@ -105,6 +120,7 @@ try{
   };
 
   await collect('retention',validateRetention);
+  await collect('campaign boss phase screenshots',async()=>{assert.equal(report.bossObserved?.length,4,'both phases of both crowns observed');assert.equal(bossCaptures.size,4,'both phases of both crowns written at both widths');assert.deepEqual(report.bossCaptureErrors||[],[]);});
   console.log('RETENTION '+JSON.stringify({growth:report.retention.growth,beforeGeometries:beforeSameScene.render.geometries,afterGeometries:afterSameScene.render.geometries,listeners:retained.jsEventListeners,pendingRaf:report.restartAudit.pendingRaf}));
   await collect('responsive dialogs and graphics recovery',async()=>{
   await page.click('[data-action="continue"]');
@@ -136,4 +152,4 @@ try{
   assert.deepEqual(errors,[]);assert.deepEqual(requests,[]);check('zero uncaught errors, console errors or failed HTTP requests');
   report.passed=gates.every(g=>g.passed);assert.ok(report.passed,'Collected release gates failed; see gates');
 }catch(e){report.passed=false;report.failure=e.stack;report.snapshot=page?await snapshot().catch(()=>null):null;report.metrics=page?await page.evaluate(()=>hollowCrownDiagnostics.metrics()).catch(()=>null):null;console.error(e);if(page)await shot('failure').catch(()=>{});process.exitCode=1;
-}finally{report.gates=gates;report.checks=checks;report.errors=errors;report.failedRequests=requests;await writeFile(artifact(report.passed?'acceptance.json':`failure-${Date.now()}.json`),JSON.stringify(report,null,2)+'\n');await runner?.cleanup();}
+}finally{if(page&&!page.isClosed()){report.bossObservation=await page.evaluate(stopBossObservation).catch(()=>null)||report.bossObservation;await page.evaluate(()=>window.acceptancePilot?.stop()).catch(()=>{});report.finalSnapshot=await snapshot().catch(()=>null);report.finalMetrics=await page.evaluate(()=>hollowCrownDiagnostics.metrics()).catch(()=>null);}report.gates=gates;report.checks=checks;report.errors=errors;report.failedRequests=requests;await writeFile(artifact(report.passed?'acceptance.json':`failure-${Date.now()}.json`),JSON.stringify(report,null,2)+'\n');await runner?.cleanup();}

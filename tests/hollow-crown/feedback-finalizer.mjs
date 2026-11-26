@@ -1,3 +1,4 @@
+import {capturePage} from './capture-page.mjs';
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 
@@ -10,7 +11,7 @@ export async function finishFeedback(report,{error,page,artifact,cleanup}){
   }catch(e){
     report.passed=false;report.failure=e.stack;process.exitCode=1;
     report.snapshot=await page?.evaluate(()=>hollowCrownDiagnostics.snapshot()).catch(()=>null);
-    await page?.screenshot({path:artifact('feedback-failure.png')}).catch(()=>{});
+    await (page?capturePage(page,{path:artifact('feedback-failure.png')}):Promise.resolve()).catch(()=>{});
     console.error(e);
   }finally{
     try{await writeFile(artifact('feedback.json'),JSON.stringify(report,null,2));}

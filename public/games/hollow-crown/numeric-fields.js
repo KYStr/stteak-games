@@ -11,7 +11,7 @@ const owners=new WeakMap();
 // Install once at owner creation/restore. Enumerable scalar properties remain
 // the snapshot/save boundary; frame kernels use the same backing slots directly.
 export function ownTypedNumericFields(object,keys){
-  const existing=owners.get(object);if(existing)return existing;
+  const existing=owners.get(object);if(existing)return existing.values;
   const values=new Float64Array(keys.length),words=new Uint16Array(values.buffer),other=new Array(keys.length),numeric=new Uint8Array(keys.length);
   for(let i=0;i<keys.length;i++){
     const key=keys[i];if(!Object.hasOwn(object,key))continue;
@@ -28,6 +28,11 @@ export function ownTypedNumericFields(object,keys){
       set:function numericFieldSet(value){if(typeof value==='number'){values[i]=value;part0=words[word];part1=words[word+1];part2=words[word+2];part3=words[word+3];cached=value;other[i]=undefined;numeric[i]=1;}else{other[i]=value;cached=undefined;numeric[i]=0;}}
     });
   }
-  owners.set(object,values);return values;
+  owners.set(object,{values,numeric,words});return values;
 }
-export function numericStorage(object){return owners.get(object);}
+export function numericStorage(object){return owners.get(object)?.values;}
+export function numericWords(object){return owners.get(object)?.words;}
+// Source-owned nullable fields can inspect their current installed setter state
+// without materializing a fractional public scalar. This is not a validator for
+// external objects or replacement descriptors; visibility guards read public fields.
+export function numericTypeStorage(object){return owners.get(object)?.numeric;}
