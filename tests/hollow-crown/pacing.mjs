@@ -1,23 +1,25 @@
+import {durableReport} from './durable-report.mjs';
 // Live visible-cue evidence; fixed-seed 18-case rules matrix is run separately by check:release.
 import assert from 'node:assert/strict';import {writeFile} from 'node:fs/promises';
 import {url,artifact,harness} from './test-config.mjs';import {freshProfile} from '../../public/games/hollow-crown/storage.js';import {installVisiblePilot} from './visible-pilot.mjs';
-const runner=await harness(),report={reactionMs:200,humanPlay:false,cases:[],errors:[],controller:'Visible shapes/current positions only; no countdowns, future moves or mutation. Keyboard and DOM menus.'};
+let runner;const report={reactionMs:200,humanPlay:false,cases:[],errors:[],controller:'Visible shapes/current positions only; no countdowns, future moves or mutation. Keyboard and DOM menus.'};
+const persist=durableReport(report,'pacing.json');
 const limit=Number(process.env.HOLLOW_PACING_CASE_MS||3600000);
 const targeted=process.env.HOLLOW_PACING_SCENARIO==='standard-burn';report.scope=targeted?'targeted standard burn completion':'full release gameplay';
 const scenarios=targeted?[72,4837,271828].map(seed=>({seed,difficulty:'standard',strategy:'burn',mode:'competent'})):process.env.HOLLOW_PACING_QUICK?[{seed:72,difficulty:'pilgrim',strategy:'mobility',mode:'competent'}]:[
- ...['mobility','counter','burn'].map(strategy=>({seed:72,difficulty:'pilgrim',strategy,mode:'competent'})),
+ ...[72,4837,271828].flatMap(seed=>['mobility','counter','burn'].map(strategy=>({seed,difficulty:'pilgrim',strategy,mode:'competent'}))),
  ...[72,4837,271828].map(seed=>({seed,difficulty:'standard',strategy:'burn',mode:'competent'})),
  {seed:72,difficulty:'standard',strategy:'mobility',mode:'idle'},
  ...[72,4837].map(seed=>({seed,difficulty:'standard',strategy:'mobility',mode:'random'}))];
 try{
- const page=await runner.browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});
+ runner=await harness();const page=await runner.browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});
  for(const scenario of scenarios){
   const caseId=[scenario.difficulty,scenario.strategy,scenario.mode,scenario.seed].join('-'),screenshots=[];
   await page.goto(url);await page.waitForFunction(()=>window.hollowCrownDiagnostics);const p=freshProfile();p.tutorialDone=true;p.unlocked.push('kindling');await page.evaluate(p=>{localStorage.clear();localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p));},p);await page.reload();await page.waitForFunction(()=>window.hollowCrownDiagnostics);
   await page.click('[data-action="progress"]');await page.locator('[data-config="seed"]').fill(String(scenario.seed));await page.locator('[data-config="seed"]').dispatchEvent('change');await page.keyboard.press('Escape');await page.locator('[data-config="difficulty"]').selectOption(scenario.difficulty);await page.locator('[data-config="startTalent"]').selectOption({mobility:'fleet-ash',counter:'wide-oath',burn:'kindling'}[scenario.strategy]);await page.click('[data-action="begin"]');await installVisiblePilot(page,scenario.strategy,scenario.mode);
   const started=performance.now();let lastLog=started,lastProgress=started,lastActive=0,stalled=false;const captured=new Set();
   while(performance.now()-started<limit){await page.waitForTimeout(1000);const state=await page.evaluate(()=>({...hollowCrownDiagnostics.snapshot(),hidden:document.hidden})),s=state.run;if(s.time>lastActive){lastActive=s.time;lastProgress=performance.now();}if(!state.paused&&!state.hidden&&performance.now()-lastProgress>=60000){stalled=true;break;}const mechanic=s.objective?.kind;if(mechanic&&mechanic!=='clear'&&!captured.has(mechanic)){captured.add(mechanic);const path=artifact(`live-${caseId}-${mechanic}.png`);screenshots.push(path);await page.screenshot({path});}if(performance.now()-lastLog>30000){console.log(`LIVE ${scenario.strategy}/${scenario.mode} stage=${s.roomIndex+1} active=${s.time.toFixed(1)} hp=${s.player.hp.toFixed(0)}`);lastLog=performance.now();}if(s.phase==='result')break;}
-  const result=await page.evaluate(()=>{const metrics=visiblePilot.stop();const s=hollowCrownDiagnostics.snapshot().run;return{seconds:s.time,rooms:s.roomHistory,stats:s.stats,talents:s.talents,complete:s.phase==='result',outcome:s.result?.won?'win':s.result?'loss':'incomplete',metrics};});const resultPath=artifact(`live-${caseId}-result.png`);screenshots.push(resultPath);report.cases.push({...scenario,...result,wallMs:performance.now()-started,stalled,screenshots,resultPath});await page.screenshot({path:resultPath});await writeFile(artifact('pacing-progress.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({scenario,outcome:result.outcome,seconds:result.seconds,rooms:result.rooms.length}));
+  const result=await page.evaluate(()=>{const metrics=visiblePilot.stop();const s=hollowCrownDiagnostics.snapshot().run;return{seconds:s.time,rooms:s.roomHistory,stats:s.stats,talents:s.talents,complete:s.phase==='result',outcome:s.result?.won?'win':s.result?'loss':'incomplete',metrics};});const resultPath=artifact(`live-${caseId}-result.png`);screenshots.push(resultPath);report.cases.push({...scenario,...result,wallMs:performance.now()-started,stalled,screenshots,resultPath});persist();await page.screenshot({path:resultPath});await writeFile(artifact('pacing-progress.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({scenario,outcome:result.outcome,seconds:result.seconds,rooms:result.rooms.length}));
  }
  report.complete=report.cases.every(c=>c.complete);const competent=report.cases.filter(c=>c.mode==='competent');report.threeBuildWins=['mobility','counter','burn'].every(s=>competent.some(c=>c.difficulty==='pilgrim'&&c.strategy===s&&c.outcome==='win'));
  const first=competent.find(c=>c.outcome==='win');report.firstSuccessfulSeconds=first?.seconds;report.depth=first?.seconds>=600&&first.metrics.introductions.length>=4&&first.rooms.length===14;
@@ -27,8 +29,8 @@ try{
  report.byDifficulty=Object.fromEntries(['pilgrim','standard'].map(d=>[d,Array.from({length:14},(_,i)=>{const cases=competent.filter(c=>c.difficulty===d),entrants=cases.filter(c=>c.metrics.stages.some(s=>s.index===i)).length,losses=cases.filter(c=>c.outcome==='loss'&&c.rooms.length===i).length;return{stage:i+1,entrants,losses,denominator:entrants,rate:entrants?losses/entrants:0};})]));
  report.smooth=Object.values(report.byDifficulty).every(stages=>stages.every((c,i,a)=>i===0||c.rate-a[i-1].rate<=.4));
  report.uniqueResults=new Set(report.cases.map(c=>c.resultPath)).size===scenarios.length;
- report.passed=report.smooth&&report.uniqueResults&&report.complete&&report.standardWin&&report.distinctEffects&&report.threeBuildWins&&report.depth&&report.progressing&&report.randomUnderperforms&&report.idleLoses&&!report.errors.length;
+ report.incomplete=false;report.passed=report.smooth&&report.uniqueResults&&report.complete&&report.standardWin&&report.distinctEffects&&report.threeBuildWins&&report.depth&&report.progressing&&report.randomUnderperforms&&report.idleLoses&&!report.errors.length;
  if(targeted)report.passed=report.complete&&report.smooth&&report.uniqueResults&&report.standardWin&&!report.errors.length;
  if(process.env.HOLLOW_PACING_QUICK){report.developmentOnly=true;report.passed=false;}
  assert.ok(report.passed,'Release pacing/build/baseline gates failed; all outcomes retained');
-}catch(e){report.failure=e.stack;process.exitCode=1;console.error(e);}finally{await writeFile(artifact('pacing.json'),JSON.stringify(report,null,2));await runner.cleanup();}
+}catch(e){report.failure=e.stack;process.exitCode=1;console.error(e);}finally{await writeFile(artifact('pacing.json'),JSON.stringify(report,null,2));await runner?.cleanup();}

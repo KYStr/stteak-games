@@ -21,3 +21,12 @@ export async function emulateMotion(page,reducedMotion,samples){
   await sampleMotion(page,samples,'after emulate '+reducedMotion);
   return waitForMotionMedia(page,reducedMotion==='reduce',samples,'after emulate '+reducedMotion);
 }
+
+// Navigate first so every storage observation belongs to the game origin.
+// Media delivery remains independently bounded before renderer readiness.
+export async function bootMotionPage(page,url,samples,stage,ready){
+  await page.goto(url);
+  await emulateMotion(page,'reduce',samples);
+  await waitForMotionMedia(page,true,samples,stage+' navigation');
+  await ready();
+}

@@ -1,4 +1,4 @@
-import {writePerformanceNow} from './performance-clock.js';
+import {writePerformanceStart,writeRenderElapsed} from './performance-clock.js';
 import {prepareCameraShake} from './camera-shake.js';
 import {advanceActorMixer} from './animation-clock.js';
 import {ownNumericFields,ownTypedNumericFields,numericStorage,numericTypeStorage} from './numeric-fields.js';
@@ -509,7 +509,7 @@ export class SceneView {
     if(state===undefined)state=EMPTY_SETTINGS;if(dt===undefined)dt=1/60; // 第三參數只控制普通提示，不改step或輸入。
     this.warningCue.invalidate(); // 每幀立即丟棄前次receipt，不能跨幀追認。
     if(this.disposed||this.contextLost)return null;
-    const work=this.motionWork;writePerformanceNow(work,5);
+    const work=this.motionWork;writePerformanceStart(work,5);
     this.readRenderDelta(dt);
     return this.renderFrame(state,cueEnabled);
   }
@@ -553,7 +553,7 @@ export class SceneView {
   readRenderDelta(dt){if(this.frameClock&&dt===this.frameClock)this.motionWork[3]=dt[8];else this.motionWork[3]=finite(dt,1/60);}
   advanceMotionClock(){const work=this.motionWork;work[4]=work[3]<=0?0:work[3]>.1?.1:work[3];this.motionClock[0]+=work[4];}
 
-  recordRenderTiming(){const work=this.motionWork;writePerformanceNow(work,6,5);this.frames.pushFrom(work,3,1000);this.renderTimes.pushWords(this.motionWords,6);this.frameCount++;}
+  recordRenderTiming(){const work=this.motionWork;writeRenderElapsed(work,this.renderTimes,this.motionWords);this.frames.pushFrom(work,3,1000);this.frameCount++;}
 
   recordFrame(ms,index){if(index===undefined)index=-1;if(this.budget.record(ms,index))this.resize();}
   resize(){ // 只去除重複畫布尺寸提交，不改原清cue或投影。

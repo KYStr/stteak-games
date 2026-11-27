@@ -31,6 +31,8 @@ test('HUD caches primitive display values and refreshes instructions after objec
  const changed=writes.length;context.updateHud();assert.equal(writes.length,changed);
  run.player.hp-=.25;context.updateHud();assert.equal(writes.filter(w=>w.id==='hp-text').length,1,'unchanged rounded HP text is reused');
  run.player.hp-=1;context.updateHud();assert.equal(writes.filter(w=>w.id==='hp-text').length,2);
+ run.player.maxHp=150;run.player.hp=130.25;context.updateHud();assert.equal(writes.filter(w=>w.id==='hp-text').at(-1).value,'131 / 150');const maxWrites=writes.length;context.updateHud();assert.equal(writes.length,maxWrites);
+ run.player.hp=130.1;context.updateHud();assert.equal(writes.length,maxWrites,'same displayed non-120 HP uses its prepared table');run.player.maxHp=120;run.player.hp=119;context.updateHud();assert.equal(writes.filter(w=>w.id==='hp-text').at(-1).value,'119 / 120');
  run.time=1.1;context.updateHud();assert.equal(writes.filter(w=>w.id==='room-status').length,2);
  const objective=run.objective,values=numericStorage(objective);Object.defineProperty(objective,'completed',{get(){throw Error('HUD crossed numeric objective getter');}});
  objective.targets.push({},{});values[0]=1;context.updateHud();assert.ok(writes.at(-1).value.includes('1/2'));const afterCount=instructions;context.updateHud();assert.equal(instructions,afterCount);

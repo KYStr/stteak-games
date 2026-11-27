@@ -1,3 +1,4 @@
+import {observeSmallHud} from './small-hud-observer.mjs';
 import {capturePage} from './capture-page.mjs';
 import {pointerEmulation} from './pointer-emulation.mjs';
 import {observeLoadout} from './loadout-observations.mjs';
@@ -67,6 +68,7 @@ try{
       const touchTargets=touchVisible?['#move-stick','#aim-stick','#guard','#attack','#evade'].map(selector=>({selector,...bounds(document.querySelector(selector))})):[];
       return {labels,before,original,panels,overlaps,touchTargets,touchHidden:touch.hidden,coarse:matchMedia('(pointer: coarse)').matches,fine:matchMedia('(pointer: fine)').matches,maxTouchPoints:navigator.maxTouchPoints};
     });
+    const smallHud=await page.evaluate(observeSmallHud);(report.smallHud||=[]).push({input:'touch',kind:'boss',...smallHud});await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));assert.deepEqual(smallHud.footerOverlaps,[],'boss footer clears visible action small labels');for(const label of smallHud.labels)if(label.visible)assert.ok(label.ratios.every(r=>r>=4.5),label.selector+' boss contrast >=4.5');
     report.hudLayouts.push({viewport,...measurements}); // Preserve failing viewport measurements too.
     assert.deepEqual(measurements.before,measurements.original,'backdrop leaves HUD rectangles unchanged');
     for(const panel of measurements.panels){assert.ok(panel.left>=0&&panel.right<=viewport.width+.5&&panel.top>=0&&panel.bottom<=viewport.height+.5,`${panel.selector} stays in ${viewport.width}×${viewport.height}`);}
@@ -112,7 +114,7 @@ try{
   report.mouseContextPointerAfter=await mouse.evaluate(pointer);
   await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));
   try{
-    for(const [input,target] of [['touch',page],['mouse',mouse]])for(const [kind,state] of [['full',fixture],['tutorial',startTutorial()]]){
+    for(const [input,target] of [['touch',page],['mouse',mouse]])for(const [kind,state] of [['full',fixture],['tutorial',startTutorial()],['combat',createRun({seed:72})]]){
       const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'loadout-'+kind,credited:{rooms:0,parries:0,flawless:0}};
       await target.goto(url);
       for(const viewport of [{width:1280,height:720},{width:1920,height:1080},{width:390,height:844},{width:800,height:450}]){
@@ -121,6 +123,14 @@ try{
         await target.reload();await target.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render.frameSamples>=3);await target.locator('[data-action="continue"]')[input==='touch'?'tap':'click']();
         await target.waitForFunction(()=>{const s=hollowCrownDiagnostics.snapshot();return !s.overlay&&(s.run?.phase==='combat'||s.run?.phase==='tutorial');});
         await target.waitForFunction(()=>document.querySelectorAll('#loadout .chip').length>0);
+        const smallHud=await target.evaluate(observeSmallHud);(report.smallHud||=[]).push({input,kind,...smallHud});
+        await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));
+        assert.deepEqual(smallHud.footerOverlaps,[],'footer clears visible action small labels');
+        for(const label of smallHud.labels)if(label.visible){
+          assert.ok(label.box.left>=0&&label.box.right<=viewport.width+.5&&label.box.top>=0&&label.box.bottom<=viewport.height+.5,label.selector+' inside viewport');
+          assert.ok(label.ratios.every(r=>r>=4.5),label.selector+' contrast including ancestor opacity >=4.5');
+          if(label.nubOverlap)assert.ok(label.background[3]===1&&label.badgeAboveNub,label.selector+' opaque badge paints above nub');
+        }
         const measurement=await target.evaluate(observeLoadout);report.loadoutLayouts.push({input,kind,...measurement});
         await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));
         assert.equal(measurement.touchHidden,input==='mouse','control root follows the last real pointer input');
@@ -141,7 +151,7 @@ try{
   for(const input of ['mouse','touch']){
     if(input==='touch')await page.keyboard.press('Escape');
     await page.locator('.primary[data-action="resume"]')[input==='touch'?'tap':'click']();
-    const state=await page.evaluate(observeLoadout);report.modalitySwitches.push({input,touchHidden:state.touchHidden,targets:state.controls.length,pointer:state.pointer});
+    const state=await page.evaluate(observeLoadout);const smallHud=await page.evaluate(observeSmallHud);report.modalitySwitches.push({input,touchHidden:state.touchHidden,targets:state.controls.length,pointer:state.pointer,smallHud});await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));assert.deepEqual(smallHud.footerOverlaps,[],'switched modality footer clears actions');for(const label of smallHud.labels)if(label.visible)assert.ok(label.ratios.every(r=>r>=4.5),'switched modality small label contrast');
     assert.equal(state.touchHidden,input==='mouse','same-page controls follow last real pointer');
     assert.equal(state.controls.length,input==='mouse'?0:5,'same-page target visibility follows last real pointer');
   }

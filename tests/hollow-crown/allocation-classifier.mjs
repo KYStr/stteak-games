@@ -17,3 +17,11 @@ for(const name of ['copyNumberWords','sameNumberWords','numericWords','pushWords
 for(const name of ['hudObjectiveCountsChanged','hudEnemyAlive','hudCharging','hudChargeReady','hudLowEnergy','expandTouchBounds'])additionalHot.add(name);
 
 for(const name of ['hudTimeChanged','hudRememberTime','rootAuxClear','rootAuxHas','rootAuxAdd'])additionalHot.add(name);
+
+for(const name of ['advanceWaveArrival','writePerformanceStart','writeUpdateElapsed','writeRenderElapsed','prepareHpLabels','invalidateEntry'])additionalHot.add(name);
+
+// Every new numeric kernel remains inside inclusive application coverage.
+for(const name of ['writeUpdateDelta','writeRenderDelta','writeTimingSample','prepareShapeDistance','typedCircleHits','typedRingHits'])additionalHot.add(name);
+for(const name of ['hudHpIndex','toastExpired'])additionalHot.add(name);
+
+for(const name of ['prepareConeAngle','prepareConeTrig','prepareConeArc','prepareConeRadius'])additionalHot.add(name);

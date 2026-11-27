@@ -11,6 +11,13 @@ test('inclusive fixture covers extracted first-party hot leaves once and preserv
 });
 
 test('clock and extracted action/spark kernels remain covered without native exemptions',()=>{
- for(const name of ['hudTimeChanged','hudRememberTime','rootAuxClear','rootAuxHas','rootAuxAdd','hudObjectiveCountsChanged','hudEnemyAlive','hudCharging','hudChargeReady','hudLowEnergy','expandTouchBounds','prepareSubstep','copyNativeBounds','copyNumberWords','sameNumberWords','numericWords','pushWords'])assert.equal(isAdditionalHot({leafOwner:'application',category:'other',stack:[{function:name}]}),true,name);
+ for(const name of ['prepareConeAngle','prepareConeTrig','prepareConeArc','prepareConeRadius','writeUpdateDelta','writeRenderDelta','writeTimingSample','prepareShapeDistance','typedCircleHits','typedRingHits','hudHpIndex','toastExpired','writePerformanceStart','writeUpdateElapsed','writeRenderElapsed','prepareHpLabels','invalidateEntry','hudTimeChanged','hudRememberTime','rootAuxClear','rootAuxHas','rootAuxAdd','hudObjectiveCountsChanged','hudEnemyAlive','hudCharging','hudChargeReady','hudLowEnergy','expandTouchBounds','prepareSubstep','copyNativeBounds','copyNumberWords','sameNumberWords','numericWords','pushWords'])assert.equal(isAdditionalHot({leafOwner:'application',category:'other',stack:[{function:name}]}),true,name);
  for(const name of ['writePerformanceNow','actorAction','readSparkAge','writeSparkPose','readBounds','tickFrame','recordUpdateTiming','recordRenderTiming','typedLineHits','typedConeHits','hudHpChanged','hudEnergyChanged','ageEffects','compact','hudHpLabel','hudEnergyLabel','hudPlayerMeter','hudChargeMeter','hudBossMeter','mixerScalar'])assert.equal(isAdditionalHot({leafOwner:'application',category:'other',stack:[{function:name}]}),true,name);
+});
+
+test('wave arrival non-event application leaf contributes all 16384 bytes',()=>{
+ const leaf={bytes:16384,leafOwner:'application',category:'other',stack:[{function:'advanceWaveArrival'}]};
+ const result=inclusiveWindow({mode:'countdown',frames:60,applicationHotLoopBytes:0,allocationStacks:[leaf]});
+ assert.equal(result.additionalHotBytes,16384);assert.equal(result.totalHotBytes,16384);
+ assert.equal(isAdditionalHot({...leaf,category:'event/transition'}),false);
 });

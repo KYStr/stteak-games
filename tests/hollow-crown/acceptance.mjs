@@ -1,3 +1,5 @@
+import {leaveConfirm} from './leave-confirm.mjs';
+import {durableReport,resumePrimary} from './durable-report.mjs';
 import {capturePage} from './capture-page.mjs';
 import {observeBossPhases,stopBossObservation} from './boss-phase-observer.mjs';
 import assert from 'node:assert/strict';
@@ -8,9 +10,10 @@ import {installPilot} from './browser-pilot.js';
 import {url,artifact,harness} from './test-config.mjs';
 const KEY='stteak.hollow-crown.v1';
 let runner,browser,page,cdp;const errors=[],requests=[],checks=[],report={};
+const persist=durableReport(report,'acceptance.json');
 const gates=[];
-async function collect(name,fn){try{await fn();gates.push({name,passed:true});}catch(error){gates.push({name,passed:false,error:error.stack});console.error('FAIL '+name+': '+error.message);}}
-const check=(label)=>{checks.push(label);console.log('PASS '+label);};
+async function collect(name,fn){try{await fn();gates.push({name,passed:true});}catch(error){gates.push({name,passed:false,error:error.stack});console.error('FAIL '+name+': '+error.message);}finally{report.gates=gates;persist();}}
+const check=(label)=>{checks.push(label);report.checks=checks;persist();console.log('PASS '+label);};
 const snapshot=()=>page.evaluate(()=>({...hollowCrownDiagnostics.snapshot(),hidden:document.hidden}));
 const wait=(fn,timeout=20000)=>page.waitForFunction(fn,null,{timeout});
 const shot=async name=>capturePage(page,{path:artifact(name+'.png')});
@@ -59,11 +62,11 @@ try{
   await page.click('[data-action="begin"]');await page.keyboard.down('KeyD');await sleep(600);await page.keyboard.up('KeyD');s=await snapshot();assert.ok(s.run.player.x>1);
   const runId=s.runId,seedNumber=s.run.seed;await page.keyboard.press('j');await wait(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.snapshot().run.stats.attacks>0);
   await page.evaluate(()=>window.dispatchEvent(new Event('blur')));await wait(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.snapshot().paused);const pausedTime=(await snapshot()).run.time;await sleep(300);assert.equal((await snapshot()).run.time,pausedTime);await wait(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.metrics().audio.context==='suspended');
-  await page.click('[data-action="settings"]');await page.keyboard.press('Escape');assert.equal((await snapshot()).overlay,'pause');await page.click('[data-action="resume"]');await wait(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.metrics().audio.context==='running');
+  await page.click('[data-action="settings"]');await page.keyboard.press('Escape');assert.equal((await snapshot()).overlay,'pause');await resumePrimary(page);await wait(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.metrics().audio.context==='running');
   await boot();await page.click('[data-action="continue"]');s=await snapshot();assert.equal(s.runId,runId);assert.equal(s.run.seed,seedNumber);assert.ok(Math.abs(s.run.player.x)<.01);assert.equal(s.profile.settings.music,.2);
   await wait(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.metrics().audio.context==='running');check('real movement and attacks, blur pause, suspended audio resume, reload and room-entry restore');
   await page.evaluate(()=>{window.activeRaf={raw:[],windows:[],last:performance.now(),active:false,raf:0};function sample(t){const p=activeRaf;if(!p.active)return;if(document.body.dataset.menu==='false')p.raw.push(t-p.last);p.last=t;p.raf=requestAnimationFrame(sample);}window.startRafSampling=()=>{activeRaf.active=true;activeRaf.last=performance.now();activeRaf.raf=requestAnimationFrame(sample);};window.stopRafSampling=()=>{activeRaf.active=false;cancelAnimationFrame(activeRaf.raf);};});
-  await page.keyboard.press('Escape');await page.click('[data-action="leave-confirm"]');await page.click('[data-action="confirm"]');await sleep(1000);
+  await page.keyboard.press('Escape');await page.click('[data-action="leave-confirm"]');await leaveConfirm(page,{persist,report,errors});await sleep(1000);
   await installPilot(page);await page.evaluate(()=>acceptancePilot.stop()); // Same controller factory installed and stopped at both retention endpoints.
   await page.evaluate(observeBossPhases);await page.evaluate(stopBossObservation); // Compile and release observation at both retention endpoints.
   const before=await memory(),beforeSameScene=await page.evaluate(()=>hollowCrownDiagnostics.metrics());report.beforeInventory=await inventory();await writeFile(artifact('retention-before-inventory.json'),JSON.stringify(report.beforeInventory,null,2));await heapSnapshot('retention-before');await page.click('[data-action="continue"]');await page.evaluate(()=>startRafSampling());
@@ -71,23 +74,33 @@ try{
   await page.evaluate(observeBossPhases);await installPilot(page);
   let lastLog=performance.now(),lastActive=0,lastProgress=performance.now();const bossCaptures=new Set();report.bossCaptures=[];report.bossScreenshots=[];
   while(performance.now()-soakStart<3600000){
-    await sleep(1000);performanceWindows.push(await page.evaluate(()=>hollowCrownDiagnostics.metrics()));s=await snapshot();if(s.run.time>lastActive){lastActive=s.run.time;lastProgress=performance.now();}if(!s.paused&&!s.hidden&&performance.now()-lastProgress>60000)throw Error('Full expedition stalled/incomplete '+JSON.stringify({active:lastActive,wallMs:performance.now()-soakStart,hp:s.run.player.hp}));const boundary=await page.evaluate(()=>window.bossPhaseObservation.pending);
+    await sleep(1000);performanceWindows.push(await page.evaluate(()=>hollowCrownDiagnostics.metrics()));s=await snapshot();if(s.run.time>lastActive){lastActive=s.run.time;lastProgress=performance.now();}if(!s.paused&&!s.hidden&&performance.now()-lastProgress>60000)throw Error('Full expedition stalled/incomplete '+JSON.stringify({active:lastActive,wallMs:performance.now()-soakStart,hp:s.run.player.hp}));report.currentStage={active:s.run.time,roomIndex:s.run.roomIndex,phase:s.run.phase,hp:s.run.player.hp,stats:s.run.stats,rooms:s.run.roomHistory};if(!report.stageCheckpoints||report.stageCheckpoints.at(-1)?.rooms.length!==s.run.roomHistory.length)(report.stageCheckpoints||=[]).push(report.currentStage);persist();const boundary=await page.evaluate(()=>window.bossPhaseObservation.pending);
     if(boundary){
-      report.bossObserved=await page.evaluate(()=>window.bossPhaseObservation.observed);
+      report.bossObserved=await page.evaluate(()=>window.bossPhaseObservation.observed);persist();
       try{
         const pausedSnapshot=await snapshot();assert.equal(pausedSnapshot.paused,true,'phase observer pauses actual game before transfer');
         assert.equal(pausedSnapshot.overlay,'pause');
-        const files=[];for(const width of [1280,1920]){await page.setViewportSize({width,height:width*9/16});await shot(boundary.key+'-'+width);const path=boundary.key+'-'+width+'.png';files.push(path);report.bossScreenshots.push({key:boundary.key,width,path});}
+        const files=[];for(const width of [1280,1920]){
+          await page.setViewportSize({width,height:width*9/16});
+          await shot(boundary.key+'-'+width);const path=boundary.key+'-'+width+'.png';files.push(path);report.bossScreenshots.push({key:boundary.key,width,path,paused:true});persist();
+          await installPilot(page);
+          await resumePrimary(page);
+          const assertLive=async()=>{const live=await snapshot();assert.equal(live.overlay,'');assert.equal(live.paused,false);assert.equal(await page.locator('#overlay').evaluate(el=>!el.childElementCount&&!el.textContent.trim()&&getComputedStyle(el).display==='none'),true,'empty live overlay');assert.ok(live.run.enemies.some(e=>e.hp>0&&e.type+'-phase-'+e.phase===boundary.key),'same live boss phase');};
+          await assertLive();await shot(boundary.key+'-live-'+width);await assertLive();
+          const livePath=boundary.key+'-live-'+width+'.png';files.push(livePath);report.bossScreenshots.push({key:boundary.key,width,path:livePath,paused:false});persist();
+          await page.evaluate(()=>acceptancePilot.stop());
+          await page.click('#pause-button');assert.equal((await snapshot()).overlay,'pause');
+        }
         bossCaptures.add(boundary.key);report.bossCaptures.push({...boundary,files});
       }catch(error){(report.bossCaptureErrors||=[]).push({key:boundary.key,error:error.stack});}
-      finally{await page.setViewportSize({width:1280,height:720});await page.click('[data-action="resume"]');await page.evaluate(()=>{bossPhaseObservation.pending=null;});await installPilot(page);}
+      finally{persist();await page.setViewportSize({width:1280,height:720});if((await snapshot()).overlay==='pause')await resumePrimary(page);await page.evaluate(()=>{bossPhaseObservation.pending=null;});await installPilot(page);}
     }
     if(performance.now()-lastLog>15000){console.log(`PLAY room=${s.run.roomIndex+1} phase=${s.run.phase} hp=${s.run.player.hp.toFixed(0)} time=${s.run.time.toFixed(0)}`);lastLog=performance.now();}
     if(s.run.phase==='result')break;
   }
   report.bossObservation=await page.evaluate(stopBossObservation);
-  s=await snapshot();assert.equal(s.run.result?.won,true,'Twin Crown keyboard pilot must win');assert.match(await page.locator('.results').innerText(),/12 \/ 12/);assert.equal(s.run.roomHistory.length,14);assert.equal(s.profile.wins,1);assert.ok(s.profile.skins.includes('cinder'));await shot('twin-crown-victory');
-  report.functionalPilot={limitation:"Reads exact threat countdowns; functional smoke only, no build/depth credit",time:s.run.time,kills:s.run.stats.kills,hits:s.run.stats.hits,rooms:s.run.roomHistory};check('full twelve-room / two-boss expedition wins through keyboard input and settles once');
+  s=await snapshot();assert.equal(s.run.result?.won,true,'Twin Crown keyboard pilot must win');assert.match(await page.locator('.results').innerText(),/12 \/ 12/);assert.equal(s.run.roomHistory.length,14);assert.equal(s.profile.wins,1);assert.ok(s.profile.skins.includes('cinder'));
+  report.functionalPilot={limitation:"Reads exact threat countdowns; functional smoke only, no build/depth credit",time:s.run.time,kills:s.run.stats.kills,hits:s.run.stats.hits,rooms:s.run.roomHistory};check('full twelve-room / two-boss expedition wins through keyboard input and settles once');await shot('twin-crown-victory');
   await page.evaluate(()=>acceptancePilot.stop());await page.click('[data-action="replay"]');assert.equal((await snapshot()).run.seed,seedNumber);assert.notEqual((await snapshot()).runId,runId);
   // Continue live combat for at least three wall-clock minutes including the completed run.
   await installPilot(page);const soakMs=Number(process.env.HOLLOW_SOAK_MS||180000);
@@ -107,10 +120,13 @@ try{
   // Final retained comparisons below use the identical camp scene after all controllers stop.
   await page.evaluate(()=>acceptancePilot.stop());await sleep(200);assert.equal(await page.evaluate(()=>pendingGameRaf()),1,'one game RAF after sampler and controller stop');check('restart and >=3 minute bounded-memory/listener run');
   for(let i=0;i<10;i++){await page.keyboard.press('Escape');await page.click('[data-action="restart-confirm"]');await page.click('[data-action="confirm"]');await sleep(200);assert.equal(await page.evaluate(()=>pendingGameRaf()),1);}
-  await page.keyboard.press('Escape');await page.click('[data-action="leave-confirm"]');await page.click('[data-action="confirm"]');await sleep(1000);
-  const retained=await memory(),afterSameScene=await page.evaluate(()=>hollowCrownDiagnostics.metrics());report.afterInventory=await inventory();await writeFile(artifact('retention-after-inventory.json'),JSON.stringify(report.afterInventory,null,2));await heapSnapshot('retention-after');const ownership=await heapOwners(artifact('retention-before.heapsnapshot'),artifact('retention-after.heapsnapshot'));await writeFile(artifact('retention-code-owners.json'),JSON.stringify(ownership.codeOwners,null,2));const {codeOwners,...strongOwners}=ownership;report.heapOwners={...strongOwners,codeOwners:{method:codeOwners.method,aggregates:codeOwners.aggregates,nodeCount:codeOwners.nodes.length,path:artifact('retention-code-owners.json')}};await writeFile(artifact('retention-owners.json'),JSON.stringify(report.heapOwners,null,2));
+  await page.keyboard.press('Escape');await page.click('[data-action="leave-confirm"]');await leaveConfirm(page,{persist,report,errors});await sleep(1000);
+  const retained=await memory(),afterSameScene=await page.evaluate(()=>hollowCrownDiagnostics.metrics());report.afterInventory=await inventory();await writeFile(artifact('retention-after-inventory.json'),JSON.stringify(report.afterInventory,null,2));
   report.restartAudit={restarts:10,pendingRaf:await page.evaluate(()=>pendingGameRaf()),memory:retained};
   report.retention={method:'Finite prop/actor templates prewarmed before interactive; identical camp before expedition and after ten restarts. Inventory and heap snapshots identify actual persistent owners; peak metrics are recorded separately.',before,after:retained,growth:(retained.heap-before.heap)/before.heap,beforeRender:beforeSameScene.render,afterRender:afterSameScene.render};
+  persist();
+  await heapSnapshot('retention-after');const ownership=await heapOwners(artifact('retention-before.heapsnapshot'),artifact('retention-after.heapsnapshot'));await writeFile(artifact('retention-code-owners.json'),JSON.stringify(ownership.codeOwners,null,2));const {codeOwners,...strongOwners}=ownership;report.heapOwners={...strongOwners,codeOwners:{method:codeOwners.method,aggregates:codeOwners.aggregates,nodeCount:codeOwners.nodes.length,path:artifact('retention-code-owners.json')}};await writeFile(artifact('retention-owners.json'),JSON.stringify(report.heapOwners,null,2));
+
   // Keep every retention assertion and its original measurements. Report failures
   // after independent lifecycle checks so one performance miss cannot hide them.
   const validateRetention=()=>{
@@ -150,6 +166,6 @@ try{
   assert.equal((await snapshot()).profile.settings.reducedMotion,true);check('system reduced-motion preference');
   });
   assert.deepEqual(errors,[]);assert.deepEqual(requests,[]);check('zero uncaught errors, console errors or failed HTTP requests');
-  report.passed=gates.every(g=>g.passed);assert.ok(report.passed,'Collected release gates failed; see gates');
+  report.incomplete=false;report.passed=gates.every(g=>g.passed);assert.ok(report.passed,'Collected release gates failed; see gates');
 }catch(e){report.passed=false;report.failure=e.stack;report.snapshot=page?await snapshot().catch(()=>null):null;report.metrics=page?await page.evaluate(()=>hollowCrownDiagnostics.metrics()).catch(()=>null):null;console.error(e);if(page)await shot('failure').catch(()=>{});process.exitCode=1;
-}finally{if(page&&!page.isClosed()){report.bossObservation=await page.evaluate(stopBossObservation).catch(()=>null)||report.bossObservation;await page.evaluate(()=>window.acceptancePilot?.stop()).catch(()=>{});report.finalSnapshot=await snapshot().catch(()=>null);report.finalMetrics=await page.evaluate(()=>hollowCrownDiagnostics.metrics()).catch(()=>null);}report.gates=gates;report.checks=checks;report.errors=errors;report.failedRequests=requests;await writeFile(artifact(report.passed?'acceptance.json':`failure-${Date.now()}.json`),JSON.stringify(report,null,2)+'\n');await runner?.cleanup();}
+}finally{if(page&&!page.isClosed()){report.bossObservation=await page.evaluate(stopBossObservation).catch(()=>null)||report.bossObservation;await page.evaluate(()=>window.acceptancePilot?.stop()).catch(()=>{});report.finalSnapshot=await snapshot().catch(()=>null);report.finalMetrics=await page.evaluate(()=>hollowCrownDiagnostics.metrics()).catch(()=>null);}report.gates=gates;report.checks=checks;report.errors=errors;report.failedRequests=requests;await writeFile(artifact(report.passed?'acceptance.json':`failure-${Date.now()}.json`),JSON.stringify(report,null,2)+'\n');persist();await runner?.cleanup();}

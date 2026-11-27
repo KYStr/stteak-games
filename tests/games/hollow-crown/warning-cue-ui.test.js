@@ -128,3 +128,13 @@ test('root inventory refreshes auxiliary membership and validation with fixed sc
  f.document.body.children.push(roots[3],makeScript());assert.equal(f.ui.inspectRoots().valid,false,'fifth auxiliary exceeds the unchanged root budget');
  f.document.body.children.splice(-5);assert.equal(f.ui.inspectRoots().valid,true);assert.equal(aux.size,0);assert.ok(items.every(item=>item===null));
 });
+
+test('known text invalidates only its owning entry and reads its native bounds once',()=>{
+ const f=fixture(),mask=f.nodes.get('action-feedback'),label=f.nodes.get('action-label');
+ mask.contains=target=>target===mask||target===label;mask.hidden=false;mask.box={left:28,right:258,top:100,bottom:170,width:230,height:70};
+ let maskReads=0,canvasReads=0;mask.getBoundingClientRect=()=>{maskReads++;return mask.box;};const canvas=f.nodes.get('world');canvas.getBoundingClientRect=()=>{canvasReads++;return canvas.box;};
+ assert.equal(f.present(),'扇形提示：蓄勢');assert.equal(maskReads,1);assert.equal(canvasReads,1);
+ f.ui.consume([{type:'childList',target:label}]);assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');
+ assert.equal(f.present(),'扇形提示：蓄勢');assert.equal(maskReads,2);assert.equal(canvasReads,1,'unaffected canvas retains its scalar entry');
+ f.present();assert.equal(maskReads,2);assert.equal(canvasReads,1);
+});

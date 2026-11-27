@@ -4,7 +4,7 @@ import {mkdir,writeFile,readdir,readFile} from 'node:fs/promises';
 import {resolve,join,relative} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 const directory=new URL('.',import.meta.url),root=resolve(new URL('../../',directory).pathname),folder=join(resolve(process.env.HOLLOW_ARTIFACT_DIR||new URL('../../tests/hollow-crown/artifacts/',directory).pathname),`release-${Date.now()}-${randomUUID()}`);
-const commands=['build','test','test:repro','test:regressions','test:feedback','test:allocation','test:matrix','test:pacing','test:acceptance','test:polish'];
+const commands=['build','test','test:repro','test:regressions','test:feedback','test:allocation','test:allocation:countdown','test:motion','test:performance','test:matrix','test:pacing','test:acceptance','test:polish'];
 await mkdir(folder,{recursive:true});const results=[];let child,interrupted=false;
 async function manifest(){const values={};async function walk(path){for(const e of (await readdir(path,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){const p=join(path,e.name);if(e.isDirectory())await walk(p);else values[relative(root,p)]=createHash('sha256').update(await readFile(p)).digest('hex');}}await walk(join(root,'public/games/hollow-crown'));return values;}
 const before=await manifest();await writeFile(join(folder,'runtime-before.sha256.json'),JSON.stringify(before,null,2));

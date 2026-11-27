@@ -1,13 +1,16 @@
+import {durableReport,resumePrimary} from './durable-report.mjs';
+import {stopAtTutorialBoundary} from './tutorial-boundary.mjs';
 import {capturePage} from './capture-page.mjs';
 import {emulateMotion,waitForMotionMedia} from './motion-observations.mjs';
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {url,artifact,harness} from './test-config.mjs';
 import {createRun,step,chooseReward,chooseStory,enterRoom,checkpoint} from '../../public/games/hollow-crown/rules.js';
-import {installPilot} from './browser-pilot.js';
+import {installPilot,preparePilot} from './browser-pilot.js';
 import {freshProfile} from '../../public/games/hollow-crown/storage.js';
 let page,runner;
 const KEY='stteak.hollow-crown.v1',report={passed:false,incomplete:true,checks:[],errors:[],motionSamples:[]};
+const persist=durableReport(report,'regressions.json');
 try {
  runner=await harness();page=await runner.browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});page.on('requestfailed',r=>{if(!r.failure()?.errorText.includes('ERR_ABORTED'))report.errors.push(r.url());});
  const boot=async()=>{await page.goto(url);await page.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render?.frameSamples>=3);};
@@ -45,8 +48,8 @@ try {
 
  }
  // Real shipped DOM, real keyboard progress: stop immediately before parry.
- await seed(null);await page.click('[data-action="tutorial"]');await installPilot(page);
- await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.tutorial?.step>=3,null,{timeout:90000,polling:'raf'});await page.evaluate(()=>acceptancePilot.stop());
+ await seed(null);await page.click('[data-action="tutorial"]');await preparePilot(page);
+ report.tutorialBoundary=await page.evaluate(stopAtTutorialBoundary);persist();
  const observeCue=async label=>{
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('#warning-cue')).visibility==='visible'&&document.querySelector('#warning-cue-text').textContent==='扇形提示：蓄勢',null,{timeout:25000,polling:'raf'});
   await capturePage(page,{path:artifact('warning-'+label+'.png')});
@@ -54,11 +57,11 @@ try {
   await check('shipped tutorial warning windup and strike/neutral: '+label);
  };
  await observeCue('initial');await page.keyboard.down('KeyJ');await page.waitForTimeout(900);await page.keyboard.up('KeyJ');await observeCue('after-charge');
- await page.keyboard.press('Escape');assert.equal(await page.locator('#warning-cue').evaluate(el=>getComputedStyle(el).visibility),'hidden');await page.click('[data-action="settings"]');assert.equal(await page.locator('#warning-cue').evaluate(el=>getComputedStyle(el).visibility),'hidden');await page.keyboard.press('Escape');await page.click('[data-action="resume"]');await observeCue('resumed');
+ await page.keyboard.press('Escape');assert.equal(await page.locator('#warning-cue').evaluate(el=>getComputedStyle(el).visibility),'hidden');await page.click('[data-action="settings"]');assert.equal(await page.locator('#warning-cue').evaluate(el=>getComputedStyle(el).visibility),'hidden');await page.keyboard.press('Escape');await resumePrimary(page);await observeCue('resumed');
  await page.setViewportSize({width:1920,height:1080});await observeCue('resized');
- await page.evaluate(()=>window.dispatchEvent(new Event('blur')));assert.equal(await page.locator('#warning-cue').evaluate(el=>getComputedStyle(el).visibility),'hidden');await page.click('[data-action="resume"]');
- await page.keyboard.press('Escape');await page.click('[data-action="leave-confirm"]');await page.click('[data-action="confirm"]');await page.click('[data-action="tutorial"]');await installPilot(page);
- await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.tutorial?.step>=3,null,{timeout:90000,polling:'raf'});await page.evaluate(()=>acceptancePilot.stop());await observeCue('restarted');
+ await page.evaluate(()=>window.dispatchEvent(new Event('blur')));assert.equal(await page.locator('#warning-cue').evaluate(el=>getComputedStyle(el).visibility),'hidden');await resumePrimary(page);
+ await page.keyboard.press('Escape');await page.click('[data-action="leave-confirm"]');await page.click('[data-action="confirm"]');await page.click('[data-action="tutorial"]');await preparePilot(page);
+ report.tutorialBoundary=await page.evaluate(stopAtTutorialBoundary);persist();await observeCue('restarted');
  // Restore an honest crossfire entrance fixture, then receive live environmental damage.
  const crossfire=createRun({seed:72,challenge:'crown-pilgrimage',difficulty:'pilgrim'});
  for(let i=0;i<12&&!crossfire.objective?.attack;i++){for(const enemy of crossfire.enemies)enemy.hp=0;crossfire.pendingWaves=[];for(const target of crossfire.objective?.targets||[])target.done=true;if(crossfire.objective)crossfire.objective.completed=crossfire.objective.targets.length;step(crossfire,{},.02);if(crossfire.story)chooseStory(crossfire,crossfire.story.choices[0].id);chooseReward(crossfire,'restore');enterRoom(crossfire,crossfire.routeOptions[0].roomId,crossfire.routeOptions[0].risk);}

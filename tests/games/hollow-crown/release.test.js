@@ -22,7 +22,7 @@ process.exitCode=process.env.CONTRACT_TAMPER==='1'?0:command==='test:feedback'?7
   for(const tamper of ['0','1']){
    await assert.rejects(execute(process.execPath,[join(game,'release.mjs')],{env:{...process.env,PATH:bin+':'+process.env.PATH,HOLLOW_ARTIFACT_DIR:artifacts,CONTRACT_TAMPER:tamper,CONTRACT_MODULE:module}}),e=>e.code===1);
    const folders=await readdir(artifacts),folder=join(artifacts,folders.sort().at(-1)),report=JSON.parse(await readFile(join(folder,'release-checks.json'),'utf8'));
-   assert.equal(report.passed,false);assert.equal(report.results.length,10);assert.equal(report.results.at(-1).command,'test:polish');assert.equal(report.sourceStable,tamper==='0');
+   assert.equal(report.passed,false);assert.equal(report.results.length,13);assert.equal(report.results.at(-1).command,'test:polish');assert.equal(report.sourceStable,tamper==='0');
    assert.equal(report.results.find(r=>r.command==='test:feedback').exitCode,tamper==='0'?7:0);
    const repro=report.results.find(r=>r.command==='test:repro');assert.ok(repro);assert.match(await readFile(join(repro.artifacts,'command.log'),'utf8'),/isolated fixture command test:repro/);
    assert.ok(await readFile(join(folder,'runtime-before.sha256.json'),'utf8'));assert.ok(await readFile(join(folder,'runtime-after.sha256.json'),'utf8'));

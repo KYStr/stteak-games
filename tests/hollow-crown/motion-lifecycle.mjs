@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {harness,url,artifact} from './test-config.mjs';
-import {sampleMotion,emulateMotion,waitForMotionMedia} from './motion-observations.mjs';
+import {sampleMotion,emulateMotion,waitForMotionMedia,bootMotionPage} from './motion-observations.mjs';
 const KEY='stteak.hollow-crown.v1',report={samples:[],errors:[]};
 let runner,page;
 const ready=()=>page.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render.frameSamples>=3,null,{timeout:60000});
@@ -11,7 +11,7 @@ async function verify(stage,explicit){
   else{assert.equal(sample.settings.reducedMotionExplicit,true,stage+' override flag');assert.equal(sample.settings.reducedMotion,explicit,stage+' explicit choice');}
   await writeFile(artifact('motion-progress.json'),JSON.stringify(report,null,2));
 }
-async function boot(stage){await page.goto(url);await ready();await waitForMotionMedia(page,true,report.samples,stage);await verify(stage);}
+async function boot(stage){await bootMotionPage(page,url,report.samples,stage,ready);await verify(stage);}
 try{
   runner=await harness();page=await runner.browser.newPage({reducedMotion:'reduce'});
   page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});

@@ -19,7 +19,8 @@
     "test:motion": "node ../../tests/hollow-crown/motion-lifecycle.mjs",
     "test:allocation": "node ../../tests/hollow-crown/allocation-gate.mjs",
     "test:pacing:standard": "HOLLOW_PACING_SCENARIO=standard-burn node ../../tests/hollow-crown/pacing.mjs",
-    "test:repro": "node ../../tests/hollow-crown/repro.mjs"
+    "test:repro": "node ../../tests/hollow-crown/repro.mjs",
+    "test:allocation:countdown": "node ../../tests/hollow-crown/wave-countdown.mjs"
   },
   "dependencies": {
     "three": "0.180.0"

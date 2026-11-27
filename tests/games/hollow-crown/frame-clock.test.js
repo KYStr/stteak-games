@@ -5,22 +5,26 @@ import vm from 'node:vm';
 const main=readFileSync(new URL('../../../public/games/hollow-crown/main.js',import.meta.url),'utf8');
 const frameSource=main.slice(main.indexOf('function tick(now)'),main.indexOf('function dispatchEventCue'));
 test('performance clock stores each fresh native sample without changing other slots',()=>{
- const source=readFileSync(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8').replace('export function','function'),slots=new Float64Array([9,8,7]);let calls=0;
- const context={performance:{now(){calls++;return calls===1?1234.56789:1240.12345;}},slots};vm.runInNewContext(source+';writePerformanceNow(slots,1);writePerformanceNow(slots,2);',context);
+ const source=readFileSync(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8').replaceAll('export function','function'),slots=new Float64Array([9,8,7]);let calls=0;
+ const context={performance:{now(){calls++;return calls===1?1234.56789:1240.12345;}},slots};vm.runInNewContext(source+';writePerformanceStart(slots,1);writePerformanceStart(slots,2);',context);
  assert.equal(calls,2);assert.deepEqual([...slots],[9,1234.56789,1240.12345]);
 });
-test('elapsed performance sampling reads its own end time and preserves the start slot',()=>{
- const source=readFileSync(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8').replace('export function','function'),slots=new Float64Array([1234.56789,0]);let calls=0;
- const context={slots,performance:{now(){calls++;return 1240.12345;}}};vm.runInNewContext(source+';writePerformanceNow(slots,1,0);',context);
- assert.equal(calls,1);assert.equal(slots[0],1234.56789);assert.equal(slots[1],1240.12345-1234.56789);
+test('elapsed numeric kernels preserve real samples and the old full-precision ring history',()=>{
+ const source=readFileSync(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8').replaceAll('export function','function');
+ for(const [kernel,start,end] of [['writeUpdateElapsed',6,7],['writeRenderElapsed',5,6]]){
+  const slots=new Float64Array(8),ring={values:new Float64Array(3),cursor:0,length:0};let calls=0,now=0;
+  const context={slots,ring,performance:{now(){calls++;return now;}}};vm.runInNewContext(source,context);
+  const expected=[];for(let i=0;i<20;i++){slots[start]=1234.56789+i/7;now=1240.12345+i/3;context[kernel](slots,ring);expected.push(now-slots[start]);assert.equal(slots[end],expected.at(-1));}
+  assert.equal(calls,20);assert.equal(ring.length,3);assert.deepEqual(Array.from({length:3},(_,i)=>ring.values[(ring.cursor+i)%3]),expected.slice(-3));
+ }
 });
 test('typed RAF timestamp preserves one scheduled frame, update-only timing and overlay throttle',()=>{
  let scheduled=0,updates=0,presentations=0,elapsed=0;const samples=[],clocks=[],clock=new Float64Array(11),state={phase:'tutorial',tutorial:{},player:{},events:[]};
  const context={disposed:false,renderUnavailable:false,frameClock:clock,frameClockBits:new Uint16Array(clock.buffer),document:{hidden:false},overlay:null,paused:false,run:state,camp:{},toastUntil:1000,profile:{settings:{autoAim:true}},
   requestAnimationFrame(callback){assert.equal(typeof callback,'function');return ++scheduled;},performance:{now(){elapsed+=3;return elapsed;}},writePerformanceNow(slots,index,start=-1){slots[index]=context.performance.now()-(start<0?0:slots[start]);},controls:{read(){return{};}},stepFromClock(run,input,work,index){assert.equal(run,state);clocks.push(work[index]);updates++;},
-  timing:{frames:{pushFrom(){}},updates:{pushWords(words,index){samples.push(new Float64Array(words.buffer)[index]);}}},syncPhase(){},updateHud(){},$(){return{hidden:true};},
+  timing:{frames:{pushFrom(){}},updates:{values:new Float64Array(4),cursor:0,length:0}},syncPhase(){},updateHud(){},$(){return{hidden:true};},
   view:{recordFrame(){},render(run,work){elapsed+=50;assert.equal(run,state);assert.equal(work[8],.016);return null;}},warningCueUI:{present(){presentations++;}}};
- vm.runInNewContext(frameSource+';tick(16);',context);assert.equal(scheduled,1);assert.equal(clock[10],1);assert.equal(updates,1);assert.deepEqual(clocks,[.016]);assert.deepEqual(samples,[3]);assert.equal(presentations,1);assert.equal(clock[9],16);
+ vm.runInNewContext(readFileSync(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8').replaceAll('export function','function')+frameSource+';tick(16);',context);assert.equal(scheduled,1);assert.equal(clock[10],1);assert.equal(updates,1);assert.deepEqual(clocks,[.016]);assert.equal(context.timing.updates.values[0],3);assert.equal(context.timing.updates.length,1);assert.equal(presentations,1);assert.equal(clock[9],16);
  context.overlay='pause';vm.runInNewContext('tick(32)',context);assert.equal(scheduled,2);assert.equal(updates,1);assert.equal(presentations,1);
  context.disposed=true;vm.runInNewContext('tick(48)',context);assert.equal(scheduled,2);
 });
@@ -48,5 +52,17 @@ test('HUD integer kernel matches clamped Math.round at ties, adjacent doubles an
   context.hudMeterInitialized[0]=0;context.hudWork[0]=numerator;context.hudWork[1]=denominator;
   const value=mode===0?100*Math.max(0,numerator)/denominator:mode===1?100*numerator/denominator:numerator/denominator*100;
   context.hudWidth(0,mode);assert.ok(Object.is(context.hudWork[2],Math.max(0,Math.min(100,Math.round(value)))),`${mode}: ${numerator}/${denominator}`);
+ }
+});
+
+test('production timing rings copy exact delta words without reading the scalar sample',()=>{
+ const source=readFileSync(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8').replaceAll('export function','function');
+ for(const [kernel,start,end] of [['writeUpdateElapsed',6,7],['writeRenderElapsed',5,6]]){
+  const slots=new Float64Array(8),words=new Uint16Array(slots.buffer),values=new Float64Array(3),ring={values,words:new Uint16Array(values.buffer),cursor:0,length:0};
+  let now=0;const context={performance:{now:()=>now}};vm.runInNewContext(source,context);
+  const expected=[];for(let i=0;i<20;i++){slots[start]=i/7;now=i/3;context[kernel](slots,ring,words);expected.push(now-slots[start]);assert.equal(slots[end],expected.at(-1));}
+  assert.deepEqual(Array.from({length:3},(_,i)=>values[(ring.cursor+i)%3]),expected.slice(-3));
+  const forbidden=new Proxy(slots,{get(){throw Error('scalar sample read');}});context.writeTimingSample(forbidden,end,ring,words);
+  assert.equal(values[ring.cursor],slots[end]);
  }
 });

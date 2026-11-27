@@ -20,7 +20,7 @@ export async function harness(){
     if(remote){for(const context of ownedContexts)await context.close().catch(()=>{});await browser?.close();}
     else await browser?.close();
   }finally{if(server&&server.exitCode===null){server.kill('SIGTERM');await new Promise(r=>server.once('exit',r));}process.off('SIGINT',interrupt);process.off('SIGTERM',interrupt);}})();
-  const interrupt=()=>{cleanup().finally(()=>process.exit(130));};process.on('SIGINT',interrupt);process.on('SIGTERM',interrupt);
+  const interrupt=signal=>{cleanup().finally(()=>process.exit(signal==='SIGTERM'?143:130));};process.on('SIGINT',interrupt);process.on('SIGTERM',interrupt);
   try {
     if(!remote){
       await new Promise((resolve,reject)=>{const probe=net.createServer();probe.once('error',()=>reject(Error(`Port ${port} is in use.`)));probe.listen(port,'127.0.0.1',()=>probe.close(resolve));});

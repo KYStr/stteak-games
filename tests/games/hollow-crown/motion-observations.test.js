@@ -16,3 +16,13 @@ test('motion delivery timeout is reported separately with the original samples p
  await assert.rejects(waitForMotionMedia(page,true,samples,'test'),/Browser reduced-motion media delivery timeout/);
  assert.equal(samples[0].stage,'original mismatch');assert.equal(samples[1].mediaDeliveryTimeout,true);assert.equal(samples[1].requested,true);
 });
+
+test('boot navigates to the game origin before storage sampling and renderer readiness',async()=>{
+ const {bootMotionPage}=await import('../../hollow-crown/motion-observations.mjs');
+ const calls=[],samples=[];let delivered=false,navigated=false;
+ const page={evaluate:async()=>{assert.equal(navigated,true,'storage sampling requires game origin');return {media:delivered};},emulateMedia:async value=>{assert.deepEqual(value,{reducedMotion:'reduce'});calls.push('emulate resolved');delivered=true;},
+  waitForFunction:async(fn,expected,options)=>{assert.equal(delivered,true);assert.equal(expected,true);assert.equal(options.timeout,30000);calls.push('media observed');},
+  goto:async url=>{assert.equal(url,'fixture');navigated=true;calls.push('navigate');}};
+ await bootMotionPage(page,'fixture',samples,'boot',async()=>calls.push('renderer ready'));
+ assert.deepEqual(calls,['navigate','emulate resolved','media observed','media observed','renderer ready']);
+});

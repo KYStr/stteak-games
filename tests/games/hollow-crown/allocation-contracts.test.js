@@ -57,15 +57,15 @@ test('frame orchestration retains independent samples, appended events, HUD cade
  const calls=[],frameClock=new Float64Array(11);frameClock[0]=100;frameClock[9]=223.456;
  const run={phase:'combat',player:{},events:[],tutorial:true},input={},cue={};let sampled=10;
  const context={frameClock,frameClockBits:new Uint16Array(frameClock.buffer),run,paused:false,overlay:'',disposed:false,document:{hidden:false},profile:{settings:{autoAim:true}},toastUntil:999,toastNode:{hidden:true},camp:{},
-  timing:{frames:{pushFrom(clock,index,scale){calls.push('frame');assert.equal(clock[index]*scale,123.45599999999999);}},updates:{pushWords(words,index){calls.push('update timing');assert.equal(new Float64Array(words.buffer)[index],3);}}},
+  timing:{frames:{pushFrom(clock,index,scale){calls.push('frame');assert.equal(clock[index]*scale,123.45599999999999);}},updates:{values:new Float64Array(3),cursor:0,length:0}},
   controls:{read(player,autoAim){calls.push('input');assert.equal(player,run.player);assert.equal(autoAim,true);return input;}},
   performance:{now(){calls.push('now');const value=sampled;sampled+=3;return value;}},
   stepFromClock(state,controls,clock,index){calls.push('step');assert.equal(state,run);assert.equal(controls,input);assert.equal(clock[index],.12345599999999998);run.events.push('first');},
   dispatchEventCue(event){calls.push(event);if(event==='first')run.events.push('appended');},syncPhase(){calls.push('phase');},updateHud(){calls.push('HUD');},
   view:{recordFrame(clock,index){calls.push('budget');assert.equal(index,4);},render(state,clock,enabled){calls.push('render');assert.equal(state,run);assert.equal(clock[8],clock[5]);assert.equal(enabled,true);return cue;}},
   warningCueUI:{present(candidate,enabled){calls.push('present');assert.equal(candidate,cue);assert.equal(enabled,true);}}};
- runInNewContext((await readFile(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8')).replace('export function','function')+body,context);context.tickFrame();
- assert.deepEqual(calls,['frame','budget','now','input','step','now','update timing','first','appended','phase','HUD','render','present']);assert.equal(run.events.length,0);assert.equal(frameClock[1],frameClock[9]);assert.equal(frameClock[3],frameClock[9]);
+ runInNewContext((await readFile(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8')).replaceAll('export function','function')+body,context);context.tickFrame();
+ assert.deepEqual(calls,['frame','budget','now','input','step','now','first','appended','phase','HUD','render','present']);assert.equal(context.timing.updates.values[0],3);assert.equal(context.timing.updates.length,1);assert.equal(run.events.length,0);assert.equal(frameClock[1],frameClock[9]);assert.equal(frameClock[3],frameClock[9]);
 });
 
 test('effects age before stable compaction and retain the newest 90 positive survivors',async()=>{

@@ -377,6 +377,14 @@ export function shapeHits(attack, target, targetRadius) {
 // keep fractional intermediates inside the kernel; only the boolean escapes.
 const shapeWork=new Float64Array(12);
 function typedShapeHits(shape,a,t,radiusSlot,hasRange,hasRadius){
+    prepareShapeDistance(shape,a,t,radiusSlot,hasRange,hasRadius);
+    if(shape==='circle')return typedCircleHits(a,shapeWork,hasRadius);
+    if(shape==='ring')return typedRingHits(a,shapeWork);
+    if(shape==='line')return typedLineHits(a,shapeWork);
+    if(shape==='cone')return typedConeHits(a,shapeWork);
+    return false;
+}
+function prepareShapeDistance(shape,a,t,radiusSlot,hasRange,hasRadius){
     const w=shapeWork;
     w[0]=t[radiusSlot];if(w[0]===0||w[0]!==w[0])w[0]=.43;
     w[1]=t[0]-a[0];w[2]=t[1]-a[1];
@@ -384,13 +392,11 @@ function typedShapeHits(shape,a,t,radiusSlot,hasRange,hasRadius){
     // for circular/conical boundaries, without calculating it for every line.
     if(shape!=='line')w[3]=Math.sqrt(w[1]*w[1]+w[2]*w[2]);
     if(hasRange)w[4]=a[3];else if(hasRadius)w[4]=a[6];else w[4]=0;
-    if(shape==='circle'){if(hasRadius)w[10]=a[6];else w[10]=w[4];return w[3]<=w[10]+w[0];}
-    if(shape==='ring')return w[3]<=a[6]+w[0]&&w[3]+w[0]>=a[7];
     w[5]=a[2];if(!w[5])w[5]=0;
-    if(shape==='line')return typedLineHits(a,w);
-    if(shape==='cone')return typedConeHits(a,w);
-    return false;
 }
+function typedCircleHits(a,w,hasRadius){if(hasRadius)w[10]=a[6];else w[10]=w[4];return w[3]<=w[10]+w[0];}
+function typedRingHits(a,w){return w[3]<=a[6]+w[0]&&w[3]+w[0]>=a[7];}
+
 // Keep each trigonometric path small enough to retain unboxed intermediates.
 // Arithmetic order and inclusive shape boundaries match the public scalar path.
 function typedLineHits(a,w){
@@ -401,11 +407,17 @@ function typedLineHits(a,w){
 }
 function typedConeHits(a,w){
   if(w[3]>w[4]+w[0])return false;if(w[3]<=w[0])return true;
-  w[8]=Math.atan2(w[1],w[2])-w[5];
-  w[10]=Math.sin(w[8]);w[11]=Math.cos(w[8]);w[9]=Math.abs(Math.atan2(w[10],w[11]));
-  w[10]=Math.min(1,w[0]/w[3]);w[11]=Math.asin(w[10]);
+  prepareConeAngle(w);prepareConeTrig(w);prepareConeArc(w);
+  prepareConeRadius(w);
   w[10]=a[5];if(!w[10])w[10]=1.2;return w[9]<=w[10]/2+w[11];
 }
+
+// End each native-math path in owned storage before calling the next one;
+// the scalar reference order and boundary comparisons remain unchanged.
+function prepareConeAngle(w){w[8]=Math.atan2(w[1],w[2])-w[5];}
+function prepareConeTrig(w){w[10]=Math.sin(w[8]);w[11]=Math.cos(w[8]);}
+function prepareConeArc(w){w[9]=Math.abs(Math.atan2(w[10],w[11]));}
+function prepareConeRadius(w){w[10]=Math.min(1,w[0]/w[3]);w[11]=Math.asin(w[10]);}
 
 function killEnemy(state, enemy) {
   if (enemy.state === 'dead') return;

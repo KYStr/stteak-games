@@ -104,7 +104,8 @@ function projectCandidateRect(target,canvas,viewport){
 }
 // Copy the native snapshot in a numeric kernel. The DOMRect returned by the
 // browser is still fresh and remains an allocation in the unchanged sampler.
-function copyNativeBounds(rect,out){
+function copyNativeBounds(element,out){
+  const rect=element.getBoundingClientRect();
   out[0]=+rect.left;out[1]=+rect.right;out[2]=+rect.top;out[3]=+rect.bottom;out[4]=+rect.width;out[5]=+rect.height;
 }
 // Do all four fractional operations before returning to style/DOM inspection.
@@ -165,10 +166,16 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
     if(record.type==='childList'&&record.target===this.text)return false;
     return true;
   }
+  invalidateEntry(target){
+    if(!this.allowedMutations.has(target))return false;let found=false;
+    for(let i=0;i<this.masks.length;i++)if(this.masks[i]===target||this.masks[i]?.contains(target)){this.maskBounds[i].version=0;found=true;}
+    for(let i=0;i<this.extensions.length;i++)if(this.extensions[i]===target||this.extensions[i]?.contains(target)){this.extensionBounds[i].version=0;found=true;}
+    return found;
+  }
   consume(records, validating, snapshot) { // callback與present共用一次當前有限快照，最多32筆，不借延時追認。
     if(records.length>32)this.boundsDirty=true;
     let changed = records.length > 32, boundsChanged=changed; if (changed) this.structureUncertain = true; const current = snapshot || this.inspectRoots(); // 超量仍永久拒；每批最多一次body快照，不按record倍增。
-    for(let i=0;i<Math.min(records.length,32);i++){const record=records[i],safe=record.type==='attributes'&&!this.rootNodes.has(record.target)?this.attributeSafe(record):false;if(this.boundsChanged(record,safe)){this.boundsDirty=true;boundsChanged=true;} // 固定資料工作上限。
+    for(let i=0;i<Math.min(records.length,32);i++){const record=records[i],safe=record.type==='attributes'&&!this.rootNodes.has(record.target)?this.attributeSafe(record):false;if(this.boundsChanged(record,safe)){if(record.type!=='childList'||!this.invalidateEntry(record.target))this.boundsDirty=true;boundsChanged=true;} // 固定資料工作上限。
       if (record.target === this.document.head) { this.headChanged = true; changed = true; continue; } // head政策原文保留，連非繪製script也無例外。
       if (current.valid && current.auxiliaries.rootAuxHas(record.target) && (record.type==='attributes'||record.type==='childList')) continue; // 只當次驗得的直接body同根例外；未知後代或element子樹不會進集合。
       if (record.type === 'attributes') { if (this.rootNodes.has(record.target)) changed = true; else if (!safe && !this.overlay.contains(record.target)) { this.structureUncertain = true; changed = true; } continue; } // 根樣式下次重驗，未知內層保守鎖住。
@@ -186,7 +193,7 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
     return this.readBounds(element,this.bounds.get(element));
   }
   readBounds(element,entry){
-    if(!entry)return null;const out=entry.values;if(entry.version!==this.boundsVersion){copyNativeBounds(element.getBoundingClientRect(),out);entry.version=this.boundsVersion;}return out;
+    if(!entry)return null;const out=entry.values;if(entry.version!==this.boundsVersion){copyNativeBounds(element,out);entry.version=this.boundsVersion;}return out;
   }
   inspectRoots() { // 每次present或observer批次重新核原根與最多四附屬根，不跨幀用cache。
     const snapshot=this.rootSnapshot;snapshot.valid=false;if(snapshot.auxiliaries.size)snapshot.auxiliaries.rootAuxClear();
