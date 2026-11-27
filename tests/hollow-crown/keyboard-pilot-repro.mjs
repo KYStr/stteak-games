@@ -3,7 +3,7 @@
 import vm from 'node:vm';
 import * as rules from '../../public/games/hollow-crown/rules.js';
 import {preparePilot} from './browser-pilot.js';
-export async function keyboardPilotRepro({seed=72,captureIdleSeconds=0}={}){
+export async function keyboardPilotRepro({seed=72,captureIdleSeconds=0,captureDefenseSeconds=0}={}){
  const run=rules.createRun({seed,difficulty:'pilgrim',challenge:'crown-pilgrimage',startTalent:'fleet-ash'});
  const keys=new Set(),edges={};let nextId=0,paused=false;
  const callbacks=new Map(),boundaries=[],history=[];
@@ -23,14 +23,22 @@ export async function keyboardPilotRepro({seed=72,captureIdleSeconds=0}={}){
  };
  const sandbox=vm.createContext(context);
  await preparePilot({evaluate:async fn=>vm.runInContext('('+fn.toString().replace("await import('./rules.js')",'rules')+')()',sandbox)});
- const install=()=>context.window.createAcceptancePilot();install();
+ const install=options=>context.window.createAcceptancePilot(options);install();
+ const advance=()=>{const pending=[...callbacks];callbacks.clear();for(const [,fn]of pending)fn();const input={autoAim:true,moveX:+keys.has('KeyD')-keys.has('KeyA'),moveZ:+keys.has('KeyS')-keys.has('KeyW'),attackHeld:keys.has('KeyJ'),block:keys.has('KeyK'),...edges};for(const name of Object.keys(edges))delete edges[name];rules.step(run,input,.02);run.events.length=0;};
  for(let tick=0;tick<90000&&run.phase!=='result';tick++){
   const boss=run.enemies.find(e=>e.hp>0&&rules.ENEMIES[e.type].boss),key=boss&&boss.type+'-'+boss.phase;
   if(key&&!boundaries.includes(key)){
    boundaries.push(key);paused=true;context.window.acceptancePilot.stop();release();
    // Model the old host's live capture interval while its pilot was stopped.
    for(let i=0;i<captureIdleSeconds/.02&&run.phase!=='result';i++)rules.step(run,{},.02);
-   paused=false;install();
+   paused=false;
+   if(captureDefenseSeconds){
+    install({defensive:true});for(let i=0;i<captureDefenseSeconds/.02;i++)advance();
+    if(!run.enemies.some(e=>e.hp>0&&e.type+'-'+e.phase===key))throw Error('Defensive capture changed phase '+key);
+    if(run.phase==='result')throw Error('Defensive capture ended run '+key);
+    context.window.acceptancePilot.stop();release();
+   }
+   install();
   }
   const pending=[...callbacks];callbacks.clear();for(const [,fn]of pending)fn();
   const input={autoAim:true,moveX:+keys.has('KeyD')-keys.has('KeyA'),moveZ:+keys.has('KeyS')-keys.has('KeyW'),attackHeld:keys.has('KeyJ'),block:keys.has('KeyK'),...edges};
@@ -39,7 +47,7 @@ export async function keyboardPilotRepro({seed=72,captureIdleSeconds=0}={}){
   if(tick%50===0)history.push({time:run.time,room:run.roomIndex+1,hp:run.player.hp,bossHp:boss?.hp});
  }
  context.window.acceptancePilot?.stop();
- return {mode:'fixed-step actual acceptance keyboard factory; not browser evidence',seed,captureIdleSeconds,won:run.result?.won===true,phase:run.phase,room:run.roomIndex+1,hp:run.player.hp,time:run.time,rooms:run.roomHistory.length,boundaries,history};
+ return {mode:'fixed-step actual acceptance keyboard factory; not browser evidence',seed,captureIdleSeconds,captureDefenseSeconds,won:run.result?.won===true,phase:run.phase,room:run.roomIndex+1,hp:run.player.hp,time:run.time,rooms:run.roomHistory.length,boundaries,history};
 }
 if(process.argv[1]===new URL(import.meta.url).pathname){
  const {writeFile}=await import('node:fs/promises');

@@ -2,6 +2,8 @@ function trimmedEquals(text,expected){let start=0,end=text.length;while(start<en
 function isCssSpace(c){return c===32||c>=9&&c<=13||c===160||c===5760||c>=8192&&c<=8202||c===8232||c===8233||c===8239||c===8287||c===12288||c===65279;}
 const PSEUDOS=Object.freeze(['::before','::after']);
 const SUBTREE_ANIMATIONS=Object.freeze({subtree:true});
+// Non-global matcher: reuse its compiled form without per-inspection RegExp objects.
+const TRANSPARENT_COLOR=/^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$|^transparent$/;
 function blank(text){if(typeof text!=='string')return false;for(let i=0;i<text.length;i++)if(!isCssSpace(text.charCodeAt(i)))return false;return true;}
 function emptyAttribute(element,name){const value=element.getAttribute(name);return value===null||value==='';}
 function zeroTransitions(text){
@@ -78,7 +80,7 @@ function auxiliaryKind(element, document, window) { // 只判本次body直接附
   if (!emptyAttribute(element,'src') || element.hasAttribute('srcdoc') || element.tagName === 'SCRIPT' && !emptyAttribute(element,'type') || typeof element.getAnimations !== 'function') return null; // 不取script文字、frame文件或動畫時間。
   const animations = element.getAnimations(SUBTREE_ANIMATIONS); if (!Array.isArray(animations) || animations.length !== 0) return null; // 包含pseudo的當前動畫必為零；不遍歷任何動畫物件，也不停止它。
   const style = window.getComputedStyle(element), script = element.tagName === 'SCRIPT', visibility = script ? 'visible' : 'hidden'; // 一次本體CSSOM，另兩次pseudo，沒有全頁動畫掃描。
-  if (!plain(style) || !effectsOkay(style) || style.contentVisibility !== 'visible' || style.display !== (script ? 'none' : 'block') || style.visibility !== visibility || style.position !== (script ? 'static' : 'absolute') || style.backgroundImage !== 'none' || !/^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$|^transparent$/.test(style.backgroundColor) || (style.borderTopWidth!=='0px'||style.borderRightWidth!=='0px'||style.borderBottomWidth!=='0px'||style.borderLeftWidth!=='0px') || style.animationName !== 'none' || !zeroTransitions(style.transitionDuration)) return null; // 非原形狀或外伸樣式立即拒，不用透明/位置小當藉口。
+  if (!plain(style) || !effectsOkay(style) || style.contentVisibility !== 'visible' || style.display !== (script ? 'none' : 'block') || style.visibility !== visibility || style.position !== (script ? 'static' : 'absolute') || style.backgroundImage !== 'none' || !TRANSPARENT_COLOR.test(style.backgroundColor) || (style.borderTopWidth!=='0px'||style.borderRightWidth!=='0px'||style.borderBottomWidth!=='0px'||style.borderLeftWidth!=='0px') || style.animationName !== 'none' || !zeroTransitions(style.transitionDuration)) return null; // 非原形狀或外伸樣式立即拒，不用透明/位置小當藉口。
   for (let i=0;i<PSEUDOS.length;i++) { const value = window.getComputedStyle(element, PSEUDOS[i]); if (value.content!=='none'&&value.content!=='normal' || value.display !== 'inline' || value.visibility !== visibility || value.backgroundImage !== 'none' || value.boxShadow !== 'none') return null; } // 只判不生成pseudo內容，不讀其文字或圖網址。
   const rects = element.getClientRects(), box = element.getBoundingClientRect(); if (rects.length !== (script ? 0 : 1) || !box || !Number.isFinite(box.left)||!Number.isFinite(box.top)||!Number.isFinite(box.right)||!Number.isFinite(box.bottom)||!Number.isFinite(box.width)||!Number.isFinite(box.height)) return null; // 每根只兩次幾何API，非finite一律拒。
   return script ? (box.left===0&&box.top===0&&box.right===0&&box.bottom===0&&box.width===0&&box.height===0) ? 'script-nonpaint' : null : box.left === 0 && box.top === 0 && box.right === 1 && box.bottom === 1 && box.width === 1 && box.height === 1 ? 'iframe-hidden-1px' : null; // 嚴格原角落1px及hidden，移動或放大不容差救援。
@@ -175,7 +177,7 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
   consume(records, validating, snapshot) { // callback與present共用一次當前有限快照，最多32筆，不借延時追認。
     if(records.length>32)this.boundsDirty=true;
     let changed = records.length > 32, boundsChanged=changed; if (changed) this.structureUncertain = true; const current = snapshot || this.inspectRoots(); // 超量仍永久拒；每批最多一次body快照，不按record倍增。
-    for(let i=0;i<Math.min(records.length,32);i++){const record=records[i],safe=record.type==='attributes'&&!this.rootNodes.has(record.target)?this.attributeSafe(record):false;if(this.boundsChanged(record,safe)){if(record.type!=='childList'||!this.invalidateEntry(record.target))this.boundsDirty=true;boundsChanged=true;} // 固定資料工作上限。
+    for(let i=0;i<Math.min(records.length,32);i++){const record=records[i],safe=record.type==='attributes'&&!this.rootNodes.has(record.target)?this.attributeSafe(record):false;if(this.boundsChanged(record,safe)){if(!this.invalidateEntry(record.target))this.boundsDirty=true;boundsChanged=true;} // 固定資料工作上限。
       if (record.target === this.document.head) { this.headChanged = true; changed = true; continue; } // head政策原文保留，連非繪製script也無例外。
       if (current.valid && current.auxiliaries.rootAuxHas(record.target) && (record.type==='attributes'||record.type==='childList')) continue; // 只當次驗得的直接body同根例外；未知後代或element子樹不會進集合。
       if (record.type === 'attributes') { if (this.rootNodes.has(record.target)) changed = true; else if (!safe && !this.overlay.contains(record.target)) { this.structureUncertain = true; changed = true; } continue; } // 根樣式下次重驗，未知內層保守鎖住。

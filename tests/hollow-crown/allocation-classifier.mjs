@@ -24,4 +24,10 @@ for(const name of ['advanceWaveArrival','writePerformanceStart','writeUpdateElap
 for(const name of ['writeUpdateDelta','writeRenderDelta','writeTimingSample','prepareShapeDistance','typedCircleHits','typedRingHits'])additionalHot.add(name);
 for(const name of ['hudHpIndex','toastExpired'])additionalHot.add(name);
 
-for(const name of ['prepareConeAngle','prepareConeTrig','prepareConeArc','prepareConeRadius'])additionalHot.add(name);
+for(const name of ['prepareConeAngle','prepareConeTrig','prepareConeArc','prepareConeRadius','prepareConeSpread'])additionalHot.add(name);
+
+// Typed actor LOS retains every sampled leaf in the inclusive release gate.
+additionalHot.add('lineClearTyped');
+
+// Extraction must never remove new kernels from inclusive coverage.
+for(const name of ['positiveRenderDelta','captureBillboardOrientation','coneSpreadWithin'])additionalHot.add(name);

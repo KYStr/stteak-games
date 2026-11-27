@@ -26,3 +26,10 @@ test('boot navigates to the game origin before storage sampling and renderer rea
  await bootMotionPage(page,'fixture',samples,'boot',async()=>calls.push('renderer ready'));
  assert.deepEqual(calls,['navigate','emulate resolved','media observed','media observed','renderer ready']);
 });
+
+test('graphics recovery redelivers and acknowledges target media before renderer/settings checks',async()=>{
+ const {recoverMotionPage}=await import('../../hollow-crown/motion-observations.mjs');let delivered=false;const calls=[],samples=[];
+ const page={evaluate:async()=>({media:delivered}),emulateMedia:async({reducedMotion})=>{assert.equal(reducedMotion,'reduce');delivered=true;calls.push('override');},waitForFunction:async()=>{assert.equal(delivered,true);calls.push('acknowledge');}};
+ await recoverMotionPage(page,'reduce',samples,'graphics',async()=>calls.push('ready'));
+ assert.deepEqual(calls,['override','acknowledge','acknowledge','ready']);
+});

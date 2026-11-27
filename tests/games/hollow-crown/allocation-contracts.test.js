@@ -57,7 +57,7 @@ test('frame orchestration retains independent samples, appended events, HUD cade
  const calls=[],frameClock=new Float64Array(11);frameClock[0]=100;frameClock[9]=223.456;
  const run={phase:'combat',player:{},events:[],tutorial:true},input={},cue={};let sampled=10;
  const context={frameClock,frameClockBits:new Uint16Array(frameClock.buffer),run,paused:false,overlay:'',disposed:false,document:{hidden:false},profile:{settings:{autoAim:true}},toastUntil:999,toastNode:{hidden:true},camp:{},
-  timing:{frames:{pushFrom(clock,index,scale){calls.push('frame');assert.equal(clock[index]*scale,123.45599999999999);}},updates:{values:new Float64Array(3),cursor:0,length:0}},
+  timing:{frames:{pushFrom(clock,index,scale){calls.push('frame');assert.equal(clock[index]*scale,123.45599999999999);}},updates:new NumericRing(3)},
   controls:{read(player,autoAim){calls.push('input');assert.equal(player,run.player);assert.equal(autoAim,true);return input;}},
   performance:{now(){calls.push('now');const value=sampled;sampled+=3;return value;}},
   stepFromClock(state,controls,clock,index){calls.push('step');assert.equal(state,run);assert.equal(controls,input);assert.equal(clock[index],.12345599999999998);run.events.push('first');},

@@ -1,0 +1,187 @@
+{
+  "revision": "ffb4c98",
+  "mode": "deterministic rules equivalence; no live evidence",
+  "cases": [
+    {
+      "difficulty": "pilgrim",
+      "seed": 72,
+      "strategy": "mobility",
+      "ticks": 41495,
+      "comparisons": 43,
+      "rooms": 14,
+      "won": true,
+      "hp": 76.51500000000001
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 72,
+      "strategy": "counter",
+      "ticks": 40895,
+      "comparisons": 42,
+      "rooms": 14,
+      "won": true,
+      "hp": 106.93500000000002
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 72,
+      "strategy": "burn",
+      "ticks": 40025,
+      "comparisons": 42,
+      "rooms": 14,
+      "won": true,
+      "hp": 120
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 4837,
+      "strategy": "mobility",
+      "ticks": 42665,
+      "comparisons": 44,
+      "rooms": 14,
+      "won": true,
+      "hp": 70.02500000000003
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 4837,
+      "strategy": "counter",
+      "ticks": 39715,
+      "comparisons": 41,
+      "rooms": 14,
+      "won": true,
+      "hp": 106.93500000000002
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 4837,
+      "strategy": "burn",
+      "ticks": 39488,
+      "comparisons": 41,
+      "rooms": 14,
+      "won": true,
+      "hp": 120
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 271828,
+      "strategy": "mobility",
+      "ticks": 40585,
+      "comparisons": 42,
+      "rooms": 14,
+      "won": true,
+      "hp": 101.42500000000001
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 271828,
+      "strategy": "counter",
+      "ticks": 40795,
+      "comparisons": 42,
+      "rooms": 14,
+      "won": true,
+      "hp": 106.93500000000002
+    },
+    {
+      "difficulty": "pilgrim",
+      "seed": 271828,
+      "strategy": "burn",
+      "ticks": 40295,
+      "comparisons": 42,
+      "rooms": 14,
+      "won": true,
+      "hp": 120
+    },
+    {
+      "difficulty": "standard",
+      "seed": 72,
+      "strategy": "mobility",
+      "ticks": 39466,
+      "comparisons": 41,
+      "rooms": 12,
+      "won": false,
+      "hp": 0
+    },
+    {
+      "difficulty": "standard",
+      "seed": 72,
+      "strategy": "counter",
+      "ticks": 39890,
+      "comparisons": 41,
+      "rooms": 12,
+      "won": false,
+      "hp": 0
+    },
+    {
+      "difficulty": "standard",
+      "seed": 72,
+      "strategy": "burn",
+      "ticks": 41145,
+      "comparisons": 43,
+      "rooms": 14,
+      "won": true,
+      "hp": 25
+    },
+    {
+      "difficulty": "standard",
+      "seed": 4837,
+      "strategy": "mobility",
+      "ticks": 44990,
+      "comparisons": 46,
+      "rooms": 12,
+      "won": false,
+      "hp": 0
+    },
+    {
+      "difficulty": "standard",
+      "seed": 4837,
+      "strategy": "counter",
+      "ticks": 35426,
+      "comparisons": 37,
+      "rooms": 11,
+      "won": false,
+      "hp": 0
+    },
+    {
+      "difficulty": "standard",
+      "seed": 4837,
+      "strategy": "burn",
+      "ticks": 41398,
+      "comparisons": 43,
+      "rooms": 14,
+      "won": true,
+      "hp": 64
+    },
+    {
+      "difficulty": "standard",
+      "seed": 271828,
+      "strategy": "mobility",
+      "ticks": 39229,
+      "comparisons": 41,
+      "rooms": 11,
+      "won": false,
+      "hp": 0
+    },
+    {
+      "difficulty": "standard",
+      "seed": 271828,
+      "strategy": "counter",
+      "ticks": 39145,
+      "comparisons": 41,
+      "rooms": 14,
+      "won": true,
+      "hp": 8
+    },
+    {
+      "difficulty": "standard",
+      "seed": 271828,
+      "strategy": "burn",
+      "ticks": 39418,
+      "comparisons": 41,
+      "rooms": 14,
+      "won": true,
+      "hp": 64
+    }
+  ],
+  "passed": true
+}

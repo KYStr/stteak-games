@@ -27,7 +27,9 @@ let store;try{store=new SaveStore();}catch{store=new SaveStore({getItem(){throw 
 const profile=store.load();
 const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
 if(!profile.settings.reducedMotionExplicit)profile.settings.reducedMotion=motionPreference.matches;
-const onMotionChange=()=>{if(!profile.settings.reducedMotionExplicit){profile.settings.reducedMotion=motionPreference.matches;const checkbox=document.querySelector('[data-setting="reducedMotion"]');if(checkbox)checkbox.checked=motionPreference.matches;}};
+function syncMotionPresentation(){document.documentElement.dataset.reducedMotion=String(profile.settings.reducedMotion);}
+syncMotionPresentation();
+const onMotionChange=()=>{if(!profile.settings.reducedMotionExplicit){profile.settings.reducedMotion=motionPreference.matches;syncMotionPresentation();const checkbox=document.querySelector('[data-setting="reducedMotion"]');if(checkbox)checkbox.checked=motionPreference.matches;}};
 motionPreference.addEventListener('change',onMotionChange);
 let run=null, runId=null, credited={rooms:0,parries:0,flawless:0}, paused=false, overlay='camp', returnTo='camp', replaceReward=null, toastUntil=0, lastPhase='', lastRoom='', disposed=false;
 let touchActive=matchMedia('(pointer: coarse)').matches;
@@ -206,7 +208,7 @@ function prepareHpLabels(pv){
   const max=pv[4]|0;
   if(!hudHpLabels||hudHpMax!==max){
     hudHpMax=max;hudHpLabels=max===120?hudHpText:hudHpTables.get(max);
-    if(!hudHpLabels){hudHpLabels=Array.from({length:Math.max(0,max)+1},(_,i)=>`${i} / ${max}`);hudHpTables.set(max,hudHpLabels);}
+    if(!hudHpLabels){hudHpLabels=new Array(Math.max(0,max)+1);for(let i=0;i<hudHpLabels.length;i++)hudHpLabels[i]=`${i} / ${max}`;hudHpTables.set(max,hudHpLabels);}
   }
 }
 function hudEnergyChanged(){
@@ -311,10 +313,10 @@ $('overlay').addEventListener('change',e=>{
   if(c){config[c]=c==='seed'?Math.max(1,Math.min(2147483647,Number(el.value)||1)):el.value;updateConfigNote();return;}
   if(!key)return;if(key==='skin'){profile.selectedSkin=el.value;camp.player.skin=el.value;if(run)run.player.skin=el.value;}
   else profile.settings[key]=el.type==='checkbox'?el.checked:NUMERIC_SETTINGS.includes(key)?Number(el.value):el.value;
-  if(key==='reducedMotion')profile.settings.reducedMotionExplicit=true;
+  if(key==='reducedMotion'){profile.settings.reducedMotionExplicit=true;syncMotionPresentation();}
   sound.update(profile.settings);if(key==='quality')view.setQuality(profile.settings.quality);persist(); // 非品質設定不重套同值；原音訊與保存順序不變。
 });
-$('overlay').addEventListener('input',e=>{const key=e.target.dataset.setting;if(!VOLUME_SETTINGS.includes(key))return;profile.settings[key]=Number(e.target.value);sound.update(profile.settings);e.target.parentElement.querySelector('span').textContent=`${Math.round(profile.settings[key]*100)}%`;});
+$('overlay').addEventListener('input',e=>{const key=e.target.dataset.setting;if(key==='reducedMotion'){profile.settings.reducedMotion=e.target.checked;profile.settings.reducedMotionExplicit=true;syncMotionPresentation();sound.update(profile.settings);persist();return;}if(!VOLUME_SETTINGS.includes(key))return;profile.settings[key]=Number(e.target.value);sound.update(profile.settings);e.target.parentElement.querySelector('span').textContent=`${Math.round(profile.settings[key]*100)}%`;});
 $('pause-button').onclick=()=>pause();
 document.addEventListener('visibilitychange',()=>{clearWarningCue();if(document.hidden){if(run&&run.phase!=='result')pause();else sound.pause();}}); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
 window.addEventListener('blur',()=>{clearWarningCue();if(run&&run.phase!=='result'&&!paused)pause();else sound.pause();}); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
@@ -370,7 +372,13 @@ function dispatchEventCue(event){sound.cue(event.type,event.cue==='phase'||event
 try{
   view=new SceneView($('world'),{frameClock,quality:profile.settings.quality,onCueClear:()=>warningCueUI.clear(),onAssetError:()=>{assetNotice='石材貼圖載入失敗，已使用基礎材質繼續。可於設定重新載入頁面，存檔保留。';notice();}}); // SceneView自身完成一次初始品質套用，不再立即重複。
   const startupVisibility=$('world').style.visibility;$('world').style.visibility='hidden';
-  try{await warmExpedition(view,camp,(cue,enabled)=>warningCueUI.present(cue,enabled));}
+  try{await warmExpedition(view,camp,(cue,enabled,state)=>{
+    // Controls are not installed yet. Warm production HUD and panel formatting
+    // with a temporary disposable run; never call persistence or phase actions.
+    const previousRun=run;
+    try{if(state){run=state;updateHud();if(['reward','route','result'].includes(state.phase))renderPanel(state.phase);}warningCueUI.present(cue,enabled);}
+    finally{run=previousRun;}
+  });}
   finally{$('world').style.visibility=startupVisibility;}
   controls=new Controls($('world'),view,{pause:()=>back(),gesture:()=>sound.unlock(),enabled:()=>!renderUnavailable&&!!run&&!paused&&!overlay&&ACTIVE_PHASES.includes(run.phase)});
   setOverlay('camp');notice();$('build-label').textContent=`HOLLOW CROWN ${VERSION} · 本機存檔`;

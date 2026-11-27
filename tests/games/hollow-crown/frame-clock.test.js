@@ -1,3 +1,4 @@
+import {NumericRing} from '../../../public/games/hollow-crown/ring-buffer.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -22,7 +23,7 @@ test('typed RAF timestamp preserves one scheduled frame, update-only timing and 
  let scheduled=0,updates=0,presentations=0,elapsed=0;const samples=[],clocks=[],clock=new Float64Array(11),state={phase:'tutorial',tutorial:{},player:{},events:[]};
  const context={disposed:false,renderUnavailable:false,frameClock:clock,frameClockBits:new Uint16Array(clock.buffer),document:{hidden:false},overlay:null,paused:false,run:state,camp:{},toastUntil:1000,profile:{settings:{autoAim:true}},
   requestAnimationFrame(callback){assert.equal(typeof callback,'function');return ++scheduled;},performance:{now(){elapsed+=3;return elapsed;}},writePerformanceNow(slots,index,start=-1){slots[index]=context.performance.now()-(start<0?0:slots[start]);},controls:{read(){return{};}},stepFromClock(run,input,work,index){assert.equal(run,state);clocks.push(work[index]);updates++;},
-  timing:{frames:{pushFrom(){}},updates:{values:new Float64Array(4),cursor:0,length:0}},syncPhase(){},updateHud(){},$(){return{hidden:true};},
+  timing:{frames:{pushFrom(){}},updates:new NumericRing(4)},syncPhase(){},updateHud(){},$(){return{hidden:true};},
   view:{recordFrame(){},render(run,work){elapsed+=50;assert.equal(run,state);assert.equal(work[8],.016);return null;}},warningCueUI:{present(){presentations++;}}};
  vm.runInNewContext(readFileSync(new URL('../../../public/games/hollow-crown/performance-clock.js',import.meta.url),'utf8').replaceAll('export function','function')+frameSource+';tick(16);',context);assert.equal(scheduled,1);assert.equal(clock[10],1);assert.equal(updates,1);assert.deepEqual(clocks,[.016]);assert.equal(context.timing.updates.values[0],3);assert.equal(context.timing.updates.length,1);assert.equal(presentations,1);assert.equal(clock[9],16);
  context.overlay='pause';vm.runInNewContext('tick(32)',context);assert.equal(scheduled,2);assert.equal(updates,1);assert.equal(presentations,1);

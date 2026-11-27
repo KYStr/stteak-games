@@ -8,7 +8,7 @@ export function observeBossPhases(){
       if(!state.pending&&!snap.paused&&!snap.overlay)for(const boss of snap.run?.enemies||[]){
         if(boss.hp<=0||!['regent','arbiter'].includes(boss.type))continue;
         const key=boss.type+'-phase-'+boss.phase;if(state.observed.some(p=>p.key===key))continue;
-        const boundary={key,at:snap.run.time};state.observed.push(boundary);
+        const boundary={key,id:boss.id,boss:boss.type,phase:boss.phase,at:snap.run.time};state.observed.push(boundary);
         // stop releases every held key before the ordinary pause UI is invoked.
         window.acceptancePilot?.stop();document.querySelector('#pause-button').click();
         state.pending=boundary;break;

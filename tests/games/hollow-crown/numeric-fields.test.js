@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ownNumericFields,ownTypedNumericFields,numericStorage,numericTypeStorage} from '../../../public/games/hollow-crown/numeric-fields.js';
+
+test('restored entities share accessors while cached numbers and nullable state stay owner-local',()=>{
+ const first={x:.25,optional:null},second={x:-0,optional:'second'};
+ const a=ownTypedNumericFields(first,['x','optional']),b=ownTypedNumericFields(second,['x','optional']);
+ for(const key of ['x','optional']){
+  const left=Object.getOwnPropertyDescriptor(first,key),right=Object.getOwnPropertyDescriptor(second,key);
+  assert.equal(left.get,right.get);assert.equal(left.set,right.set);
+ }
+ a[0]=1/7;b[0]=-0;assert.equal(first.x,1/7);assert.ok(Object.is(second.x,-0));
+ first.optional=Infinity;second.optional=NaN;assert.equal(first.optional,Infinity);assert.ok(Number.isNaN(second.optional));
+ first.optional=null;assert.equal(first.optional,null);assert.ok(Number.isNaN(second.optional));
+ assert.equal(numericTypeStorage(first)[1],0);assert.equal(numericTypeStorage(second)[1],1);
+ assert.deepEqual(structuredClone(first),{x:1/7,optional:null});
+});
 test('numeric layout preparation preserves identity, descriptors, absent fields and serialized schema',()=>{
  const value={x:-0,z:.25,time:0,nan:NaN,infinity:Infinity,optional:null,text:'keep'},keys=Object.keys(value),descriptors=Object.getOwnPropertyDescriptors(value),json=JSON.stringify(value);
  assert.equal(ownNumericFields(value,['x','z','time','nan','infinity','optional','text','absent']),value);
@@ -37,6 +51,21 @@ test('typed shape geometry exactly matches scalar outcomes across boundaries and
   const target={x:attack.x+Math.sin(heading)*distance,z:attack.z+Math.cos(heading)*distance,radius};
   const expected=shapeHits(attack,target);ownTypedNumericFields(attack,keys);ownTypedNumericFields(target,['x','z','angle','hp','maxHp','radius']);
   assert.equal(shapeHits(attack,target),expected,`${shape} case ${i}`);
+ }
+});
+
+test('typed cone spread preserves numeric defaults and inclusive angular boundaries',async()=>{
+ const {shapeHits}=await import('../../../public/games/hollow-crown/rules.js');
+ const keys=['x','z','heading','range','width','angle','radius','innerRadius'];
+ for(const angle of [0,-0,NaN,Infinity,-Infinity,1.2,-1.2,Number.MIN_VALUE])
+ for(const heading of [0,-0,Math.PI,1.23456789])
+ for(const distance of [.43,1,4,4.43,4.430000000001])
+ for(const offset of [-Math.PI,-.6-1e-12,-.6,0,.6,.6+1e-12,Math.PI]){
+  const attack={shape:'cone',x:0,z:0,heading,range:4,width:0,angle,radius:4,innerRadius:0};
+  const target={x:Math.sin(heading+offset)*distance,z:Math.cos(heading+offset)*distance,radius:.43};
+  const expected=shapeHits(attack,target);
+  ownTypedNumericFields(attack,keys);ownTypedNumericFields(target,['x','z','angle','hp','maxHp','radius']);
+  assert.equal(shapeHits(attack,target),expected,`${angle}/${heading}/${distance}/${offset}`);
  }
 });
 

@@ -3,6 +3,24 @@ import * as THREE from '../../../public/games/hollow-crown/vendor/three.module.j
 import {ownTransforms,ownVector,prepareActorPresentation,prepareActorMatrices} from '../../../public/games/hollow-crown/actor-matrices.js';
 import {SceneView} from '../../../public/games/hollow-crown/scene.js';
 import {ownTypedNumericFields} from '../../../public/games/hollow-crown/numeric-fields.js';
+test('startup capture compilation restores measured viewport after success and failure',()=>{
+ for(const fail of [false,true]){
+  const state={settings:{quality:'auto'}},clock=new Float64Array(11),sizes=[],buffers=[],qualities=[],submitted=[],deltas=[];clock[8]=1/60;let restored=0,compiled=0;
+  const view=Object.assign(Object.create(SceneView.prototype),{
+   scene:{},camera:{},preferredQuality:'auto',setQuality(q){qualities.push(q);this.preferredQuality=q;},resizeViewport(w,h){sizes.push([w,h]);},resize(){restored++;},
+   render(s,c,enabled){assert.equal(s,state);assert.equal(c,clock);assert.equal(enabled,false);deltas.push(c[8]);return null;},
+   renderer:{setDrawingBufferSize(w,h,ratio){buffers.push([w,h,ratio]);},compile(){if(fail)throw Error('compile failed');compiled++;}}
+  });
+  const action=()=>view.warmCaptureVariants(state,clock,(cue,enabled,s)=>submitted.push(s));
+  if(fail)assert.throws(action,/compile failed/);else action();
+  assert.equal(restored,1);
+  assert.deepEqual(sizes,fail?[[1280,720]]:[[1280,720],[1920,1080],[1280,720],[1920,1080]]);
+  assert.equal(compiled,fail?0:8);assert.deepEqual(submitted,fail?[]:Array(8).fill(state));
+  assert.deepEqual(buffers,fail?[[1280,720,1]]:[[1280,720,1],[1600,900,1],[1280,720,1],[1600,900,1]]);
+  assert.deepEqual(qualities,fail?['high','auto']:['high','low','auto']);assert.equal(state.settings.quality,'auto');assert.equal(view.preferredQuality,'auto');
+  assert.deepEqual(deltas,fail?[0]:[0,1/60,0,1/60,0,1/60,0,1/60]);assert.equal(clock[8],1/60);
+ }
+});
 test('objective presentation reads current typed targets and charge without scalar getter crossings',()=>{
  const markers=Array.from({length:2},()=>({group:ownTransforms(new THREE.Group()),core:ownTransforms(new THREE.Object3D()),ring:ownTransforms(new THREE.Mesh(new THREE.RingGeometry(.5,1),new THREE.MeshBasicMaterial()))}));
  const target={x:2,z:-3,progress:.5,done:false},objective={kind:'beacons',targets:[target],chargeRequired:2},tv=ownTypedNumericFields(target,['x','z','progress','hp']),ov=ownTypedNumericFields(objective,['completed','chargeRequired','timer','cycles']);
@@ -72,6 +90,7 @@ test('stationary actors keep their mixer advancing and warning windups keep puls
 test('camera tracking updates world matrices while stationary zoom avoids redundant projection work',()=>{
  const camera=ownTransforms(new THREE.OrthographicCamera()),dustDummy=new THREE.Object3D(),dustNodes=prepareActorMatrices(dustDummy),view=Object.assign(Object.create(SceneView.prototype),{camera,aspect:16/9,lookTarget:ownVector(new THREE.Vector3()),focus:ownVector(new THREE.Vector3()),motionClock:new Float64Array(1),motionWork:new Float64Array(16),cameraWork:new Float64Array(17),projectionWork:new Float64Array(6),cameraShake:{age:.18,duration:.18,strength:0,offset:ownVector(new THREE.Vector3())},obstacles:[],quality:'low',dust:new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial(),38),dustDummy,dustNodes});view.motionWork[0]=NaN;view.motionWork[1]=NaN;
  let projections=0;const original=camera.updateProjectionMatrix.bind(camera);camera.updateProjectionMatrix=()=>{projections++;original();};
+ view.cameraZoom=ownTypedNumericFields(camera,['zoom']);
  const state={phase:'combat'},p={x:0,z:0},settings={reducedMotion:true};view.updateSceneMotion(state,p,settings,.02,false);assert.equal(projections,1);const before=camera.matrixWorld.clone();p.x=3;view.updateSceneMotion(state,p,settings,.02,false);assert.equal(projections,1);assert.notDeepEqual(camera.matrixWorld.elements,before.elements);assert.equal(camera.zoom,1.18);
  view.aspect=1;view.updateSceneMotion(state,p,settings,.02,false);assert.equal(projections,2);
 });
@@ -140,6 +159,7 @@ test('typed motion projection retains pinned matrix operations and never exposes
 test('owned motion frame projects moving obstacles directly and preserves occlusion blending',()=>{
  const camera=ownTransforms(new THREE.OrthographicCamera(-15,15,10,-10,.1,100)),dustDummy=new THREE.Object3D(),dustNodes=prepareActorMatrices(dustDummy),obstacles=[0,1].map(i=>({group:ownTransforms(new THREE.Group()),height:i?2:3,w:2,materials:[new THREE.MeshStandardMaterial()]})),view=Object.assign(Object.create(SceneView.prototype),{camera,aspect:16/9,lookTarget:ownVector(new THREE.Vector3()),focus:ownVector(new THREE.Vector3()),motionClock:new Float64Array(1),motionWork:new Float64Array(16),cameraWork:new Float64Array(17),projectionWork:new Float64Array(6),motionPoint:new Float64Array(3),cameraShake:{age:.18,duration:.18,strength:0,offset:ownVector(new THREE.Vector3())},obstacles,quality:'low',dust:new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial(),38),dustDummy,dustNodes});
  camera.position.set(0,23,22);view.motionWork[0]=NaN;view.motionWork[1]=NaN;view.projectMotionPoint=()=>{throw Error('ordinary frame called polymorphic adapter');};const playerPoint=new THREE.Vector3(),obstaclePoint=new THREE.Vector3();
+ view.cameraZoom=ownTypedNumericFields(camera,['zoom']);
  for(const x of [0,2,-3]){const p={x,z:1};obstacles[0].group.position.set(x,0,2);obstacles[1].group.position.set(8,0,-5);const before=obstacles.map(o=>o.materials[0].opacity);view.updateSceneMotion({phase:'combat'},p,{reducedMotion:true},.02,false);playerPoint.set(p.x,.9,p.z).project(camera);assert.deepEqual([...view.projectionWork.slice(0,3)],playerPoint.toArray());
   for(let i=0;i<obstacles.length;i++){const o=obstacles[i];obstaclePoint.set(o.group.position.x,o.height*.55,o.group.position.z).project(camera);const occluded=o.group.position.z>p.z-.3&&Math.abs(obstaclePoint.x-playerPoint.x)<.07+o.w/28&&Math.abs(obstaclePoint.y-playerPoint.y)<.09+o.height/20,expected=before[i]+((occluded?.24:1)-before[i])*Math.min(1,.02*12);assert.equal(o.materials[0].opacity,expected);assert.equal(o.materials[0].depthWrite,expected>.97);}
  }
@@ -213,4 +233,43 @@ test('spark kernel preserves all seven uploaded transforms as effects age and re
   }
  }
  state.settings.flash=false;view.updatePresentation(state,view.liveStamp,false);assert.equal(view.sparkBatch.count,0);assert.equal(view.sparkBatch.visible,false);
+});
+
+test('startup reset releases the surviving player numeric owner and restores camp presentation',()=>{
+ const disposable={player:true},actor={numericOwner:disposable,numericValues:new Float64Array([42]),lastAttack:{},current:'charge',first:false,mixer:{stopAllAction(){},setTime(time){assert.equal(time,0);}}};
+ const view=Object.assign(Object.create(SceneView.prototype),{focus:{values:new Float64Array([4,5,6])},lookTarget:{values:new Float64Array([1,2,3])},camera:new THREE.OrthographicCamera(),cameraZoom:new Float64Array([1.2]),motionClock:new Float64Array([10]),motionWork:new Float64Array(19).fill(3),cameraShake:{values:new Float64Array([8,9,10]),offset:{values:new Float64Array([1,2,3])}},actorList:[actor],frames:{length:100,cursor:40},renderTimes:{length:100,cursor:40},frameCount:100,warningCue:{invalidate(){this.invalidated=true;}}});
+ view.resetStartupPresentation();
+ assert.equal(actor.numericOwner,null);assert.equal(actor.numericValues,undefined);assert.equal(actor.lastAttack,null);assert.equal(actor.current,null);assert.equal(actor.first,true);
+ assert.deepEqual(view.camera.position.toArray(),[0,23,22]);assert.deepEqual(Array.from(view.focus.values),[0,0,0]);assert.deepEqual(Array.from(view.lookTarget.values),[0,0,0]);assert.equal(view.cameraZoom[0],1);assert.equal(view.motionClock[0],0);assert.ok(Number.isNaN(view.motionWork[0]));assert.ok(Number.isNaN(view.motionWork[1]));assert.ok(view.motionWork.slice(2).every(value=>value===0));assert.equal(view.cameraShake.values[0],9);assert.equal(view.cameraShake.values[2],0);assert.ok(view.cameraShake.offset.values.every(value=>value===0));assert.equal(view.frames.length,0);assert.equal(view.renderTimes.length,0);assert.equal(view.frameCount,0);assert.equal(view.warningCue.invalidated,true);
+});
+
+test('camp releases warning owners while retaining bounded reusable programs and geometry',()=>{
+ const view=Object.assign(Object.create(SceneView.prototype),{warningGroups:new Map(),actors:new Map(),scene:new THREE.Scene(),sourceIds:new Map(),objectiveMarkers:[{group:{}},{group:{}}],hazardActor:{},projectileList:[],effectList:[],sparkBatch:{}});
+ const attack={shape:'cone',range:3,width:1,radius:3,angle:1.5,innerRadius:0};
+ view.warning({id:'retired',x:0,z:0,state:'telegraph',attack});
+ const record=view.warningGroups.get('retired'),geometry=record.geometries[0],material=record.group.children[0].material;
+ view.sourceIds.set(12,'12');view.updatePresentation({phase:'camp'},1,false);
+ assert.equal(view.warningGroups.size,0);assert.equal(view.sourceIds.size,0);assert.equal(record.attackRef,null);assert.equal(record.attackValues,undefined);assert.equal(record.owner,undefined);assert.equal(record.disposed,false);
+ view.warning({id:'next-run',x:0,z:0,state:'telegraph',attack:{...attack}});
+ assert.equal(view.warningGroups.get('next-run'),record);assert.equal(record.geometries[0],geometry);assert.equal(record.group.children[0].material,material);
+ view.removeWarning('next-run');view.clearWarningGeometryCache();assert.equal(view.warningGeometryCache.size,0);assert.equal(record.disposed,true);
+});
+
+test('startup fills every finite warning pool, uploads missing shield geometry and reuses all resources across restarts',()=>{
+ const view=Object.assign(Object.create(SceneView.prototype),{scene:new THREE.Scene(),camera:new THREE.Camera(),warningGroups:new Map(),warningList:[],warningGeometryCache:new Map(),motionClock:new Float64Array(1)});
+ const uploaded=new Set();let renders=0;
+ view.renderer={render(){renders++;for(const record of view.warningList){assert.equal(record.group.frustumCulled,false);for(const child of record.group.children){assert.equal(child.frustumCulled,false);uploaded.add(child.geometry);}}}};
+ // Include a hazard variant generated by normal startup simulation.
+ view.warning({id:'hazard',x:0,z:0,state:'telegraph',attack:{shape:'ring',range:18,width:1.2,angle:1.2,radius:8.2,innerRadius:3.1}});view.removeWarning('hazard');
+ view.warmWarningPools();assert.ok(renders>0);assert.ok(view.warningGeometryCache.has('cone:2.15:0.8:2.15:1.4:0'));assert.equal(view.warningGroups.size,0);assert.equal(view.warningList.length,0);
+ const identities=new Map();
+ for(const [signature,entry] of view.warningGeometryCache){assert.equal(entry.pool.length,4);assert.ok(entry.geometries.every(g=>uploaded.has(g)));identities.set(signature,[...entry.pool]);for(const record of entry.pool){assert.equal(record.attackRef,null);assert.equal(record.group.frustumCulled,true);assert.ok(record.group.children.every(child=>child.frustumCulled));}}
+ const geometries=uploaded.size;
+ for(let restart=0;restart<3;restart++)for(const [signature,entry] of view.warningGeometryCache){
+  const [shape,...dims]=signature.split(':'),[range,width,radius,angle,inner]=dims.map(Number);
+  for(let i=0;i<4;i++){const record=view.createWarningRecord('live-'+i,shape,range,width,radius,angle,inner,signature,false);assert.ok(identities.get(signature).includes(record));}
+  for(let i=0;i<4;i++)view.removeWarning('live-'+i);
+  assert.equal(entry.pool.length,4);assert.ok(entry.geometries.every(g=>uploaded.has(g)));
+ }
+ assert.equal(uploaded.size,geometries);view.clearWarningGeometryCache();assert.equal(view.warningGeometryCache.size,0);
 });

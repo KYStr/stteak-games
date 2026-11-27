@@ -4,7 +4,7 @@ export async function preparePilot(page) {
   if(await page.evaluate(()=>typeof window.createAcceptancePilot==='function'))return;
   await page.evaluate(async function installAcceptancePilotFactory() {
     const {findPath, lineClear, shapeHits}=await import('./rules.js');
-    window.createAcceptancePilot=()=>{
+    window.createAcceptancePilot=({defensive=false}={})=>{
     window.acceptancePilot?.stop();
     const held=new Set();let raf=0,stopped=false,lastTime=0,path=[],pathAge=0,lastRoom='',lastStep=-1;
     const key=(code,down)=>{if(held.has(code)===down)return;if(down)held.add(code);else held.delete(code);window.dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{code,key:code==='Space'?' ':code.replace('Key','').toLowerCase(),bubbles:true}));};
@@ -56,6 +56,7 @@ export async function preparePilot(page) {
         if(s.tutorial.step===3){attack=false;charge=false;}
         if(lastStep!==s.tutorial.step){lastStep=s.tutorial.step;release();}
       }
+      if(defensive){attack=false;charge=false;}
       key('KeyD',mx>.3);key('KeyA',mx<-.3);key('KeyS',mz>.3);key('KeyW',mz<-.3);
       key('KeyK',block);key('Space',dodge);
       if(charge)key('KeyJ',true);else{key('KeyJ',false);if(attack){key('KeyJ',true);}}
@@ -65,4 +66,4 @@ export async function preparePilot(page) {
   });
 }
 
-export async function installPilot(page){await preparePilot(page);await page.evaluate(()=>window.createAcceptancePilot());}
+export async function installPilot(page,options={}){await preparePilot(page);await page.evaluate(options=>window.createAcceptancePilot(options),options);}

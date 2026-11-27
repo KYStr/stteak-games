@@ -303,13 +303,14 @@ function rayResult(cache,slot,visible){
 }
 // The common player/target query can hit the owned-room cache without boxing
 // four coordinates into generic numeric call arguments. Misses retain the full
-// scalar LOS path, including caller-owned mutable-room behavior.
+// typed LOS path; caller-owned mutable rooms still bypass result caching.
 function lineClearActors(room,from,to,radius=.04){
   const f=numericStorage(from),t=numericStorage(to),cache=lineCaches.get(room);
   if(f&&t&&cache&&cache.revision===room.revision&&cache.obstacles===room.obstacles&&cache.count===room.obstacles.length){
     const values=cache.values;
     for(let i=0;i<cache.used;i++){const at=((cache.last-i+cache.used)%cache.used)*6;if(values[at]===f[0]&&values[at+1]===f[1]&&values[at+2]===t[0]&&values[at+3]===t[1]&&values[at+4]===radius){cache.last=at/6;return values[at+5]===1;}}
   }
+  if(f&&t)return lineClearTyped(room,f,t,radius);
   return lineClear(room,from,to,undefined,undefined,radius);
 }
 export function lineClear(room, ax, az, bx, bz, radius = .04) {
@@ -342,6 +343,40 @@ export function lineClear(room, ax, az, bx, bz, radius = .04) {
       if(pointBoxWithin(ax,az,left,right,top,bottom,rSq)||pointBoxWithin(bx,bz,left,right,top,bottom,rSq)||
          pointSegmentWithin(left,top,ax,az,dx,dz,lenSq,rSq)||pointSegmentWithin(right,top,ax,az,dx,dz,lenSq,rSq)||
          pointSegmentWithin(left,bottom,ax,az,dx,dz,lenSq,rSq)||pointSegmentWithin(right,bottom,ax,az,dx,dz,lenSq,rSq))return rayResult(cache,slot,false);
+    }
+  }
+  return rayResult(cache,slot,true);
+}
+
+// Actor callers keep their coordinates in owner-local typed scratch across the
+// cache-miss boundary. Public scalar LOS remains independently compatible.
+function lineClearTyped(room,from,to,radius){
+  if(!room||room.obstacles.length===0)return true;
+  const r=typeof radius==='number'?(radius<.001?.001:radius):Math.max(.001,radius);let cache=null,slot=0;
+  // Only rule-owned rooms have a managed revision. Caller-owned geometry stays
+  // uncached, so arbitrary external edits cannot reuse an unprovable result.
+  if(knownRooms.has(room)&&(room.revision===undefined||Number.isSafeInteger(room.revision))){
+    cache=lineCaches.get(room);
+    if(!cache){cache={revision:room.revision,obstacles:room.obstacles,count:room.obstacles.length,next:0,last:0,used:0,values:new Float64Array(48)};lineCaches.set(room,cache);}
+    if(cache.revision!==room.revision||cache.obstacles!==room.obstacles||cache.count!==room.obstacles.length){cache.revision=room.revision;cache.obstacles=room.obstacles;cache.count=room.obstacles.length;cache.next=0;cache.last=0;cache.used=0;}
+    const values=cache.values;
+    for(let i=0;i<cache.used;i++){const at=((cache.last-i+cache.used)%cache.used)*6;if(values[at]===from[0]&&values[at+1]===from[1]&&values[at+2]===to[0]&&values[at+3]===to[1]&&values[at+4]===r){cache.last=at/6;return values[at+5]===1;}}
+    slot=cache.next*6;values[slot]=from[0];values[slot+1]=from[1];values[slot+2]=to[0];values[slot+3]=to[1];values[slot+4]=r;
+  }
+  const dx=to[0]-from[0],dz=to[1]-from[1],lenSq=dx*dx+dz*dz,rSq=r*r,bounds=colliderBounds(room);
+  for(let i=0;i<room.obstacles.length;i++){
+    const o=room.obstacles[i];
+    if(Number.isFinite(o.r)){
+      const reach=o.r+r;if(pointSegmentWithin(o.x,o.z,from[0],from[1],dx,dz,lenSq,reach*reach))return rayResult(cache,slot,false);
+    }else{
+      const at=i*7,left=bounds?bounds[at+3]:o.x-o.w/2,right=bounds?bounds[at+4]:o.x+o.w/2,top=bounds?bounds[at+5]:o.z-o.d/2,bottom=bounds?bounds[at+6]:o.z+o.d/2;
+      if(segmentBox(from[0],from[1],dx,dz,left,right,top,bottom))return rayResult(cache,slot,false);
+      // Disjoint closed segments attain their minimum at an endpoint of either
+      // segment. Test endpoint-to-box and each corner-to-segment distance; unlike
+      // an expanded AABB this preserves the rounded corners and strict tangency.
+      if(pointBoxWithin(from[0],from[1],left,right,top,bottom,rSq)||pointBoxWithin(to[0],to[1],left,right,top,bottom,rSq)||
+         pointSegmentWithin(left,top,from[0],from[1],dx,dz,lenSq,rSq)||pointSegmentWithin(right,top,from[0],from[1],dx,dz,lenSq,rSq)||
+         pointSegmentWithin(left,bottom,from[0],from[1],dx,dz,lenSq,rSq)||pointSegmentWithin(right,bottom,from[0],from[1],dx,dz,lenSq,rSq))return rayResult(cache,slot,false);
     }
   }
   return rayResult(cache,slot,true);
@@ -397,7 +432,7 @@ function prepareShapeDistance(shape,a,t,radiusSlot,hasRange,hasRadius){
 function typedCircleHits(a,w,hasRadius){if(hasRadius)w[10]=a[6];else w[10]=w[4];return w[3]<=w[10]+w[0];}
 function typedRingHits(a,w){return w[3]<=a[6]+w[0]&&w[3]+w[0]>=a[7];}
 
-// Keep each trigonometric path small enough to retain unboxed intermediates.
+// Complete cone arithmetic in one numeric kernel; no fractional values cross calls.
 // Arithmetic order and inclusive shape boundaries match the public scalar path.
 function typedLineHits(a,w){
   w[10]=Math.sin(w[5]);w[11]=Math.cos(w[5]);w[6]=w[1]*w[10]+w[2]*w[11];
@@ -407,17 +442,18 @@ function typedLineHits(a,w){
 }
 function typedConeHits(a,w){
   if(w[3]>w[4]+w[0])return false;if(w[3]<=w[0])return true;
-  prepareConeAngle(w);prepareConeTrig(w);prepareConeArc(w);
-  prepareConeRadius(w);
-  w[10]=a[5];if(!w[10])w[10]=1.2;return w[9]<=w[10]/2+w[11];
+  prepareConeAngle(w);prepareConeTrig(w);prepareConeArc(w);prepareConeRadius(w);
+  return coneSpreadWithin(a,w);
 }
-
-// End each native-math path in owned storage before calling the next one;
-// the scalar reference order and boundary comparisons remain unchanged.
 function prepareConeAngle(w){w[8]=Math.atan2(w[1],w[2])-w[5];}
 function prepareConeTrig(w){w[10]=Math.sin(w[8]);w[11]=Math.cos(w[8]);}
 function prepareConeArc(w){w[9]=Math.abs(Math.atan2(w[10],w[11]));}
 function prepareConeRadius(w){w[10]=Math.min(1,w[0]/w[3]);w[11]=Math.asin(w[10]);}
+function coneSpreadWithin(a,w){
+  // Numeric falsey values are exactly zero and NaN. Compare as doubles rather
+  // than sending a fractional typed load through the generic truthiness path.
+  w[10]=a[5];if(w[10]===0||w[10]!==w[10])w[10]=1.2;return w[9]<=w[10]/2+w[11];
+}
 
 function killEnemy(state, enemy) {
   if (enemy.state === 'dead') return;

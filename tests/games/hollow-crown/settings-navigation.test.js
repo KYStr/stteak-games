@@ -8,14 +8,30 @@ const source=await readFile(new URL('../../../public/games/hollow-crown/main.js'
 test('real settings change handler persists both explicit motion choices through load and OS changes',()=>{
  for(const value of [false,true]){
   const data=new Map(),store=new SaveStore({getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value)});
-  const handlers={},context={profile:store.load(),NUMERIC_SETTINGS:['music','effects','practiceWindow'],sound:{update(){}},view:{setQuality(){}},persist(){assert.equal(store.save(context.profile),true);},$:()=>({addEventListener:(type,fn)=>handlers[type]=fn})};
+  const handlers={},context={document:{documentElement:{dataset:{}}},profile:store.load(),NUMERIC_SETTINGS:['music','effects','practiceWindow'],sound:{update(){}},view:{setQuality(){}},persist(){assert.equal(store.save(context.profile),true);},$:()=>({addEventListener:(type,fn)=>handlers[type]=fn})};
+  runInNewContext(source.slice(source.indexOf('function syncMotionPresentation(){'),source.indexOf('syncMotionPresentation();')) ,context);
   runInNewContext(source.slice(source.indexOf("$('overlay').addEventListener('change'"),source.indexOf("$('overlay').addEventListener('input'")),context);
   context.profile.settings.reducedMotion=!value;
   handlers.change({target:{dataset:{setting:'reducedMotion'},type:'checkbox',checked:value}});
+  assert.equal(context.document.documentElement.dataset.reducedMotion,String(value));
   context.profile=store.load();assert.equal(context.profile.settings.reducedMotionExplicit,true);assert.equal(context.profile.settings.reducedMotion,value);
   context.motionPreference={matches:!value};context.document={querySelector(){throw Error('explicit choice must not track OS');}};
   runInNewContext(source.slice(source.indexOf('const onMotionChange='),source.indexOf("motionPreference.addEventListener"))+'onMotionChange();',context);
   assert.equal(context.profile.settings.reducedMotion,value);assert.equal(store.load().settings.reducedMotionExplicit,true);
+ }
+});
+
+test('native checkbox input marks explicit and persists before its later change event',()=>{
+ const handlers={},context={profile:{settings:{reducedMotion:false,reducedMotionExplicit:false}},VOLUME_SETTINGS:[],document:{documentElement:{dataset:{}}},sound:{update(){}},persist(){context.saved=structuredClone(context.profile);},$:()=>({addEventListener:(type,fn)=>handlers[type]=fn})};
+ runInNewContext(source.slice(source.indexOf('function syncMotionPresentation(){'),source.indexOf('syncMotionPresentation();')),context);
+ runInNewContext(source.slice(source.indexOf("$('overlay').addEventListener('input'"),source.indexOf("$('pause-button').onclick")),context);
+ for(const checked of [true,false]){
+  context.profile.settings.reducedMotionExplicit=false;
+  handlers.input({target:{dataset:{setting:'reducedMotion'},checked}});
+  assert.equal(context.profile.settings.reducedMotionExplicit,true);
+  assert.equal(context.saved.settings.reducedMotionExplicit,true);
+  assert.equal(context.saved.settings.reducedMotion,checked);
+  assert.equal(context.document.documentElement.dataset.reducedMotion,String(checked));
  }
 });
 

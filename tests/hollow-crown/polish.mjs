@@ -6,7 +6,7 @@ import {captureFreshNotice} from './transient-observations.mjs';
 // Targeted visual assertions; the boss checkpoint is an offline fixture, not victory evidence.
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
-import {createRun,createObjective,startTutorial,step,chooseReward,chooseStory,enterRoom,checkpoint} from '../../public/games/hollow-crown/rules.js';
+import {createRun,createObjective,startTutorial,step,chooseReward,chooseStory,enterRoom,checkpoint,restoreRun} from '../../public/games/hollow-crown/rules.js';
 import {freshProfile} from '../../public/games/hollow-crown/storage.js';
 import {installPilot} from './browser-pilot.js';
 import {origin,url,artifact,harness} from './test-config.mjs';
@@ -93,7 +93,7 @@ try{
   await page.evaluate(value=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(value)),profile);
   await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');
   await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.phase==='combat'&&hollowCrownDiagnostics.snapshot().overlay==='');
-  await shot('boss-combat');
+  await installPilot(page);await shot('boss-combat');
   report.settingsNavigation=[await page.evaluate(()=>hollowCrownDiagnostics.snapshot())];
   assert.equal(report.settingsNavigation[0].overlay,'','boss remains live before Escape');
   assert.equal(report.settingsNavigation[0].run.phase,'combat');
@@ -102,7 +102,20 @@ try{
   await page.click('[data-action="settings"]');report.settingsNavigation.push(await page.evaluate(()=>hollowCrownDiagnostics.snapshot()));
   assert.equal(report.settingsNavigation.at(-1).overlay,'settings');await page.keyboard.press('Escape');assert.equal((await page.evaluate(()=>hollowCrownDiagnostics.snapshot())).overlay,'pause');
   // Stable tutorial play allows 30 seconds of real adaptation at each desktop size.
-  const load=async state=>{const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'visual-fixture',credited:{rooms:0,parries:0,flawless:0}};await page.evaluate(p=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p)),p);await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');await page.waitForTimeout(600);};
+  const load=async state=>{
+    const p=freshProfile();p.tutorialDone=true;p.checkpoint={run:checkpoint(state),runId:'visual-fixture',credited:{rooms:0,parries:0,flawless:0}};
+    assert.ok(restoreRun(p.checkpoint.run),'visual fixture passes production checkpoint validation');
+    // Pause and seed in one page task. The previous live room must not settle
+    // and overwrite this checkpoint between seeding and navigation.
+    await page.evaluate(p=>{window.acceptancePilot?.stop();const s=hollowCrownDiagnostics.snapshot();if(s.run&&!s.paused&&s.run.phase!=='result')document.querySelector('#pause-button').click();localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(p));},p);
+    await touchPointer.apply();await page.reload();await ready();
+    const boot=await page.evaluate(()=>hollowCrownDiagnostics.snapshot());
+    (report.fixtureLoads||=[]).push({room:state.room.id,phase:state.phase,overlay:boot.overlay,checkpoint:boot.profile.checkpoint});
+    await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));
+    assert.equal(boot.overlay,'camp');assert.equal(boot.profile.checkpoint?.present,true,'seeded checkpoint survives until camp');
+    await page.tap('[data-action="continue"]');await page.waitForTimeout(600);
+    assert.equal((await page.evaluate(()=>hollowCrownDiagnostics.snapshot())).runId,'visual-fixture');
+  };
   report.loadoutLayouts=[];
   // Hardware capabilities can remain coarse even on a mouse-driven page.
   // Exercise actual pointer events and assert the game's visible modality.

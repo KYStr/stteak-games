@@ -4,6 +4,8 @@ export async function sampleMotion(page,samples,stage){
     let saved;try{saved=JSON.parse(raw);}catch{}
     return {media:matchMedia('(prefers-reduced-motion: reduce)').matches,
       settings:window.hollowCrownDiagnostics?.snapshot().profile.settings,
+      effective:document.documentElement.dataset.reducedMotion,
+      transitions:[...document.querySelectorAll('button,.meter i')].map(element=>getComputedStyle(element).transitionDuration),
       savedExplicitOverride:saved?.settings?.reducedMotionExplicit===true?saved.settings.reducedMotion:null,raw,backup};
   })};
   samples.push(sample);return sample;
@@ -29,4 +31,12 @@ export async function bootMotionPage(page,url,samples,stage,ready){
   await emulateMotion(page,'reduce',samples);
   await waitForMotionMedia(page,true,samples,stage+' navigation');
   await ready();
+}
+
+// Reload can replace the target's media state on the PC bridge. Re-deliver and
+// acknowledge it before interpreting the application's OS-derived preference.
+export async function recoverMotionPage(page,reducedMotion,samples,stage,ready){
+ await emulateMotion(page,reducedMotion,samples);
+ await waitForMotionMedia(page,reducedMotion==='reduce',samples,stage+' reload');
+ await ready();
 }

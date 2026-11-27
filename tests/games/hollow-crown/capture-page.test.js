@@ -36,3 +36,15 @@ test('bounded retries use fresh sessions and retain diagnostics when the window 
   const report=JSON.parse(await readFile(path+'.capture.json','utf8'));assert.equal(report.attempts.length,3);assert.match(report.attempts[0].error,/compositor busy/);assert.equal(report.attempts[2].passed,true);
  }finally{await rm(directory,{recursive:true,force:true});}
 });
+
+for(const changed of ['id','phase','overlay','viewport'])test(`boss capture rejects changed ${changed} and retains identity diagnostics`,async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'hollow-capture-identity-')),path=join(directory,'regent-phase-2.png');
+ const expectedBoss={id:8,boss:'regent',phase:2,overlay:'',viewport:{width:1280,height:720}};
+ const identity={bosses:[{id:8,boss:'regent',phase:2}],overlay:'',viewport:{width:1280,height:720}};let observations=0,sessions=0;
+ const page={url:()=> 'http://fixture/game',viewportSize:()=>expectedBoss.viewport,evaluate:async()=>{const sample=structuredClone(identity);if(observations++>0){if(changed==='id')sample.bosses[0].id=9;if(changed==='phase')sample.bosses[0].phase=1;if(changed==='overlay')sample.overlay='pause';if(changed==='viewport')sample.viewport.width=1920;}return sample;},context:()=>({newCDPSession:async()=>{sessions++;return{send:async()=>({data:Buffer.from('PNG').toString('base64')}),detach:async()=>{}};}})};
+ try{
+  await assert.rejects(capturePage(page,{path,expectedBoss}),/identity\/phase\/overlay\/viewport changed/);
+  await assert.rejects(readFile(path),{code:'ENOENT'});assert.equal(sessions,1,'changed identity cannot be retried into a different capture');
+  const report=JSON.parse(await readFile(path+'.failure.json','utf8'));assert.deepEqual(report.identity.expected,expectedBoss);assert.ok(report.identity.before);assert.ok(report.identity.after);
+ }finally{await rm(directory,{recursive:true,force:true});}
+});

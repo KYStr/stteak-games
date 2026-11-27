@@ -5,7 +5,7 @@ import {ownNumericFields,ownTypedNumericFields,numericStorage,numericTypeStorage
 import {clamp} from './numeric.js';
 import {prepareCameraMatrices,prepareActorMatrices,updateActorMatrices,setEulerAxis,copyOrientation,copyOrientationSlots,writeEulerQuaternion,ownTransforms,ownVector,prepareActorPresentation,lookAtCamera,setEuler} from './actor-matrices.js';
 import { NumericRing } from './ring-buffer.js';
-import { ROOMS, BOSS_ROOM } from './content.js';
+import { ROOMS, BOSS_ROOM, ENEMIES } from './content.js';
 import * as THREE from './vendor/three.module.js';
 import { RigidBatch, uploadRange, prepareUploadRange } from './rigid-batch.js';
 import { mergePropGeometry, bakeColorGeometry, collectMeshParts } from './merge-prop.js';
@@ -90,6 +90,10 @@ function updateCameraShake(values,work){
   work[10]=Math.sqrt(work[8]*work[8]+work[9]*work[9]);if(work[10]===0)work[7]=1;else work[7]=1/work[10];work[14]=work[10]<.09?work[10]:.09;
   work[8]=work[8]*work[7]*work[14];work[9]=work[9]*work[7]*work[14];return true;
 }
+function positiveRenderDelta(work){return work[3]>0;}
+function captureBillboardOrientation(orientation,cameraQ,cameraE){
+  if(orientation[0]!==cameraQ[0]||orientation[1]!==cameraQ[1]||orientation[2]!==cameraQ[2]||orientation[3]!==cameraQ[3]){for(let i=0;i<4;i++)orientation[i]=cameraQ[i];for(let i=0;i<3;i++)orientation[i+4]=cameraE[i];orientation[7]++;}
+}
 export class SceneView {
   constructor(canvas,options={}) {
     this.canvas=canvas;this.options=options;this.frameClock=options.frameClock||null;this.preferredQuality=options.quality||'auto';this.quality='high';this.disposed=false;
@@ -126,7 +130,7 @@ export class SceneView {
     for(const room of [...ROOMS,BOSS_ROOM]){this.buildRoom(room);this.renderer.render(this.scene,this.camera);}
     for(const type of ['infantry','lancer','arbalest','cinderbug','shieldguard','crown','bellwarden']){
       const count=type==='crown'||type==='bellwarden'?1:4;
-      for(let i=0;i<count;i++){const actor=this.createActor('warm-'+i,type);for(const action of Object.values(actor.actions)){action.reset().play();actor.mixer.update(1/60);actor.mixer.stopAllAction();}}
+      for(let i=0;i<count;i++){const actor=this.createActor('warm-'+i,type);for(const action of Object.values(actor.actions)){action.reset().play();actor.mixer.update(1/60);actor.mixer.stopAllAction();}for(const action of Object.values(actor.actions))action.reset().play().fadeIn(.07);actor.mixer.update(.08);actor.mixer.stopAllAction();}
       try{this.warmActorBatches();}
       finally{for(let i=0;i<count;i++)this.removeActor('warm-'+i);this.updateActorBatches();}
     }
@@ -139,6 +143,27 @@ export class SceneView {
     this.renderer.render(this.scene,this.camera);this.scene.remove(warmBolt,warmHealth);
     this.resizeObserver=typeof ResizeObserver!=='undefined'?new ResizeObserver(()=>this.resize()):null;this.resizeObserver?.observe(canvas);this.setQuality(this.preferredQuality); // 初次由品質套用帶一次resize，原觀察器仍保留。
   }
+  warmCaptureVariants(state,clock,present){
+    // Bound startup to the real capture projections, both exact drawing buffers
+    // and both material/LOD qualities. Restore preferences even if compilation fails.
+    const elapsed=clock[8],settings=state.settings,quality=settings.quality,preferred=this.preferredQuality;
+    try{
+      for(const variant of ['high','low']){
+        settings.quality=variant;this.setQuality(variant);
+        for(const width of [1280,1920]){
+          this.resizeViewport(width,width*9/16);
+          const bufferWidth=width===1280?1280:1600;
+          this.renderer.setDrawingBufferSize(bufferWidth,bufferWidth*9/16,1);
+          this.appliedViewport=null;
+          for(const delta of [0,elapsed]){
+            clock[8]=delta;const cue=this.render(state,clock,false);
+            this.renderer.compile(this.scene,this.camera);
+            present(cue,false,state);
+          }
+        }
+      }
+    }finally{clock[8]=elapsed;settings.quality=quality;this.setQuality(preferred);this.resize();}
+  }
   resetStartupPresentation(){
     // Restore the constructor's camera/clock state; first interactive camp frame
     // must not inherit the disposable expedition's focus, shake or animation age.
@@ -146,9 +171,35 @@ export class SceneView {
     this.cameraZoom[0]=1;this.camera.updateProjectionMatrix();this.camera.lookAt(0,0,0);this.camera.updateMatrixWorld();
     this.motionClock[0]=0;this.motionWork.fill(0);this.motionWork[0]=NaN;this.motionWork[1]=NaN;
     this.cameraShake.values[0]=this.cameraShake.values[1];this.cameraShake.values[2]=0;this.cameraShake.offset.values.fill(0);
-    for(const actor of this.actorList){actor.mixer.stopAllAction();actor.mixer.setTime(0);actor.current=null;actor.first=true;actor.lastAttack=null;}
+    for(const actor of this.actorList){actor.mixer.stopAllAction();actor.mixer.setTime(0);actor.current=null;actor.first=true;actor.lastAttack=null;actor.numericOwner=null;actor.numericValues=undefined;}
     this.frames.length=this.frames.cursor=this.renderTimes.length=this.renderTimes.cursor=this.frameCount=0;
     this.warningCue.invalidate();
+  }
+  warmWarningPools(){
+    // Simulation can miss a tell when its disposable player kills/staggers the
+    // actor. Enumerate the finite source moves too, including the shield cone.
+    // Use warning() itself so dimension defaults stay identical to live play.
+    for(const spec of Object.values(ENEMIES))for(const move of spec.moves||[null]){
+      const attack={shape:move?.shape||spec.shape,range:move?.range||spec.reach,width:move?.width||spec.width||.8,angle:move?.angle||spec.angle||1.2,radius:move?.radius||spec.reach,innerRadius:move?.innerRadius||0};
+      this.warning({id:'startup-warning',x:0,z:0,angle:0,state:'telegraph',attack},false);
+      this.removeWarning('startup-warning');
+    }
+    // Every retained template gets its full bounded pool now, including hazard
+    // variants discovered by the real startup simulation. Upload all three
+    // geometries and material programs before returning to the camp baseline.
+    for(const [signature,entry] of this.warningGeometryCache){
+      const [shape,...dimensions]=signature.split(':');const [range,width,radius,angle,inner]=dimensions.map(Number);
+      const borrowed=[],culling=[];
+      try{
+        for(let i=0;i<4;i++){
+          const record=this.createWarningRecord('startup-pool-'+i,shape,range,width,radius,angle,inner,signature,false);
+          borrowed.push(record);
+          for(const node of [record.group,...record.group.children]){culling.push([node,node.frustumCulled]);node.frustumCulled=false;}
+        }
+        this.renderer.render(this.scene,this.camera);
+      }finally{for(const [node,flag] of culling)node.frustumCulled=flag;for(const record of borrowed)this.removeWarning(record.id);}
+      if(entry.pool.length!==4)throw Error('Incomplete startup warning pool');
+    }
   }
   warmActorBatches(){
     // Finite startup only. Upload while the borrowed rigs still populate every
@@ -463,7 +514,7 @@ export class SceneView {
     }
 
     this.hazardActor.state=state.phase==='combat'?(objective?.phase||'idle'):'idle';this.hazardActor.attack=objective?.attack;if(this.hazardActor.attack)this.warning(this.hazardActor);else {const w=this.warningGroups.get('objective-hazard');if(w)this.removeWarning('objective-hazard');}
-    if(!warningsPruned&&this.warningList)for(let wi=this.warningList.length-1;wi>=0;wi--){const w=this.warningList[wi];this.pruneWarning(w,w.id);}if(state.phase==='camp'){this.clearWarningGeometryCache();if(this.sourceIds.size)this.sourceIds.clear();}
+    if(!warningsPruned&&this.warningList)for(let wi=this.warningList.length-1;wi>=0;wi--){const w=this.warningList[wi];this.pruneWarning(w,w.id);}if(state.phase==='camp'&&this.sourceIds.size)this.sourceIds.clear(); // Keep the bounded, owner-free warning pool and its compiled programs reusable across expeditions.
     for(let bi=0;bi<(state.projectiles?.length||0);bi++){const b=state.projectiles[bi];const id=b.id;let obj=this.projectileGroups.get(id);if(!obj){obj=ownTransforms(new THREE.Mesh(this.boltGeometry,this.boltMaterial));obj.name='physical-crossbow-bolt';this.scene.add(obj);this.projectileGroups.set(id,obj);obj.userData.id=id;this.projectileList.push(obj);}obj.userData.stamp=stamp;const position=obj.position.values,rotation=obj.rotation.values;position[0]=finite(b.x);position[1]=.68;position[2]=finite(b.z);rotation[0]=Math.PI/2;rotation[1]=0;rotation[2]=-finite(b.angle);writeEulerQuaternion(rotation,obj.quaternion.values);}
     for(let i=this.projectileList.length-1;i>=0;i--){const obj=this.projectileList[i];this.pruneProjectile(obj,obj.userData.id);}
     let sparkCount=0;const effects=state.effects;
@@ -514,11 +565,10 @@ export class SceneView {
     return this.renderFrame(state,cueEnabled);
   }
   renderFrame(state,cueEnabled){
-    const work=this.motionWork;this.advanceMotionClock();const settings=state.settings||EMPTY_SETTINGS;const shakeEnabled=settings.shake===true&&!settings.reducedMotion&&!state.paused&&work[3]>0&&ACTIVE_PHASES.includes(state.phase);if(settings.quality&&settings.quality!==this.preferredQuality)this.setQuality(settings.quality); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
+    const work=this.motionWork;this.advanceMotionClock();const settings=state.settings||EMPTY_SETTINGS;const shakeEnabled=settings.shake===true&&!settings.reducedMotion&&!state.paused&&positiveRenderDelta(work)&&ACTIVE_PHASES.includes(state.phase);if(settings.quality&&settings.quality!==this.preferredQuality)this.setQuality(settings.quality); // 僅新增公開提示的清除、版位或單教學呈現接線；原玩法流程不變。
     // Camera Euler slots already follow the pinned quaternion convention. Capture
     // one orientation revision before actors, preserving the original frame order.
-    if(this.billboardOrientation){const orientation=this.billboardOrientation,cameraQ=this.camera.quaternion.values,cameraE=this.camera.rotation.values;
-    if(orientation[0]!==cameraQ[0]||orientation[1]!==cameraQ[1]||orientation[2]!==cameraQ[2]||orientation[3]!==cameraQ[3]){for(let i=0;i<4;i++)orientation[i]=cameraQ[i];for(let i=0;i<3;i++)orientation[i+4]=cameraE[i];orientation[7]++;}}
+    if(this.billboardOrientation)captureBillboardOrientation(this.billboardOrientation,this.camera.quaternion.values,this.camera.rotation.values);
     const room=state.room||EMPTY_SETTINGS;if(this.lastRoomObject!==room||this.lastRoomRevision!==(room.revision||0)||this.lastRoomQuality!==this.quality)this.buildRoom(room,state.phase);
     const p=state.player||DEFAULT_PLAYER;let player=this.playerActor&&this.playerActorRevision===this.actorRevision?this.playerActor:this.actors.get('player');if(player&&player.skin!==p.skin){this.removeActor('player');player=null;}if(!player)player=this.createActor('player','guardian',p.skin);this.playerActor=player;this.playerActorRevision=this.actorRevision;this.animateActor(player,p,work,true);if(state.phase==='camp'&&player.presentation.rotation[1]!==-.42){player.presentation.rotation[1]=-.42;writeEulerQuaternion(player.presentation.rotation,player.presentation.quaternion);}
     // Return the outgoing wave before borrowing its replacements. Dead authoritative
@@ -558,7 +608,10 @@ export class SceneView {
   recordFrame(ms,index){if(index===undefined)index=-1;if(this.budget.record(ms,index))this.resize();}
   resize(){ // 只去除重複畫布尺寸提交，不改原清cue或投影。
     this.warningCue?.invalidate();this.options.onCueClear?.();if(this.disposed)return; // 原失效與生命週期順序保持。
-    const bounds=this.canvas.getBoundingClientRect();const w=Math.max(1,Math.floor(bounds.width||this.canvas.clientWidth||640)),h=Math.max(1,Math.floor(bounds.height||this.canvas.clientHeight||360));this.aspect=w/h; // 保留原CSS測量、fallback與整數化。
+    const bounds=this.canvas.getBoundingClientRect();const w=Math.max(1,Math.floor(bounds.width||this.canvas.clientWidth||640)),h=Math.max(1,Math.floor(bounds.height||this.canvas.clientHeight||360));this.resizeViewport(w,h);
+  }
+  resizeViewport(w,h){
+    this.aspect=w/h; // Same projection and pixel budget for measured and startup capture sizes.
     const ceiling=this.quality==='low'?960:1600;
     const ratio=Math.min(globalThis.devicePixelRatio||1,this.quality==='low'?1:1.5,ceiling/w)*this.budget.scale,prior=this.appliedViewport; // 與原品質像素上限完全相同。
     const changed=!prior||prior.w!==w||prior.h!==h||prior.ratio!==ratio||this.canvas.width!==Math.floor(w*ratio)||this.canvas.height!==Math.floor(h*ratio); // 不只信快取，外部尺寸改動仍需修復。

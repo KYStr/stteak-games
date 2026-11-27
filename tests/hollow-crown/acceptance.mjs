@@ -3,7 +3,7 @@ import {durableReport,resumePrimary} from './durable-report.mjs';
 import {capturePage} from './capture-page.mjs';
 import {observeBossPhases,stopBossObservation} from './boss-phase-observer.mjs';
 import assert from 'node:assert/strict';
-import {sampleMotion,emulateMotion,waitForMotionMedia} from './motion-observations.mjs';
+import {sampleMotion,emulateMotion,recoverMotionPage} from './motion-observations.mjs';
 import {writeFile} from 'node:fs/promises';
 import {heapOwners} from './heap-owners.mjs';
 import {installPilot} from './browser-pilot.js';
@@ -16,7 +16,7 @@ async function collect(name,fn){try{await fn();gates.push({name,passed:true});}c
 const check=(label)=>{checks.push(label);report.checks=checks;persist();console.log('PASS '+label);};
 const snapshot=()=>page.evaluate(()=>({...hollowCrownDiagnostics.snapshot(),hidden:document.hidden}));
 const wait=(fn,timeout=20000)=>page.waitForFunction(fn,null,{timeout});
-const shot=async name=>capturePage(page,{path:artifact(name+'.png')});
+const shot=async (name,expectedKey,expectedId)=>{const live=await snapshot(),boss=live.run?.enemies.find(e=>e.hp>0&&['regent','arbiter'].includes(e.type));if(expectedKey&&(!boss||boss.type+'-phase-'+boss.phase!==expectedKey||boss.id!==expectedId))throw Error('Requested boss capture phase changed: '+expectedKey);return capturePage(page,{path:artifact(name+'.png'),expectedBoss:boss?{id:boss.id,boss:boss.type,phase:boss.phase,overlay:live.overlay,viewport:page.viewportSize()}:undefined});};
 const sleep=ms=>page.waitForTimeout(ms);
 async function activeWait(label,predicate,{activeLimit=180,wallLimit=900000}={}){
  const start=performance.now(),initial=(await snapshot()).run?.time||0;let lastActive=initial,lastProgress=start,state;
@@ -82,14 +82,14 @@ try{
         assert.equal(pausedSnapshot.overlay,'pause');
         const files=[];for(const width of [1280,1920]){
           await page.setViewportSize({width,height:width*9/16});
-          await shot(boundary.key+'-'+width);const path=boundary.key+'-'+width+'.png';files.push(path);report.bossScreenshots.push({key:boundary.key,width,path,paused:true});persist();
-          await installPilot(page);
+          await shot(boundary.key+'-'+width,boundary.key,boundary.id);const path=boundary.key+'-'+width+'.png';files.push(path);report.bossScreenshots.push({key:boundary.key,width,path,paused:true});persist();
+          await installPilot(page,{defensive:true});
           await resumePrimary(page);
-          const assertLive=async()=>{const live=await snapshot();assert.equal(live.overlay,'');assert.equal(live.paused,false);assert.equal(await page.locator('#overlay').evaluate(el=>!el.childElementCount&&!el.textContent.trim()&&getComputedStyle(el).display==='none'),true,'empty live overlay');assert.ok(live.run.enemies.some(e=>e.hp>0&&e.type+'-phase-'+e.phase===boundary.key),'same live boss phase');};
-          await assertLive();await shot(boundary.key+'-live-'+width);await assertLive();
-          const livePath=boundary.key+'-live-'+width+'.png';files.push(livePath);report.bossScreenshots.push({key:boundary.key,width,path:livePath,paused:false});persist();
-          await page.evaluate(()=>acceptancePilot.stop());
-          await page.click('#pause-button');assert.equal((await snapshot()).overlay,'pause');
+          const assertLive=async()=>{const live=await snapshot();assert.equal(live.overlay,'');assert.equal(live.paused,false);assert.equal(await page.locator('#overlay').evaluate(el=>!el.childElementCount&&!el.textContent.trim()&&getComputedStyle(el).display==='none'),true,'empty live overlay');assert.ok(live.run.enemies.some(e=>e.hp>0&&e.id===boundary.id&&e.type+'-phase-'+e.phase===boundary.key),'same live boss phase');};
+          await assertLive();await shot(boundary.key+'-live-'+width,boundary.key,boundary.id);await assertLive();
+          const livePath=boundary.key+'-live-'+width+'.png';files.push(livePath);report.bossScreenshots.push({key:boundary.key,width,path:livePath,paused:false,controller:'defensive keyboard'});persist();
+          await page.click('#pause-button');
+          await page.evaluate(()=>acceptancePilot.stop());assert.equal((await snapshot()).overlay,'pause');
         }
         bossCaptures.add(boundary.key);report.bossCaptures.push({...boundary,files});
       }catch(error){(report.bossCaptureErrors||=[]).push({key:boundary.key,error:error.stack});}
@@ -130,7 +130,8 @@ try{
   // Keep every retention assertion and its original measurements. Report failures
   // after independent lifecycle checks so one performance miss cannot hide them.
   const validateRetention=()=>{
-    const assertions=[['heap',()=>assert.ok(report.retention.growth<.10,'Retained heap growth must be <10%')],['listeners',()=>assert.equal(retained.jsEventListeners,before.jsEventListeners)],['geometries',()=>assert.equal(afterSameScene.render.geometries,beforeSameScene.render.geometries)],['textures',()=>assert.equal(afterSameScene.render.textures,beforeSameScene.render.textures)],['RAF',()=>assert.equal(report.restartAudit.pendingRaf,1)],['warning templates',()=>assert.equal(afterSameScene.render.warningTemplates,0)],['pooled warnings',()=>assert.equal(afterSameScene.render.pooledWarnings,0)]];
+    // Bounded warning pools are resident across camp; growth, rather than residency, signals a leak.
+    const assertions=[['heap',()=>assert.ok(report.retention.growth<.10,'Retained heap growth must be <10%')],['listeners',()=>assert.equal(retained.jsEventListeners,before.jsEventListeners)],['geometries',()=>assert.equal(afterSameScene.render.geometries,beforeSameScene.render.geometries)],['textures',()=>assert.equal(afterSameScene.render.textures,beforeSameScene.render.textures)],['RAF',()=>assert.equal(report.restartAudit.pendingRaf,1)],['warning templates',()=>assert.equal(afterSameScene.render.warningTemplates,beforeSameScene.render.warningTemplates)],['pooled warnings',()=>assert.equal(afterSameScene.render.pooledWarnings,beforeSameScene.render.pooledWarnings)]];
     report.retention.checks=assertions.map(([name,fn])=>{try{fn();return{name,passed:true};}catch(error){return{name,passed:false,error:error.message};}});
     assert.ok(report.retention.checks.every(c=>c.passed),'Retained heap/resource assertions failed; see retention.checks');check('full expedition and ten restarts retain <10% heap and identical resources/listeners/RAF');
   };
@@ -139,7 +140,7 @@ try{
   await collect('campaign boss phase screenshots',async()=>{assert.equal(report.bossObserved?.length,4,'both phases of both crowns observed');assert.equal(bossCaptures.size,4,'both phases of both crowns written at both widths');assert.deepEqual(report.bossCaptureErrors||[],[]);});
   console.log('RETENTION '+JSON.stringify({growth:report.retention.growth,beforeGeometries:beforeSameScene.render.geometries,afterGeometries:afterSameScene.render.geometries,listeners:retained.jsEventListeners,pendingRaf:report.restartAudit.pendingRaf}));
   await collect('responsive dialogs and graphics recovery',async()=>{
-  await page.click('[data-action="continue"]');
+  await page.click('[data-action="continue"]');await installPilot(page);
   await page.keyboard.press('Escape');await shot('pause-1280');
   await page.setViewportSize({width:1920,height:1080});await sleep(400);await shot('pause-1920');
   await page.setViewportSize({width:390,height:844});await page.click('[data-action="settings"]');await shot('settings-mobile');assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.keyboard.press('Escape');await page.keyboard.press('Escape');
@@ -162,7 +163,7 @@ try{
   report.motionLifecycle=[];
   await emulateMotion(page,'reduce',report.motionLifecycle);
   await seed(null);await sampleMotion(page,report.motionLifecycle,'after seed(null) reload');
-  await waitForMotionMedia(page,true,report.motionLifecycle,'after reload');
+  await recoverMotionPage(page,'reduce',report.motionLifecycle,'acceptance after seed(null)',async()=>{});
   assert.equal((await snapshot()).profile.settings.reducedMotion,true);check('system reduced-motion preference');
   });
   assert.deepEqual(errors,[]);assert.deepEqual(requests,[]);check('zero uncaught errors, console errors or failed HTTP requests');
