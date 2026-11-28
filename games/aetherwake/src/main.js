@@ -44,6 +44,8 @@ const hudCache={hint:null,distance:-1,touch:null,grounded:null,braking:null,glid
 const mapIslandLabels=WORLD.islands.map((_,index)=>String(index+1));
 const mapScale=.48/(WORLD.mapScale||1),mapDash=[5,5],mapSolid=[];
 let mapCanvas,mapContext;
+let mapCallClearRect,mapCallStroke,mapCallSetLineDash,mapCallFill,mapCallDrawImage,mapCallSave,mapCallSetTransform,mapCallBeginPath,mapCallMoveTo,mapCallLineTo,mapCallClosePath,mapCallRestore,mapSetStrokeStyle,mapSetLineWidth,mapSetFillStyle,mapSetFont,mapSetTextAlign;
+
 const mapX=x=>mapCanvas.width*.3+x*mapScale;
 const mapZ=z=>mapCanvas.height*.6+z*mapScale;
 const escape = (s) =>
@@ -81,7 +83,7 @@ const frames = new Float64Array(9000);
 let simulationSteps=0;
 let frameIndex = 0, frameSamples = 0, acknowledgedGlide = 0, queuedGlide = 0, warningLevel = 0;
 const audioSample = { speed: 0, energy: 100, wind: false };
-const timingSample = { simulationMs: 0, sceneUpdateMs: 0, renderCpuMs: 0, hudMapMs: 0, rafIntervalMs: 0, applicationUpdateMs: 0 };
+const timingSample = new Float64Array(6);
 const feedback = { accepted: 0, applied: 0, receipt: 0, acknowledged: 0, processed: 0, consumed: 0, maxProcessingMs: 0, submitted: 0, submittedId: 0, maxConsumptionProcessingMs: 0, maxAcknowledgementMs: 0, eventCount: 0, maxEventAcknowledgementMs: 0 };
 const terminal = () => sim.status === 'complete' || sim.status === 'failed';
 const terminalResults = () => sim.status === 'failed' ? showFailure() : showResults();
@@ -560,6 +562,7 @@ function updateHud() {
     p = s.player,
     objective = s.objective,
     route = routeById.get(objective.routeId),
+    course = courseById.get(s.activeChallenge),
     hint = s.challengeHint || s.trackedHint || s.surveyHint,
     navigation = hint || objective,
     distance = Math.round(length2(p.x - navigation.x, p.z - navigation.z)),
@@ -654,7 +657,7 @@ function updateHud() {
   show("#guide", !guideHidden && !hint);
   if (hint) {
     const h = hint;
-    const kind=courseById.get(s.activeChallenge)?.kind;
+    const kind=course?.kind;
     const carrying=s.activeChallenge?(kind==="crosswind"||kind==="stability"):s.activated.length===1;
     text("#course-kicker", h.mainTransit ? "主線安全接駁 · 觀測進度保留" : h.campaign ? "必修巡測 · 每段落島交付" : s.activeChallenge || s.trackedHint ? "選擇性測風遠征" : "主線觀測 · 不需停留等待");
     if(hudCache.hint!==h)text("#course-title", h.mainTransit ? `安全接駁 ${h.step}/${h.total}` : h.transit ? `安全接駁 ${h.transitStep}/${h.transitTotal}` : `${hint?.campaign ? `第 ${s.activeCampaignCircuit + 1} 航區 / 測風 ${hint.stage}/3 · ` : h.campaign || s.challengeHint || s.trackedHint ? `${h.stageName} · ` : "航線觀測 · "}${h.entry ? "前往入口" : `${h.step}/${h.total}`}`);
@@ -736,73 +739,155 @@ function updateHud() {
     text("#guide-detail", detail);
   }
   hudCache.hint=hint;hudCache.distance=distance;hudCache.touch=touch;hudCache.grounded=p.grounded;hudCache.checkpoint=s.checkpoint;hudCache.activated=s.activated.length;
-  drawMap();
+  prepareMapSignature(s,objective,route,hint,course);prepareMapRender();drawMap();
 }
-function drawMap() {
-  const c=mapCanvas,ctx=mapContext,s=sim.state,scale=mapScale,px=mapX,pz=mapZ;
-  ctx.clearRect(0, 0, c.width, c.height);
-  ctx.strokeStyle = "#bfd3bd14";
-  ctx.lineWidth = 1;
-  for (let x = 20; x < c.width; x += 40) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, c.height);
-    ctx.stroke();
-  }
-  for (let y = 0; y < c.height; y += 40) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(c.width, y);
-    ctx.stroke();
-  }
-  const course=courseById.get(s.activeChallenge),stage=sim.campaignStage()||sim.courseStage(course);
-  const tracked=courseById.get(s.trackedHint?.id);
-  const transit=s.surveyHint?.mainTransit?s.mainTransit:tracked?s.transitWaypoints:null;
-  const points=stage?stage.waypoints:transit||routeById.get(s.objective.routeId)?.waypoints;
-  if(points) {
-    ctx.strokeStyle=tracked||s.routeStyle==='safe'?'#bcdfd0':'#e6c17e';ctx.lineWidth=2;ctx.setLineDash(mapDash);ctx.beginPath();
-    const start=transit?(s.surveyHint?.mainTransit?s.mainTransitIndex:s.transitIndex):0;
-    if(transit)ctx.moveTo(px(s.player.x),pz(s.player.z));
-    for(let i=start;i<points.length;i++){const point=points[i];if(i===0&&!transit)ctx.moveTo(px(point.x),pz(point.z));else ctx.lineTo(px(point.x),pz(point.z));}
-    if(tracked){const entry=sim.courseEntry(tracked);ctx.lineTo(px(entry.x),pz(entry.z));}
-    ctx.stroke();ctx.setLineDash(mapSolid);
-  }
-  for(let index=0;index<WORLD.islands.length;index++) {
-    const i=WORLD.islands[index];
-    ctx.beginPath();ctx.arc(px(i.x),pz(i.z),Math.max(5,i.radius*scale*.7),0,Math.PI*2);
-    ctx.fillStyle=s.activated.includes(i.id)?'#cdb97855':'#6e97836b';ctx.fill();
-    ctx.strokeStyle=i.id===s.objective.islandId?'#ffdc8e':'#b3cdb061';ctx.lineWidth=i.id===s.objective.islandId?2:1;ctx.stroke();
-    ctx.fillStyle='#f0e5ba';ctx.font='17px Segoe UI';ctx.textAlign='center';ctx.fillText(mapIslandLabels[index],px(i.x),pz(i.z)+6);
-  }
-  for(let i=0;i<WORLD.relics.length;i++) {
-    const r=WORLD.relics[i];if(s.relics.includes(r.id))continue;
-    ctx.fillStyle='#eac277';ctx.fillRect(px(r.x)-2,pz(r.z)-2,4,4);
-  }
-  const target = s.challengeHint || s.trackedHint || s.surveyHint;
-  if (target) {
-    ctx.beginPath(); ctx.arc(px(target.x), pz(target.z), 6, 0, Math.PI * 2);
-    ctx.strokeStyle = "#ffe6a7"; ctx.lineWidth = 2; ctx.stroke();
-  }
-  const p = s.player;
-  ctx.save();
-  ctx.translate(px(p.x), pz(p.z));
-  ctx.rotate(p.heading);
-  ctx.beginPath();
-  ctx.moveTo(0, -9);
-  ctx.lineTo(6, 7);
-  ctx.lineTo(0, 3);
-  ctx.lineTo(-6, 7);
-  ctx.closePath();
-  ctx.fillStyle = "#fff9dc";
-  ctx.strokeStyle = "#24565a";
-  ctx.lineWidth = 2;
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-  ctx.fillStyle = "#adccbf";
-  ctx.font = "14px Segoe UI";
-  ctx.fillText("N ↑", c.width - 24, 22);
+let mapNorthSprite;const mapSprites=[],mapSpriteCoords=new Int32Array(WORLD.islands.length*2),mapSpriteSize=new Int32Array(2);function prepareMapSprites(c){mapNorthSprite=document.createElement("canvas");mapNorthSprite.width=c.width;mapNorthSprite.height=40;const north=mapNorthSprite.getContext("2d");north.fillStyle="#adccbf";north.font="14px Segoe UI";north.textAlign="center";north.fillText("N ↑",c.width-24,22);mapSpriteSize[0]=c.width;mapSpriteSize[1]=c.height;for(let n=0;n<WORLD.islands.length;n++){const i=WORLD.islands[n],x=(c.width*.3+i.x*mapScale),y=(c.height*.6+i.z*mapScale)+6,left=Math.floor(x)-100,top=Math.floor(y)-30,sprite=document.createElement('canvas');sprite.width=200;sprite.height=40;const ctx=sprite.getContext('2d');ctx.fillStyle='#f0e5ba';ctx.font='17px Segoe UI';ctx.textAlign='center';ctx.fillText(mapIslandLabels[n],x-left,y-top);mapSprites[n]=sprite;mapSpriteCoords[n*2]=left;mapSpriteCoords[n*2+1]=top;}}
+const mapSignatureValues=new Float64Array(24),mapSignatureBits=new Uint32Array(mapSignatureValues.buffer),mapPreviousBits=new Uint32Array(mapSignatureBits.length);
+const mapObjectIds=new WeakMap();let mapNextObjectId=1,mapSignatureReady=false;
+function mapIdentity(value){if(!value)return 0;let id=mapObjectIds.get(value);if(id===undefined){id=mapNextObjectId++;mapObjectIds.set(value,id);}return id;}
+const mapHintPixels=new Float64Array(8);let mapHintTarget,mapHintEntry,mapHintWidth=0,mapHintHeight=0;
+function prepareMapHintPixels(c,entry,target){
+ const resized=mapHintWidth!==c.width||mapHintHeight!==c.height;
+ if(resized||mapHintTarget!==target||mapHintPixels[4]!==(target?.x??Infinity)||mapHintPixels[5]!==(target?.z??Infinity)){mapHintTarget=target;mapHintPixels[4]=target?.x??Infinity;mapHintPixels[5]=target?.z??Infinity;if(target){mapHintPixels[0]=c.width*.3+target.x*mapScale;mapHintPixels[1]=c.height*.6+target.z*mapScale;}}
+ if(resized||mapHintEntry!==entry||mapHintPixels[6]!==(entry?.x??Infinity)||mapHintPixels[7]!==(entry?.z??Infinity)){mapHintEntry=entry;mapHintPixels[6]=entry?.x??Infinity;mapHintPixels[7]=entry?.z??Infinity;if(entry){mapHintPixels[2]=c.width*.3+entry.x*mapScale;mapHintPixels[3]=c.height*.6+entry.z*mapScale;}}
+ mapHintWidth=c.width;mapHintHeight=c.height;
 }
+const mapGeometrySize=new Int32Array(2),mapGeometryBuilds=new Uint32Array(5);
+let mapGridPaths=[],mapIslandPaths=[],mapRelicSprites=[],mapRelicSpriteCoords=new Int32Array(WORLD.relics.length*2),mapRoutePath=null,mapTargetPath=null,mapViewport=null;
+const mapViewportCache=new Map(),mapNoStage={};
+const mapSteadySlots=new Float64Array(8);let mapSteadyReady=false,mapSteadyPoints,mapSteadyStage,mapSteadyTracked,mapSteadyTarget,mapSteadyRoute;
+function prepareMapGeometry(c,s,tracked,transit,points,entry,target,stage){
+ const start=transit?(s.surveyHint?.mainTransit?s.mainTransitIndex:s.transitIndex):0,ex=entry?.x??Infinity,ez=entry?.z??Infinity,tx=target?.x??Infinity,tz=target?.z??Infinity;
+ if(mapSteadyReady&&mapSteadyPoints===points&&mapSteadyStage===stage&&mapSteadyTracked===tracked&&mapSteadyTarget===target&&mapSteadySlots[0]===c.width&&mapSteadySlots[1]===c.height&&mapSteadySlots[2]===start&&mapSteadySlots[3]===ex&&mapSteadySlots[4]===ez&&mapSteadySlots[5]===(transit?1:0)&&mapSteadySlots[6]===tx&&mapSteadySlots[7]===tz){if(transit&&mapSteadyRoute)mapRoutePath=prepareMapTransit(c,s,mapSteadyRoute);return;}
+ mapLookupGeometry(c,s,tracked,transit,points,entry,target,stage);
+ mapSteadyPoints=points;mapSteadyStage=stage;mapSteadyTracked=tracked;mapSteadyTarget=target;mapSteadySlots[0]=c.width;mapSteadySlots[1]=c.height;mapSteadySlots[2]=start;mapSteadySlots[3]=ex;mapSteadySlots[4]=ez;mapSteadySlots[5]=transit?1:0;mapSteadySlots[6]=tx;mapSteadySlots[7]=tz;mapSteadyReady=true;
+}
+function mapLookupGeometry(c,s,tracked,transit,points,entry,target,stage){
+ const key=c.width*65536+c.height;
+ if(mapGeometrySize[0]!==c.width||mapGeometrySize[1]!==c.height){
+  mapGeometrySize[0]=c.width;mapGeometrySize[1]=c.height;mapViewport=mapViewportCache.get(key);
+  if(!mapViewport){
+   mapGridPaths=[];mapIslandPaths=[];mapRelicSprites=[];mapRelicSpriteCoords=new Int32Array(WORLD.relics.length*2);
+    for(let x=20;x<c.width;x+=40){const path=new Path2D();path.moveTo(x,0);path.lineTo(x,c.height);mapGridPaths.push(path);}
+    for(let y=0;y<c.height;y+=40){const path=new Path2D();path.moveTo(0,y);path.lineTo(c.width,y);mapGridPaths.push(path);}
+    for(let n=0;n<WORLD.islands.length;n++){const i=WORLD.islands[n],path=new Path2D();path.arc(c.width*.3+i.x*mapScale,c.height*.6+i.z*mapScale,Math.max(5,i.radius*mapScale*.7),0,Math.PI*2);mapIslandPaths[n]=path;}
+    for(let n=0;n<WORLD.relics.length;n++){const i=WORLD.relics[n];
+      const x=c.width*.3+i.x*mapScale-2,y=c.height*.6+i.z*mapScale-2,left=Math.floor(x)-2,top=Math.floor(y)-2,sprite=document.createElement('canvas');sprite.width=8;sprite.height=8;const ctx=sprite.getContext('2d');ctx.fillStyle='#eac277';ctx.fillRect(x-left,y-top,4,4);mapRelicSprites[n]=sprite;mapRelicSpriteCoords[n*2]=left;mapRelicSpriteCoords[n*2+1]=top;}
+    prepareMapSprites(c);
+
+   mapViewport={grid:mapGridPaths,islands:mapIslandPaths,relics:mapRelicSprites,relicCoords:mapRelicSpriteCoords,sprites:mapSprites.slice(),spriteCoords:mapSpriteCoords.slice(),north:mapNorthSprite,routes:new WeakMap(),targets:new WeakMap()};mapViewportCache.set(key,mapViewport);mapGeometryBuilds[0]++;
+  }else{mapGridPaths=mapViewport.grid;mapIslandPaths=mapViewport.islands;mapRelicSprites=mapViewport.relics;mapRelicSpriteCoords=mapViewport.relicCoords;for(let n=0;n<mapSprites.length;n++)mapSprites[n]=mapViewport.sprites[n];mapSpriteCoords.set(mapViewport.spriteCoords);mapNorthSprite=mapViewport.north;}
+ }
+ mapRoutePath=null;mapSteadyRoute=null;
+ if(points){
+  let stages=mapViewport.routes.get(points);if(!stages){stages=new WeakMap();mapViewport.routes.set(points,stages);}
+  const identity=stage||tracked||mapNoStage;let entries=stages.get(identity);if(!entries){entries=[];stages.set(identity,entries);}
+  const start=transit?(s.surveyHint?.mainTransit?s.mainTransitIndex:s.transitIndex):0,ex=entry?.x??Infinity,ez=entry?.z??Infinity;let record;
+  for(let n=0;n<entries.length;n++){const v=entries[n].slots;if(v[0]===start&&v[1]===ex&&v[2]===ez&&v[3]===(transit?1:0)){record=entries[n];break;}}
+  if(!record){record=prepareMapRoute(c,points,start,tracked,transit,entry);entries.push(record);}
+  mapSteadyRoute=record;mapRoutePath=transit?prepareMapTransit(c,s,record):record.path;
+ }
+ mapTargetPath=null;
+ if(target){let entries=mapViewport.targets.get(target);if(!entries){entries=[];mapViewport.targets.set(target,entries);}let record;
+  for(let n=0;n<entries.length;n++)if(entries[n].slots[0]===target.x&&entries[n].slots[1]===target.z){record=entries[n];break;}
+  if(!record){record=prepareMapTarget(c,target);entries.push(record);}mapTargetPath=record.path;
+ }
+}
+function prepareMapRoute(c,points,start,tracked,transit,entry){
+ const coords=new Float64Array((points.length-start+(tracked?1:0))*2);let i=0;const path=new Path2D();
+ for(let n=start;n<points.length;n++){const p=points[n],x=c.width*.3+p.x*mapScale,z=c.height*.6+p.z*mapScale;coords[i++]=x;coords[i++]=z;if(n===0&&!transit)path.moveTo(x,z);else path.lineTo(x,z);}
+ if(tracked){const x=mapHintPixels[2],z=mapHintPixels[3];coords[i++]=x;coords[i++]=z;path.lineTo(x,z);}
+ mapGeometryBuilds[1]++;return {slots:new Float64Array([start,entry?.x??Infinity,entry?.z??Infinity,transit?1:0]),coords,path};
+}
+function prepareMapTransit(c,s,record){const path=new Path2D();path.moveTo(c.width*.3+sim.playerMirror[0]*mapScale,c.height*.6+sim.playerMirror[1]*mapScale);for(let n=0;n<record.coords.length;n+=2)path.lineTo(record.coords[n],record.coords[n+1]);mapGeometryBuilds[3]++;return path;}
+function prepareMapTarget(c,target){const path=new Path2D();path.arc(mapHintPixels[0],mapHintPixels[1],6,0,Math.PI*2);mapGeometryBuilds[2]++;return {slots:new Float64Array([target.x,target.z]),path};}
+let mapPreparedStage,mapPreparedTracked,mapPreparedTransit,mapPreparedPoints,mapPreparedEntry,mapPreparedTarget;
+let mapPreparedCourse,mapPreparedCampaign,mapPreparedCampaignIndex,mapPreparedCourseIndex,mapPreparedTrackedIndex,mapPreparedRoute,mapPreparedObjective;
+let mapActivatedArray,mapRelicsArray;const mapMaskCache=new Int32Array([-1,-1,0,0]);
+function prepareMapSignature(s,objective,route,hint,course){
+ const campaign=s.activeCampaignCircuit,campaignIndex=campaign==null?-1:s.campaignCircuitStages[campaign],courseIndex=course?(s.courseStages[course.id]||0):-1;
+ if(mapPreparedCourse!==course||mapPreparedCampaign!==campaign||mapPreparedCampaignIndex!==campaignIndex||mapPreparedCourseIndex!==courseIndex){mapPreparedStage=sim.campaignStage()||sim.courseStage(course);mapPreparedCourse=course;mapPreparedCampaign=campaign;mapPreparedCampaignIndex=campaignIndex;mapPreparedCourseIndex=courseIndex;}
+ const tracked=courseById.get(s.trackedHint?.id),trackedIndex=tracked?(s.courseStages[tracked.id]||0):-1;
+ if(mapPreparedTracked!==tracked||mapPreparedTrackedIndex!==trackedIndex){mapPreparedTracked=tracked;mapPreparedTrackedIndex=trackedIndex;mapPreparedEntry=tracked?sim.courseEntry(tracked):null;}
+ const transit=s.surveyHint?.mainTransit?s.mainTransit:tracked?s.transitWaypoints:null;
+ if(mapPreparedTransit!==transit||mapPreparedRoute!==route||mapPreparedPoints!==(mapPreparedStage?mapPreparedStage.waypoints:transit||route?.waypoints)){mapPreparedTransit=transit;mapPreparedRoute=route;mapPreparedPoints=mapPreparedStage?mapPreparedStage.waypoints:transit||route?.waypoints;}
+ if(mapPreparedTarget!==hint)mapPreparedTarget=hint;
+ if(mapActivatedArray!==s.activated||mapMaskCache[0]!==s.activated.length){mapActivatedArray=s.activated;mapMaskCache[0]=s.activated.length;mapMaskCache[2]=0;for(let n=0;n<WORLD.islands.length;n++)if(s.activated.includes(WORLD.islands[n].id))mapMaskCache[2]|=1<<n;}
+ if(mapRelicsArray!==s.relics||mapMaskCache[1]!==s.relics.length){mapRelicsArray=s.relics;mapMaskCache[1]=s.relics.length;mapMaskCache[3]=0;for(let n=0;n<WORLD.relics.length;n++)if(s.relics.includes(WORLD.relics[n].id))mapMaskCache[3]|=1<<n;}
+ if(mapPreparedObjective!==objective){mapPreparedObjective=objective;mapSignatureValues[15]=0;for(let n=0;n<WORLD.islands.length;n++)if(WORLD.islands[n].id===objective.islandId)mapSignatureValues[15]=n+1;}
+ mapSignatureValues[0]=mapCanvas.width;mapSignatureValues[1]=mapCanvas.height;mapSignatureValues[2]=sim.playerMirror[0];mapSignatureValues[3]=sim.playerMirror[1];mapSignatureValues[4]=sim.playerMirror[2];
+ mapSignatureValues[5]=mapMaskCache[2];mapSignatureValues[6]=mapMaskCache[3];mapSignatureValues[7]=hint?.x??Infinity;mapSignatureValues[8]=hint?.z??Infinity;
+ mapSignatureValues[9]=s.mainTransitIndex;mapSignatureValues[10]=s.transitIndex;mapSignatureValues[17]=s.routeStyle==='safe'?1:0;mapSignatureValues[18]=s.surveyHint?.mainTransit?1:0;
+ mapSignatureValues[19]=mapPreparedEntry?.x??Infinity;mapSignatureValues[20]=mapPreparedEntry?.z??Infinity;mapSignatureValues[21]=hint?1:0;
+}
+let mapPreviousStage,mapPreviousTracked,mapPreviousTransit,mapPreviousPoints;
+function mapSignatureChanged(){
+ let changed=!mapSignatureReady||mapPreviousStage!==mapPreparedStage||mapPreviousTracked!==mapPreparedTracked||mapPreviousTransit!==mapPreparedTransit||mapPreviousPoints!==mapPreparedPoints;
+ for(let n=0;n<mapSignatureBits.length;n++)if(mapSignatureBits[n]!==mapPreviousBits[n])changed=true;
+ if(changed){mapPreviousBits.set(mapSignatureBits);mapPreviousStage=mapPreparedStage;mapPreviousTracked=mapPreparedTracked;mapPreviousTransit=mapPreparedTransit;mapPreviousPoints=mapPreparedPoints;mapSignatureReady=true;}return changed;
+}
+const mapRenderSlots=new Float64Array(12),mapRenderIntSlots=new Int32Array(12),mapMarkerTransform=new Float64Array(6),mapRenderIslandCoords=new Int32Array(WORLD.islands.length*2),mapRenderRelicCoords=new Int32Array(WORLD.relics.length*2);let mapRenderDirty=false;
+const mapIslandFillArgs=new Array(WORLD.islands.length),mapIslandStrokeArgs=new Array(WORLD.islands.length),mapIslandWidthArgs=new Int32Array(WORLD.islands.length),mapIslandXArgs=new Int32Array(WORLD.islands.length),mapIslandYArgs=new Int32Array(WORLD.islands.length),mapRelicXArgs=new Int32Array(WORLD.relics.length),mapRelicYArgs=new Int32Array(WORLD.relics.length),mapRelicSkipArgs=new Int32Array(WORLD.relics.length);let mapRouteStrokeArg;
+const mapStaticLayers=new WeakMap();let mapStaticLayer;
+function prepareMapStaticLayer(){
+ const identity=mapRoutePath||mapViewport;let entries=mapStaticLayers.get(identity);
+ if(!entries){entries=[];mapStaticLayers.set(identity,entries);}
+ for(let n=0;n<entries.length;n++){const e=entries[n];if(e.viewport===mapViewport&&e.activated===mapRenderIntSlots[5]&&e.objective===mapRenderIntSlots[7]&&e.routeStyle===mapRenderIntSlots[9]){mapStaticLayer=e.canvas;return;}}
+ const canvas=document.createElement('canvas');canvas.width=mapRenderIntSlots[0];canvas.height=mapRenderIntSlots[1];const ctx=canvas.getContext('2d');
+ ctx.strokeStyle='#bfd3bd14';ctx.lineWidth=1;
+ for(let n=0;n<mapGridPaths.length;n++)ctx.stroke(mapGridPaths[n]);
+ if(mapRenderIntSlots[8]){ctx.strokeStyle=mapRouteStrokeArg;ctx.lineWidth=2;ctx.setLineDash(mapDash);ctx.stroke(mapRoutePath);ctx.setLineDash(mapSolid);}
+ for(let index=0;index<mapIslandPaths.length;index++){
+  ctx.fillStyle=mapIslandFillArgs[index];ctx.fill(mapIslandPaths[index]);
+  ctx.strokeStyle=mapIslandStrokeArgs[index];ctx.lineWidth=mapIslandWidthArgs[index];ctx.stroke(mapIslandPaths[index]);
+  ctx.fillStyle='#f0e5ba';ctx.font='17px Segoe UI';ctx.textAlign='center';ctx.drawImage(mapSprites[index],mapIslandXArgs[index],mapIslandYArgs[index]);
+ }
+ entries.push({viewport:mapViewport,activated:mapRenderIntSlots[5],objective:mapRenderIntSlots[7],routeStyle:mapRenderIntSlots[9],canvas});mapStaticLayer=canvas;
+}
+let mapFrameLayer,mapFrameContext;
+function prepareMapFrame(){
+ if(!mapFrameLayer){mapFrameLayer=document.createElement('canvas');mapFrameContext=mapFrameLayer.getContext('2d',{alpha:true});}
+ if(mapFrameLayer.width!==mapRenderIntSlots[0]||mapFrameLayer.height!==mapRenderIntSlots[1]){mapFrameLayer.width=mapRenderIntSlots[0];mapFrameLayer.height=mapRenderIntSlots[1];}
+ mapFrameContext.clearRect(0,0,mapRenderIntSlots[0],mapRenderIntSlots[1]);
+ mapFrameContext.strokeStyle='#bfd3bd14';mapFrameContext.lineWidth=1;
+ for(let n=0;n<mapGridPaths.length;n++)mapFrameContext.stroke(mapGridPaths[n]);
+ if(mapRenderIntSlots[8]){mapFrameContext.strokeStyle=mapRouteStrokeArg;mapFrameContext.lineWidth=2;mapFrameContext.setLineDash(mapDash);mapFrameContext.stroke(mapRoutePath);mapFrameContext.setLineDash(mapSolid);}
+ for(let index=0;index<mapIslandPaths.length;index++){
+  mapFrameContext.fillStyle=mapIslandFillArgs[index];mapFrameContext.fill(mapIslandPaths[index]);
+  mapFrameContext.strokeStyle=mapIslandStrokeArgs[index];mapFrameContext.lineWidth=mapIslandWidthArgs[index];mapFrameContext.stroke(mapIslandPaths[index]);
+  mapFrameContext.fillStyle='#f0e5ba';mapFrameContext.font='17px Segoe UI';mapFrameContext.textAlign='center';mapFrameContext.drawImage(mapSprites[index],mapIslandXArgs[index],mapIslandYArgs[index]);
+ }
+
+ for(let i=0;i<mapRelicSprites.length;i++){if(mapRelicSkipArgs[i])continue;mapFrameContext.fillStyle='#eac277';mapFrameContext.drawImage(mapRelicSprites[i],mapRelicXArgs[i],mapRelicYArgs[i]);}
+ if(mapRenderIntSlots[10]){mapFrameContext.strokeStyle='#ffe6a7';mapFrameContext.lineWidth=2;mapFrameContext.beginPath();mapFrameContext.arc(mapHintPixels[0],mapHintPixels[1],6,0,Math.PI*2);mapFrameContext.stroke();}
+ mapFrameContext.save();mapFrameContext.translate(mapRenderSlots[2],mapRenderSlots[3]);mapFrameContext.rotate(mapRenderSlots[4]);
+ mapFrameContext.beginPath();mapFrameContext.moveTo(0,-9);mapFrameContext.lineTo(6,7);mapFrameContext.lineTo(0,3);mapFrameContext.lineTo(-6,7);mapFrameContext.closePath();
+ mapFrameContext.fillStyle='#fff9dc';mapFrameContext.strokeStyle='#24565a';mapFrameContext.lineWidth=2;mapFrameContext.fill();mapFrameContext.stroke();mapFrameContext.restore();
+ mapFrameContext.drawImage(mapNorthSprite,0,0);
+}
+function prepareMapRender(){
+ if(!mapSignatureChanged())return;
+ const c=mapCanvas,s=sim.state;
+ prepareMapHintPixels(c,mapPreparedEntry,mapPreparedTarget);
+ prepareMapGeometry(c,s,mapPreparedTracked,mapPreparedTransit,mapPreparedPoints,mapPreparedEntry,mapPreparedTarget,mapPreparedStage);
+ mapRenderSlots[0]=mapSignatureValues[0];mapRenderSlots[1]=mapSignatureValues[1];
+ mapRenderSlots[2]=mapSignatureValues[0]*.3+sim.playerMirror[0]*mapScale;mapRenderSlots[3]=mapSignatureValues[1]*.6+sim.playerMirror[1]*mapScale;mapRenderSlots[4]=sim.playerMirror[2];
+ mapRenderSlots[5]=mapSignatureValues[5];mapRenderSlots[6]=mapSignatureValues[6];mapRenderSlots[7]=mapSignatureValues[15];
+ mapRenderSlots[8]=mapPreparedPoints?1:0;mapRenderSlots[9]=mapPreparedTracked||mapSignatureValues[17]===1?1:0;mapRenderSlots[10]=mapPreparedTarget?1:0;
+ mapRenderIntSlots[0]=mapRenderSlots[0];mapRenderIntSlots[1]=mapRenderSlots[1];
+ mapRenderIntSlots[5]=mapRenderSlots[5];mapRenderIntSlots[6]=mapRenderSlots[6];mapRenderIntSlots[7]=mapRenderSlots[7];mapRenderIntSlots[8]=mapRenderSlots[8];mapRenderIntSlots[9]=mapRenderSlots[9];mapRenderIntSlots[10]=mapRenderSlots[10];
+ 
+ for(let i=0;i<mapSpriteCoords.length;i++)mapRenderIslandCoords[i]=mapSpriteCoords[i]|0;
+ for(let i=0;i<mapRelicSpriteCoords.length;i++)mapRenderRelicCoords[i]=mapRelicSpriteCoords[i]|0;
+ mapRouteStrokeArg=mapRenderIntSlots[9]?'#bcdfd0':'#e6c17e';
+ for(let index=0;index<WORLD.islands.length;index++){mapIslandFillArgs[index]=(mapRenderIntSlots[5]&(1<<index))?'#cdb97855':'#6e97836b';mapIslandStrokeArgs[index]=index+1===mapRenderIntSlots[7]?'#ffdc8e':'#b3cdb061';mapIslandWidthArgs[index]=index+1===mapRenderIntSlots[7]?2:1;mapIslandXArgs[index]=mapRenderIslandCoords[index*2];mapIslandYArgs[index]=mapRenderIslandCoords[index*2+1];}
+ for(let i=0;i<WORLD.relics.length;i++){mapRelicSkipArgs[i]=mapRenderIntSlots[6]&(1<<i);mapRelicXArgs[i]=mapRenderRelicCoords[i*2];mapRelicYArgs[i]=mapRenderRelicCoords[i*2+1];}
+ prepareMapFrame();
+ mapRenderDirty=true;
+}
+function drawMap(){if(!mapRenderDirty)return;mapRenderDirty=false;mapRedraw();}
+function mapRedraw(){const composite=mapContext.globalCompositeOperation;mapContext.globalCompositeOperation='copy';mapContext.drawImage(mapFrameLayer,0,0);mapContext.globalCompositeOperation=composite;}
+
 function handleEvents() {
   const events = sim.drainEvents();
   for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
@@ -890,9 +975,10 @@ function tick(now) {
     uiClock = 0;
   }
   if (started && sim.status === "running") {
-    timingSample.simulationMs = simulationMs; timingSample.sceneUpdateMs = scene.phase.sceneUpdateMs;
-    timingSample.renderCpuMs = scene.phase.renderCpuMs; timingSample.hudMapMs = performance.now()-hudStart;
-    timingSample.rafIntervalMs = rawFrameMs; timingSample.applicationUpdateMs = simulationMs + scene.phase.sceneUpdateMs + audioMs + timingSample.hudMapMs;
+    const hudMs = performance.now() - hudStart;
+    timingSample[0] = simulationMs; timingSample[1] = scene.phase.sceneUpdateMs;
+    timingSample[2] = scene.phase.renderCpuMs; timingSample[3] = hudMs;
+    timingSample[4] = rawFrameMs; timingSample[5] = simulationMs + scene.phase.sceneUpdateMs + audioMs + hudMs;
     timing.push(timingSample);
     frameCount++;
     elapsedSample += dt;
@@ -902,7 +988,7 @@ function tick(now) {
   raf = requestAnimationFrame(tick);
 }
 async function initialize() {
-  mapCanvas=$("#map");mapContext=mapCanvas.getContext("2d");
+  mapCanvas=$("#map");mapContext=mapCanvas.getContext("2d");mapCallClearRect=mapContext.clearRect.bind(mapContext);mapCallStroke=mapContext.stroke.bind(mapContext);mapCallSetLineDash=mapContext.setLineDash.bind(mapContext);mapCallFill=mapContext.fill.bind(mapContext);mapCallDrawImage=mapContext.drawImage.bind(mapContext);mapCallSave=mapContext.save.bind(mapContext);mapCallSetTransform=mapContext.setTransform.bind(mapContext);mapCallBeginPath=mapContext.beginPath.bind(mapContext);mapCallMoveTo=mapContext.moveTo.bind(mapContext);mapCallLineTo=mapContext.lineTo.bind(mapContext);mapCallClosePath=mapContext.closePath.bind(mapContext);mapCallRestore=mapContext.restore.bind(mapContext);mapSetStrokeStyle=Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype,"strokeStyle").set.bind(mapContext);mapSetLineWidth=Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype,"lineWidth").set.bind(mapContext);mapSetFillStyle=Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype,"fillStyle").set.bind(mapContext);mapSetFont=Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype,"font").set.bind(mapContext);mapSetTextAlign=Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype,"textAlign").set.bind(mapContext);
   loaded = store.load();
   storageWarning(loaded.warning);
   loaded = loaded.save;

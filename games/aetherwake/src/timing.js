@@ -4,11 +4,12 @@ export class TimingSamples {
     this.names = names;
     this.capacity = capacity;
     this.samples = Object.fromEntries(names.map(name => [name, new Float64Array(capacity)]));
+    this.columns = names.map(name => this.samples[name]);
     this.count = 0;
     this.index = 0;
   }
   push(sample) {
-    for(let i=0;i<this.names.length;i++){const name=this.names[i];this.samples[name][this.index]=sample[name];}
+    for (let i = 0; i < this.columns.length; i++) this.columns[i][this.index] = sample[i];
     this.index = (this.index + 1) % this.capacity;
     this.count = Math.min(this.count + 1, this.capacity);
   }

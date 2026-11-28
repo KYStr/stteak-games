@@ -1,3 +1,5 @@
+function prepareNavigationText(scene,label,heading){const cache=new Array(32768);for(let i=0;i<cache.length;i++)cache[i]=`${label} · ${i}m${heading?' · 順箭頭入環':''}`;scene.navTextCache=cache;scene.navTextCacheLabel=label;scene.navTextCacheHeading=heading;}
+const labelOpacityText=Array.from({length:21},(_,i)=>String(i/20));
 import { length2, length3 } from './math.js';
 import * as THREE from "three";
 import {
@@ -120,7 +122,7 @@ export class NavigationLabelOcclusion {
     this.cards = [card, ...extraCards].filter(Boolean);
     this.anchor = null;
     this.placedAnchor = { x: 0, y: 0 };
-    this.bounds = { left: 0, right: 0, top: 0, bottom: 0 };
+    this.bounds = new Float64Array(4);
     this.size = null;
     this.origin = { x: 0, y: 0 };
     this.cardRect = null;
@@ -131,6 +133,8 @@ export class NavigationLabelOcclusion {
   }
   refresh() {
     this.cardRects = this.cards.map((card) => card.getBoundingClientRect());
+    this.rectValues=new Float64Array(this.cardRects.length*6);
+    for(let i=0;i<this.cardRects.length;i++){const r=this.cardRects[i],n=i*6;this.rectValues[n]=r.left;this.rectValues[n+1]=r.right;this.rectValues[n+2]=r.top;this.rectValues[n+3]=r.bottom;this.rectValues[n+4]=r.width;this.rectValues[n+5]=r.height;}
     this.cardRect = this.cardRects[0] || null;
     const bounds = this.label.getBoundingClientRect();
     if (bounds.width > 0 && bounds.height > 0) {
@@ -150,13 +154,13 @@ export class NavigationLabelOcclusion {
     let bounds = null;
     if (this.anchor && this.size) {
       bounds = this.bounds;
-      bounds.left = this.anchor.x + this.origin.x - this.size.width / 2;
-      bounds.right = this.anchor.x + this.origin.x + this.size.width / 2;
-      bounds.top = this.anchor.y + this.origin.y - this.size.height / 2;
-      bounds.bottom = this.anchor.y + this.origin.y + this.size.height / 2;
+      bounds[0] = this.anchor.x + this.origin.x - this.size.width / 2;
+      bounds[1] = this.anchor.x + this.origin.x + this.size.width / 2;
+      bounds[2] = this.anchor.y + this.origin.y - this.size.height / 2;
+      bounds[3] = this.anchor.y + this.origin.y + this.size.height / 2;
     }
     let hidden = false;
-    for(let i=0;i<this.cardRects.length;i++)if(navigationOverlapsCard(bounds,this.cardRects[i])){hidden=true;break;}
+    for(let i=0;i<this.cardRects.length;i++)if((bounds && this.rectValues && this.rectValues[i*6+4]>0 && this.rectValues[i*6+5]>0 && bounds[0]<this.rectValues[i*6+1]+4 && bounds[1]>this.rectValues[i*6]-4 && bounds[2]<this.rectValues[i*6+3]+4 && bounds[3]>this.rectValues[i*6+2]-4)){hidden=true;break;}
     const visibility=hidden?'hidden':'';
     if(this.label.style.visibility!==visibility)this.label.style.visibility=visibility;
   }
@@ -531,7 +535,8 @@ export class AetherScene {
     this.softwareRenderer = /swiftshader|llvmpipe|software/i.test(gpu);
     this.quality = "auto";
     this.autoScale = this.softwareRenderer ? 0.65 : 1;
-    this.slowSamples = [];
+    this.slowSampleCount = 0;
+    this.slowSampleTotal = 0;
     this.camera = new THREE.PerspectiveCamera(56, 1, 0.3, 1800 * this.mapScale);
     this.camera.position.set(100, 88, 145);
     this.scene.add(new THREE.HemisphereLight("#e9f3d4", "#277d81", 2.7));
@@ -836,10 +841,11 @@ export class AetherScene {
   }
   sampleFrame(milliseconds) {
     if (this.quality !== "auto" || this.autoScale <= 0.5) return;
-    this.slowSamples.push(milliseconds);
-    if (this.slowSamples.length < 90) return;
-    const average = this.slowSamples.reduce((a, b) => a + b, 0) / this.slowSamples.length;
-    this.slowSamples.length = 0;
+    this.slowSampleTotal += milliseconds;
+    if (++this.slowSampleCount < 90) return;
+    const average = this.slowSampleTotal / this.slowSampleCount;
+    this.slowSampleCount = 0;
+    this.slowSampleTotal = 0;
     if (average > 29) {
       this.autoScale = Math.max(0.5, this.autoScale - 0.15);
       this.setQuality("auto");
@@ -980,7 +986,7 @@ export class AetherScene {
       group.visible=d2<reach*reach&&inView&&(data.type!=='crosswind'||Math.sin(state.elapsed/data.period*Math.PI*2+phase)>0);
       if(!group.visible||this.reduced)continue;
       packed.times[i]+=dt;
-      if(!low||packed.times[i]>=.05){group.userData.update?.(packed.times[i]);packed.times[i]=0;}
+      if(!low||packed.times[i]>=.05){group.userData.updatePacked?.(packed.times,i);packed.times[i]=0;}
     }
   }
 
@@ -1146,16 +1152,16 @@ export class AetherScene {
   }
   updateCamera(s) {
     const p=s.player,dt=this.frameValues[0],time=this.frameValues[1];
-    const head = this.head.set(p.x, p.y + 2, p.z);
+    const head=this.head;head.x=p.x;head.y=p.y+2;head.z=p.z;
     // Static foreground matrices are initialized on registration. Only camera
     // and LOD visibility need refreshing before the two foreground queries.
     this.camera.updateMatrixWorld();
     for(let i=0;i<this.islands.length;i++){const children=this.islands[i].children;for(let j=0;j<children.length;j++)if(children[j].isLOD)children[j].update(this.camera);}
     let desired;
     if (this.menu) {
-      desired = this.desired.set(82 + Math.sin(time * 0.03) * 10, 74, 112);
-      this.target.set(-20, 7, -62);
-      this.camera.position.lerp(desired, 1 - Math.exp(-dt * 2));
+      desired=this.desired;desired.x=82+Math.sin(time*.03)*10;desired.y=74;desired.z=112;
+      this.target.x=-20;this.target.y=7;this.target.z=-62;
+      {const alpha=1-Math.exp(-dt*2);this.camera.position.x+=(desired.x-this.camera.position.x)*alpha;this.camera.position.y+=(desired.y-this.camera.position.y)*alpha;this.camera.position.z+=(desired.z-this.camera.position.z)*alpha;}
     } else {
       // A stable north-up flight frame gives immediate directional input; C restores its offset.
       this.yaw = this.manualYaw;
@@ -1163,25 +1169,17 @@ export class AetherScene {
         dist = this.overhead
           ? 65
           : this.distance * (this.camera.aspect < 0.8 ? 1.3 : 1);
-      desired = this.desired.set(
-        Math.sin(this.yaw) * Math.cos(pitch) * dist,
-        Math.sin(pitch) * dist,
-        Math.cos(this.yaw) * Math.cos(pitch) * dist,
-      ).add(head);
-      const look = this.look.set(
-        p.x + (p.vx || 0) * 0.25,
-        p.y + 2,
-        p.z + (p.vz || 0) * 0.25,
-      );
+      desired=this.desired;desired.x=Math.sin(this.yaw)*Math.cos(pitch)*dist;desired.y=Math.sin(pitch)*dist;desired.z=Math.cos(this.yaw)*Math.cos(pitch)*dist;desired.add(head);
+      const look=this.look;look.x=p.x+(p.vx||0)*.25;look.y=p.y+2;look.z=p.z+(p.vz||0)*.25;
       // Starting or restoring a run changes location discontinuously. Its first
       // rendered frame must follow the new player, not ease from the old island.
       const immediate = this.reduced || this.cameraSnapPending;
-      this.target.lerp(look, immediate ? 1 : 1 - Math.exp(-dt * 10));
+      {const alpha=immediate?1:1-Math.exp(-dt*10);this.target.x+=(look.x-this.target.x)*alpha;this.target.y+=(look.y-this.target.y)*alpha;this.target.z+=(look.z-this.target.z)*alpha;}
       // Clamp above the platform under the camera; ray shorten protects foreground cliffs.
       for(let index=0;index<WORLD.islands.length;index++){const i=WORLD.islands[index];if((desired.x-i.x)**2+(desired.z-i.z)**2<(i.radius+3)**2)desired.y=Math.max(desired.y,i.y+8);}
       // Walk the short camera segment against the same tapered island bodies
       // used by flight collision. No triangle intersection records are created.
-      const cameraDistance = head.distanceTo(desired);
+      const dx=head.x-desired.x,dy=head.y-desired.y,dz=head.z-desired.z;const cameraDistance=Math.sqrt(dx*dx+dy*dy+dz*dz);
       let clampDistance = cameraDistance;
       for (let sample = 1; sample <= 48; sample++) {
         const t = sample / 48, x = head.x + (desired.x-head.x)*t, y = head.y+(desired.y-head.y)*t, z = head.z+(desired.z-head.z)*t;
@@ -1195,11 +1193,8 @@ export class AetherScene {
         }
         if (clampDistance < cameraDistance) break;
       }
-      if (clampDistance < cameraDistance) desired.lerp(head, Math.min(.7,1-(clampDistance-2)/cameraDistance));
-      this.camera.position.lerp(
-        desired,
-        immediate ? 1 : 1 - Math.exp(-dt * 9),
-      );
+      if (clampDistance < cameraDistance) {const alpha=Math.min(.7,1-(clampDistance-2)/cameraDistance);desired.x+=(head.x-desired.x)*alpha;desired.y+=(head.y-desired.y)*alpha;desired.z+=(head.z-desired.z)*alpha;}
+      {const alpha=immediate?1:1-Math.exp(-dt*9);this.camera.position.x+=(desired.x-this.camera.position.x)*alpha;this.camera.position.y+=(desired.y-this.camera.position.y)*alpha;this.camera.position.z+=(desired.z-this.camera.position.z)*alpha;}
       this.cameraSnapPending = false;
     }
     this.camera.lookAt(this.target);
@@ -1234,7 +1229,7 @@ export class AetherScene {
     const navDisplay = navigation ? "" : "none";
     if (nav.style.display !== navDisplay) nav.style.display = navDisplay;
     if (navigation) {
-      const v = this.worldPoint.set(navigation.x, navigation.y, navigation.z);
+      const v=this.worldPoint;v.x=navigation.x;v.y=navigation.y;v.z=navigation.z;
       const projection = this.projection.copy(v).project(this.camera);
       let x = (projection.x * 0.5 + 0.5) * w,
         y = (-projection.y * 0.5 + 0.5) * h;
@@ -1243,19 +1238,16 @@ export class AetherScene {
         y = h - 170;
       }
       const labelWidth = Math.min(260, w - 24);
-      const anchorX = THREE.MathUtils.clamp(
-        x,
-        labelWidth / 2 + 8,
-        w - labelWidth / 2 - 8,
-      );
-      const anchorY = THREE.MathUtils.clamp(y, 100, h - 180);
-      positionLabel(this.navLabel,anchorX,anchorY,textTick);
+      const anchorX=Math.max(labelWidth/2+8,Math.min(w-labelWidth/2-8,x));
+      const anchorY = Math.max(100,Math.min(h-180,y));
+      positionLabel(this.navLabel,Math.round(anchorX),Math.round(anchorY),textTick);
       const label = navigationView.label || navigation.label;
       const navText = this.navText;
       if(textTick||this.navLabel.textLabel!==label||this.navLabel.textHeading!==!!navigation.heading) {
-        const distance=Math.round(v.distanceTo(this.playerPoint.set(p.x,p.y,p.z)));
+        this.playerPoint.x=p.x;this.playerPoint.y=p.y;this.playerPoint.z=p.z;const dx=v.x-this.playerPoint.x,dy=v.y-this.playerPoint.y,dz=v.z-this.playerPoint.z;const distance=Math.round(Math.sqrt(dx*dx+dy*dy+dz*dz));
         if(this.navLabel.textDistance!==distance||this.navLabel.textLabel!==label||this.navLabel.textHeading!==!!navigation.heading){
-          navText.textContent=`${label} · ${distance}m${navigation.heading?' · 順箭頭入環':''}`;
+          if(!this.navTextCache||this.navTextCacheLabel!==label||this.navTextCacheHeading!==!!navigation.heading){prepareNavigationText(this,label,!!navigation.heading);}
+          navText.textContent=this.navTextCache[distance]??`${label} · ${distance}m${navigation.heading?' · 順箭頭入環':''}`;
           this.navLabel.textDistance=distance;this.navLabel.textLabel=label;this.navLabel.textHeading=!!navigation.heading;
         }
       }
@@ -1263,10 +1255,8 @@ export class AetherScene {
     }
     for (let i=0;i<this.labels.length;i++) {
       const record=this.labels[i],label=record.label,data=record.data;
-      const pos = this.projection.set(data.x, data.y + 14, data.z).project(this.camera);
-      const distance = this.camera.position.distanceTo(
-        this.worldPoint.set(data.x, data.y, data.z),
-      );
+      this.projection.x=data.x;this.projection.y=data.y+14;this.projection.z=data.z;const pos=this.projection.project(this.camera);
+      this.worldPoint.x=data.x;this.worldPoint.y=data.y;this.worldPoint.z=data.z;const dx=this.camera.position.x-this.worldPoint.x,dy=this.camera.position.y-this.worldPoint.y,dz=this.camera.position.z-this.worldPoint.z;const distance=Math.sqrt(dx*dx+dy*dy+dz*dz);
       const display =
         pos.z < 1 &&
         pos.z > -1 &&
@@ -1277,9 +1267,9 @@ export class AetherScene {
           : "none";
       if (label.style.display !== display) label.style.display = display;
       if (display === "none") continue;
-      positionLabel(record,(pos.x*.5+.5)*w,(-pos.y*.5+.5)*h,textTick);
+      positionLabel(record,Math.round((pos.x*.5+.5)*w),Math.round((-pos.y*.5+.5)*h),textTick);
       const opacity=Math.round(Math.max(.35,1-distance/(750*this.mapScale))*20);
-      if(record.opacity!==opacity){label.style.opacity=String(opacity/20);record.opacity=opacity;}
+      if(record.opacity!==opacity){label.style.opacity=labelOpacityText[opacity]??String(opacity/20);record.opacity=opacity;}
     }
   }
   update(s, dt, time, objective) {

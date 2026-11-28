@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { chromium } from '/home/hatch/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import { openBrowser, navigate, gameURL, bridgeMode } from './browser-transport.mjs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { instrumentBrowser, summarize } from './browser-instrumentation.mjs';
+import { instrumentBrowser, instrumentationScript, summarize } from './browser-instrumentation.mjs';
 import {allocationWindows,negativeAllocationControl} from './allocation-browser.mjs';
 import {verifyRankingTransitions} from './ranking-transitions.mjs';
+import { captureHeap, compareHeaps } from './heap-diagnosis.mjs';
 import { browserEnvironment } from './browser-environment.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const output = process.env.AETHERWAKE_EVIDENCE || '/tmp/aetherwake-acceptance';
 await mkdir(output, { recursive: true });
 const port = Number(process.env.AETHERWAKE_PORT || 8101);
 assert.ok(Number.isInteger(port) && port >= 1024 && port <= 65535);
-const url = `http://127.0.0.1:${port}/games/aetherwake/`;
+const url = gameURL;
 let server, browser, browserEnv;
 const report = { checks: [], errors: [], failures: [], screenshots: [],
   pacingMode: process.env.AETHERWAKE_STRICT_PACING === '1' ? 'strict-benchmark' : 'reference-only' };
@@ -21,7 +22,7 @@ const check = (message) => { report.checks.push(message); console.log('PASS', me
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function ready(page, suffix = '') {
   page.setDefaultTimeout(120000);
-  await page.goto(url + suffix,{waitUntil:'domcontentloaded',timeout:120000});
+  await navigate(page,url + suffix,{waitUntil:'domcontentloaded',timeout:120000});
   // Initialization exposes the inspection API before the first shader upload.
   // Wait for actual rendered frames before Playwright's RAF-based hit checks.
   await page.waitForFunction(() => window.__aetherwake);
@@ -30,7 +31,7 @@ async function ready(page, suffix = '') {
 async function renewBrowser(){
   await browser?.close();browser=undefined;await browserEnv?.dispose();
   browserEnv=await browserEnvironment();
-  browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',headless:true,env:browserEnv.env,args:['--no-sandbox','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+  browser=await openBrowser({executablePath:'/usr/bin/google-chrome',headless:true,env:browserEnv.env,args:['--no-sandbox','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
   return browser;
 }
 async function snap(page) { return page.evaluate(() => __aetherwake.snapshot()); }
@@ -122,7 +123,8 @@ async function preparationMenus(browser) {
       await page.locator('#continue').click();await page.waitForFunction(()=>__aetherwake.metrics().audio.loadedSamples===6);let state=await snap(page);
       assert.equal(state.status,'running');assert.equal(state.player.grounded,true);assert.ok(state.elapsed>0);
       await page.keyboard.press('Escape');await page.getByRole('button',{name:'返回準備畫面',exact:true}).click();
-      await page.locator('#start').click();state=await snap(page);assert.equal(state.status,'running');assert.equal(state.player.grounded,true);assert.ok(state.elapsed<2);
+      await page.evaluate(()=>document.querySelector('#start').addEventListener('click',()=>{window.preparationStartState=__aetherwake.snapshot();},{once:true}));
+      await page.locator('#start').click();state=await page.evaluate(()=>window.preparationStartState);assert.equal(state.status,'running');assert.equal(state.player.grounded,true);assert.ok(state.elapsed<2);
     } finally {await context.close();}
   }
   check('fresh/progressed preparation geometry, keyboard focus, full hit areas, safe Continue and fresh Start at desktop/tablet sizes');
@@ -266,11 +268,29 @@ async function rankingModeTransitions(browser) {
 }
 async function measureStability(browser, run) {
   const soak = await browser.newContext({viewport:{width:1280,height:720}});
-  await soak.addInitScript(instrumentBrowser);
+  await soak.addInitScript(instrumentationScript);
   const page = await soak.newPage(); watch(page);
   try {
-    await ready(page); await page.click('#start'); await page.keyboard.press('Space');
-    await page.waitForTimeout(10000);
+    console.log('Soak',run,'initialize menus and restart paths');
+    await ready(page);
+    await page.click('#help');
+    await page.getByRole('button',{name:'設定與存檔',exact:true}).click();
+    await page.getByRole('button',{name:'完成',exact:true}).click();
+    await page.click('#start');
+    const restart = async () => {
+      await page.keyboard.press('Escape');
+      await page.getByRole('button',{name:'重新遠征',exact:true}).click();
+      await page.getByRole('button',{name:'重新遠征',exact:true}).click();
+    };
+    await restart();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button',{name:'操作與航行誌',exact:true}).click();
+    await page.getByRole('button',{name:'設定與存檔',exact:true}).click();
+    await page.getByRole('button',{name:'完成',exact:true}).click();
+    await page.getByRole('button',{name:'繼續航程',exact:true}).click();
+    await page.keyboard.press('Space');
+    console.log('Soak',run,'60-second initial flight warmup');
+    await page.waitForTimeout(60000);
     const cdp = await soak.newCDPSession(page);
     await cdp.send('Performance.enable');
     let explicitCollections=0;
@@ -301,32 +321,57 @@ async function measureStability(browser, run) {
           request(pilot);
         }; request(pilot);
       });
-      await page.waitForTimeout(5000);
+      console.log('Soak',run,'60-second sustained pilot warmup');
+      await page.waitForTimeout(60000);
     }
-    const before = await sample(true);
+    const equalEndpoint = async (name,capture=true) => {
+      console.log('Soak',run,'matched endpoint',name);
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(()=>__aetherwake.snapshot().status==='paused' && __aetherwake.metrics().audio.contextState==='suspended');
+      // Suspension freezes scheduled voices. Let the existing tails finish with
+      // the game paused (no new scheduler voices), then suspend at both ends.
+      await page.evaluate(()=>testAudio.resume());
+      await page.waitForTimeout(4500);
+      await page.evaluate(()=>testAudio.suspend());
+      await page.waitForFunction(()=>__aetherwake.metrics().audio.activeVoices===0);
+      await page.waitForTimeout(1000);
+      const result=await sample(true);
+      if(capture)await captureHeap(cdp,path.join(output,`stability-${run}-${name}.heapsnapshot`));
+      await page.getByRole('button',{name:'繼續航程',exact:true}).click();
+      return result;
+    };
+    const before = await equalEndpoint('before');
     const gcEvents=[];
     cdp.on('Tracing.dataCollected',({value})=>{for(const event of value)if(/MinorGC|MajorGC/.test(event.name)&&event.ph==='X')gcEvents.push({name:event.name,durationUs:event.dur,timestamp:event.ts});});
     await cdp.send('Tracing.start',{categories:'v8,disabled-by-default-v8.gc',options:'record-as-much-as-possible'});
-    await page.evaluate(()=>{testRAF.frames=[];testRAF.previous=null;testRAF.collecting=true;});
+    await page.evaluate(()=>{testRAF.count=0;testRAF.previous=null;testRAF.collecting=true;});
     const duration = Number(process.env.AETHERWAKE_SOAK_MS || 180000);
-    const windows=[];let last=0;
+    assert.ok(duration>=180000,'Retained restart soak requires at least 180 seconds');
+    const windows=[];const rawFrames=[];
     for(let elapsed=0;elapsed<duration;elapsed+=15000) {
       await page.waitForTimeout(Math.min(15000,duration-elapsed));
-      if (run === 2 && elapsed === 90000) {
+      if (elapsed === 90000) {
         await page.keyboard.press('Escape'); await page.getByRole('button',{name:'重新遠征',exact:true}).click(); await page.getByRole('button',{name:'重新遠征',exact:true}).click();
         await page.keyboard.press('Escape'); await page.getByRole('button',{name:'操作與航行誌',exact:true}).click(); await page.getByRole('button',{name:'設定與存檔',exact:true}).click(); await page.getByRole('button',{name:'完成',exact:true}).click(); await page.getByRole('button',{name:'繼續航程',exact:true}).click();
       }
-      const frames = await page.evaluate(()=>testRAF.frames.slice());
+      const frames = await page.evaluate(()=>{const frames=Array.from(testRAF.frames.subarray(0,Math.min(testRAF.count,testRAF.frames.length)));testRAF.count=0;return frames;});
+      rawFrames.push(...frames);
       const diagnostic = await sample();
-      windows.push({elapsedMs:Math.min(elapsed+15000,duration),timing:summarize(frames.slice(last)),...diagnostic});
-      last=frames.length;
+      windows.push({elapsedMs:Math.min(elapsed+15000,duration),timing:summarize(frames),...diagnostic});
+
       console.log('Stability',run,Math.min(elapsed+15000,duration)/1000,'s',windows.at(-1).timing.averageMs.toFixed(2),'ms');
     }
-    const rawFrames = await page.evaluate(()=>{testRAF.collecting=false;return testRAF.frames;});
+    await page.evaluate(()=>{testRAF.collecting=false;});
     const traceComplete=new Promise(resolve=>cdp.once('Tracing.tracingComplete',resolve));
     await cdp.send('Tracing.end');await traceComplete;
-    const after = await sample(true);
-    const result = {naturalGC:gcEvents,explicitCollections,naturalHeap:windows.map(w=>({elapsedMs:w.elapsedMs,usedSize:w.heap.usedSize})),durationMs:duration,timing:summarize(rawFrames),rawFrames,windows,before,after,heapGrowth:after.heap.usedSize-before.heap.usedSize};
+    const after = await equalEndpoint('after');
+    const heapDiagnosis=await compareHeaps(path.join(output,`stability-${run}-before.heapsnapshot`),path.join(output,`stability-${run}-after.heapsnapshot`),path.join(output,`stability-${run}-heap-owners.json`));
+    const result = {heapDiagnosis,naturalGC:gcEvents,explicitCollections,naturalHeap:windows.map(w=>({elapsedMs:w.elapsedMs,usedSize:w.heap.usedSize})),durationMs:duration,timing:summarize(rawFrames),rawFrames,windows,before,after,heapGrowth:after.heap.usedSize-before.heap.usedSize};
+    const ownerCounts=owners=>owners.reduce((counts,owner)=>{counts[owner.gameOwner]=(counts[owner.gameOwner]||0)+1;return counts;},{});
+    result.ownerCounts={before:ownerCounts(heapDiagnosis.beforeOwners),after:ownerCounts(heapDiagnosis.afterOwners)};
+    await writeFile(path.join(output,`stability-${run}.json`),JSON.stringify(result,null,2));
+    assert.ok(Object.keys(result.ownerCounts.before).length>0,'Heap source mapping identifies named game owners');
+    assert.deepEqual(result.ownerCounts.after,result.ownerCounts.before,'Named game owner counts stay fixed across repeated restart');
     // Compare equal running UI states after lazily initializing the pause dialog.
     const cycle = async count => {
       for(let i=0;i<count;i++) {
@@ -336,7 +381,7 @@ async function measureStability(browser, run) {
         await page.keyboard.press('Enter');
         await page.waitForFunction(()=>__aetherwake.snapshot().status==='running');
       }
-      await page.waitForTimeout(800); return sample(true);
+      await page.waitForTimeout(800); return equalEndpoint('modal-cycle',false);
     };
     result.modalCycles=[];
     await writeFile(path.join(output,`stability-${run}.json`),JSON.stringify(result,null,2));
@@ -353,6 +398,9 @@ async function measureStability(browser, run) {
     assert.ok(after.metrics.geometries<=middle.metrics.geometries+2);
     assert.ok(after.metrics.audio.peakVoices<=20);
     assert.equal(after.metrics.inputListeners,before.metrics.inputListeners);
+    assert.equal(after.dom.jsEventListeners,before.dom.jsEventListeners,'Equal suspended endpoints retain exactly the same persistent listeners');
+    assert.equal(after.metrics.geometries,before.metrics.geometries);
+    assert.equal(after.metrics.textures,before.metrics.textures);
     assert.ok(after.metrics.audio.musicBeats>before.metrics.audio.musicBeats);
     for(const w of windows) {
       assert.equal(w.raf,1);assert.equal(w.status,'running');
@@ -386,7 +434,7 @@ async function measureStability(browser, run) {
     assert.ok(second.dom.nodes<=first.dom.nodes+3);
     assert.ok(second.dom.nodes<=warm.dom.nodes+5);
     for(const entry of result.modalCycles) {
-      assert.equal(entry.raf,1);assert.equal(entry.status,'running');
+      assert.equal(entry.raf,1);assert.equal(entry.status,'paused');
       assert.ok(entry.dom.jsEventListeners<=warm.dom.jsEventListeners-warm.metrics.audio.activeVoices+entry.metrics.audio.peakVoices+2);
     }
     check(`real-time stability ${run}: avg ${result.timing.averageMs.toFixed(2)}ms, p95 ${result.timing.p95Ms.toFixed(2)}ms; bounded heap, DOM, listeners and one game RAF`);
@@ -405,16 +453,17 @@ async function measureStability(browser, run) {
 
 try {
   const validServer = async () => {
-    const response = await fetch(url);
+    const response = await fetch(url,{signal:AbortSignal.timeout(120000),headers:{connection:'close'}});
     assert.ok(response.ok, `Server returned ${response.status}`);
     assert.match(await response.text(), /<title>[^<]*Aetherwake<\/title>/i, 'Port must serve Aetherwake');
   };
   let reachable = false;
-  try { await fetch(url); reachable = true; } catch {}
+  try { await fetch(url,{signal:AbortSignal.timeout(120000),headers:{connection:'close'}}); reachable = true; } catch {}
   if (reachable) await validServer();
   else {
+    if(bridgeMode)throw new Error('PC server unreachable');
     server = spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', path.join(root, 'public')], { stdio: 'ignore' });
-    for (let i = 0; i < 40; i++) { await sleep(100); try { if ((await fetch(url)).ok) break; } catch {} }
+    for (let i = 0; i < 40; i++) { await sleep(100); try { if ((await fetch(url,{signal:AbortSignal.timeout(120000),headers:{connection:'close'}})).ok) break; } catch {} }
   }
   await validServer();
   await renewBrowser();
@@ -426,7 +475,7 @@ try {
     report.stabilityRuns = [];
   } else {
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-  await context.addInitScript(instrumentBrowser);
+  await context.addInitScript(instrumentationScript);
   const page = await context.newPage(); watch(page); await ready(page);
   assert.equal((await metrics(page)).audio.contextState, 'uninitialized');
   await screenshot(page, 'menu-1280');
@@ -718,3 +767,5 @@ try {
   await browserEnv?.dispose();
   await writeFile(path.join(output, 'acceptance.json'), JSON.stringify(report, null, 2));
 }
+
+if(bridgeMode&&process.env.AETHERWAKE_BROWSER_WORKER!=='1')process.exit(0);

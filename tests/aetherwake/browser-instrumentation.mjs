@@ -36,12 +36,12 @@ export function instrumentBrowser() {
   const request = window.requestAnimationFrame.bind(window);
   const cancel = window.cancelAnimationFrame.bind(window);
   const pending = new Set();
-  window.testRAF = { pending: 0, frames: [], collecting: false, previous: null };
+  window.testRAF = { pending: 0, frames: new Float64Array(16384), count: 0, collecting: false, previous: null };
   window.requestAnimationFrame = callback => {
     const id = request(t => {
       pending.delete(id); testRAF.pending = pending.size;
       if (testRAF.collecting && t !== testRAF.previous) {
-        if (testRAF.previous !== null) testRAF.frames.push(t - testRAF.previous);
+        if (testRAF.previous !== null) testRAF.frames[testRAF.count++ % testRAF.frames.length] = t - testRAF.previous;
         testRAF.previous = t;
       }
       // Reset only around an actual rendering callback. Other RAF consumers
@@ -109,3 +109,5 @@ export async function sampleAllocations(cdp, page, durationMs = 15000) {
   const after=await counts();
   return {profile,before,after,frames:after.frames-before.frames,steps:after.steps-before.steps,events:after.totalEvents-before.totalEvents,feedbackEvents:after.feedbackEvents-before.feedbackEvents,musicBeats:after.musicBeats-before.musicBeats,audioEvents:after.audioEvents-before.audioEvents,durationMs:after.time-before.time,naturalGC:gc,naturalGCCount:gc.length,naturalGCTimeUs:gc.reduce((sum,e)=>sum+(e.durationUs||0),0)};
 }
+
+export const instrumentationScript = {content:`(${instrumentBrowser.toString()})();\n//# sourceURL=aetherwake-qa:browser-instrumentation`};

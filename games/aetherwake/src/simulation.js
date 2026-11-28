@@ -17,6 +17,7 @@ const normalizeSeed = (seed) => {
 /** Pure deterministic simulation. Call step at a fixed 1/60 second cadence. */
 export class FlightSimulation {
   constructor({ seed = 1, module = 'turn', save } = {}) {
+    this.playerMirror = new Float64Array(9);
     this.events = [];
     this._totalEvents = 0;
     this.persisted = validateSave(save) || defaultSave();
@@ -62,7 +63,9 @@ export class FlightSimulation {
     this.suppressedChallengeEntries = new Set();
     this._nearby(); this._objective();
     if (this.state.status === 'complete') this._rating();
+    this.syncPlayerMirror();
   }
+  syncPlayerMirror() { const p=this.state.player,m=this.playerMirror;m[0]=p.x;m[1]=p.z;m[2]=p.heading;m[3]=p.vx;m[4]=p.vz;m[5]=p.vy;m[6]=p.y;m[7]=p.energy;m[8]=0; }
   get player() { return this.state.player; }
   get elapsed() { return this.state.elapsed; }
   get checkpoint() { return this.state.checkpoint; }
@@ -130,7 +133,7 @@ export class FlightSimulation {
   _returnToCheckpoint() {
     const s = this.state, island = islandById(s.checkpoint);
     Object.assign(s.player, { x: island.x, y: island.y, z: island.z, vx: 0, vy: 0, vz: 0, heading: 0, grounded: true, gliding: false, braking: false, energy: 100 });
-    s.wind.length = 0; s.hazard = null; s.lowEnergy = false;
+    s.wind.length = 0; s.hazard = null; s.lowEnergy = false;this.syncPlayerMirror();
   }
   cancelChallenge() {
     const s = this.state;
@@ -374,9 +377,9 @@ export class FlightSimulation {
   }
   step(input = {}, dt = 1 / 60) {
     const s = this.state, p = s.player;
-    if (s.status !== 'running' || !Number.isFinite(dt) || dt <= 0) return;
+    if (s.status !== 'running' || !Number.isFinite(dt) || dt <= 0) {this.syncPlayerMirror();return;}
     dt = Math.min(dt, 0.1); s.activeSeconds += dt; s.elapsed += dt;
-    if (s.mode === 'expedition' && s.activeSeconds + 1e-8 >= EXPEDITION_LIMIT_SECONDS) { s.activeSeconds = EXPEDITION_LIMIT_SECONDS; this._fail('weather-window'); return; }
+    if (s.mode === 'expedition' && s.activeSeconds + 1e-8 >= EXPEDITION_LIMIT_SECONDS) { s.activeSeconds = EXPEDITION_LIMIT_SECONDS; this._fail('weather-window');this.syncPlayerMirror(); return; }
     const module = this.module;
     let ix = clamp(Number(input.x) || 0, -1, 1), iz = clamp(Number(input.z) || 0, -1, 1), inputMagnitude = length2(ix, iz);
     if (inputMagnitude > 1) { ix /= inputMagnitude; iz /= inputMagnitude; inputMagnitude = 1; }
@@ -439,6 +442,7 @@ export class FlightSimulation {
       if (land) {
         const precise = length2(p.vx, p.vz) < 8.5;
         Object.assign(p, { y: land.y, vy: 0, grounded: true, gliding: false, energy: Math.min(100, p.energy + (precise ? 20 : 7)) });
+        this.syncPlayerMirror();
         s.checkpoint = land.id; s.lastLanding = { islandId: land.id, precise }; if (!s.unlocked.includes(land.id)) s.unlocked.push(land.id);
         this.emit('land', { islandId: land.id, name: land.name, precise }); this.emit('save');
       } else {
@@ -455,7 +459,7 @@ export class FlightSimulation {
           const nx = radius > 0.001 ? (p.x - island.x) / radius : 1, nz = radius > 0.001 ? (p.z - island.z) / radius : 0;
           p.x = island.x + nx * bodyRadius; p.z = island.z + nz * bodyRadius;
           const inwardSpeed = p.vx * nx + p.vz * nz;
-          if (inwardSpeed < 0) { p.vx -= inwardSpeed * nx; p.vz -= inwardSpeed * nz; }
+          if (inwardSpeed < 0) { p.vx -= inwardSpeed * nx; p.vz -= inwardSpeed * nz; }this.syncPlayerMirror();
         }
       }
       const carrying = activeChallenge ? (activeChallenge.kind === 'crosswind' || activeChallenge.kind === 'stability') : s.activated.length === 1;
@@ -469,6 +473,6 @@ export class FlightSimulation {
     }
     if (p.vx*p.vx+p.vz*p.vz > 0.25) p.heading = Math.atan2(p.vx, -p.vz);
     if (s.stalls === oldStalls) s.distance += length2(p.x - oldX, p.z - oldZ);
-    this._collect(); this._nearby(); this._score();
+    this._collect(); this._nearby(); this._score();this.syncPlayerMirror();
   }
 }

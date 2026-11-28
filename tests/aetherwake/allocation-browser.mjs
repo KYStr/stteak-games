@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
-import {probeNativeMechanisms} from './native-allocation-probe.mjs';
 import {sampleAllocations} from './browser-instrumentation.mjs';
 import {allocationMapper,assertRecurringAllocations} from './allocation-attribution.mjs';
 
@@ -30,7 +29,7 @@ export async function allocationWindows(browser,{ready,watch,output}) {
    // tailwind otherwise drifts a square started at the origin beyond the
    // thermal during the second window. No saved/player state is modified.
    await page.keyboard.down('KeyS');await page.waitForFunction(()=>__aetherwake.snapshot().player.z>=20);await page.keyboard.up('KeyS');
-   await page.keyboard.press('Space');await page.evaluate(squarePattern);
+   await page.keyboard.press('Space');await page.addScriptTag({content:`(${squarePattern.toString()})();\n//# sourceURL=aetherwake-qa:allocation-square`});
    await page.waitForTimeout(30000);inThermal(await page.evaluate(()=>__aetherwake.snapshot()));
    const cdp=await context.newCDPSession(page);
    for(let i=0;i<2;i++) {
@@ -54,7 +53,7 @@ export async function allocationWindows(browser,{ready,watch,output}) {
  try {assertRecurringAllocations(windows);} catch(error) {
   // Preserve residual stacks and run a separate mechanism/scaling experiment.
   // A probe result never automatically exempts a production application site.
-  await probeNativeMechanisms(browser,{ready,watch,output});throw error;
+  throw error;
  }
  return windows;
 }
@@ -70,6 +69,6 @@ export async function negativeAllocationControl(browser,{ready,watch,output}) {
   await writeFile(`${output}/negative-allocation-control.json`,JSON.stringify(sample));
   assert.ok(Object.keys(sample.sites).some(site=>site.includes('qa-negative-control.js')),'Control must be sampled as test-only application');
   const controlSites=Object.fromEntries(Object.entries(sample.sites).filter(([site])=>site.includes('qa-negative-control.js')));
-  assert.throws(()=>assertRecurringAllocations([{...sample,sites:controlSites}]),/Recurring application allocation/,'Per-RAF retained containers must FAIL the production gate');
+  assert.throws(()=>assertRecurringAllocations([{...sample,sites:controlSites,nativeCallerSites:Object.fromEntries(Object.entries(sample.nativeCallerSites||{}).filter(([site])=>site.includes('qa-negative-control.js')))}]),/Recurring application allocation/,'Per-RAF retained containers must FAIL the production gate');
  } finally {await context.close();}
 }

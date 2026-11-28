@@ -1,3 +1,21 @@
+const flightFormTarget=/INPUT|SELECT|TEXTAREA/;
+const handledFlightKeys=new Set([
+          "Space",
+          "ArrowUp",
+          "ArrowDown",
+          "ArrowLeft",
+          "ArrowRight",
+          "KeyW",
+          "KeyA",
+          "KeyS",
+          "KeyD",
+          "ShiftLeft",
+          "ShiftRight",
+          "KeyE",
+          "KeyC",
+          "KeyV",
+          "KeyH",
+        ]);
 export class FlightInput {
   constructor(canvas, actions) {
     this.keys = new Set();
@@ -29,25 +47,9 @@ export class FlightInput {
         if (!e.repeat) actions.pause();
         return;
       }
-      if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+      if (flightFormTarget.test(e.target.tagName)) return;
       if (
-        [
-          "Space",
-          "ArrowUp",
-          "ArrowDown",
-          "ArrowLeft",
-          "ArrowRight",
-          "KeyW",
-          "KeyA",
-          "KeyS",
-          "KeyD",
-          "ShiftLeft",
-          "ShiftRight",
-          "KeyE",
-          "KeyC",
-          "KeyV",
-          "KeyH",
-        ].includes(e.code)
+        handledFlightKeys.has(e.code)
       ) {
         if (e.code === "Space" && e.target.tagName === "BUTTON") return;
         e.preventDefault();

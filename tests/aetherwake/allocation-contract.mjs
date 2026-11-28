@@ -32,7 +32,7 @@ export function auditEventTraversal(fn) {
   assert.deepEqual(allocationExpressions({type:'BlockStatement',body:[...fn.body.body.slice(0,index),traversal.init,traversal.test,traversal.update]}),[],'Empty event traversal cannot allocate');
 }
 const contracts={
-  'scene.js':['AetherScene.update','AetherScene.updateModels','AetherScene.updateCamera','AetherScene.updateWorldWinds','ForegroundOcclusion.blockers','NavigationLabelOcclusion.apply'],
+  'scene.js':['AetherScene.sampleFrame','AetherScene.update','AetherScene.updateModels','AetherScene.updateCamera','AetherScene.updateWorldWinds','ForegroundOcclusion.blockers','NavigationLabelOcclusion.apply'],
   'simulation.js':['FlightSimulation._nearby','FlightSimulation._sampleSatisfied','FlightSimulation._score'],
   'wind-physics.js':['accumulateWinds'],
   'main.js':['drawMap'],

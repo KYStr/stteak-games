@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../games/aetherwake/node_modules/three/build/three.module.js';
 import { AetherScene, NavigationLabelOcclusion, packVisibleWinds, positionLabel } from '../../games/aetherwake/src/scene.js';
-import { createIsland } from '../../games/aetherwake/src/models.js';
+import { createIsland, createWind } from '../../games/aetherwake/src/models.js';
 
 test('all six terraces keep shared patch depth priorities above ground and below stepping markers', () => {
   let sharedTurf, sharedSand;
@@ -37,10 +37,41 @@ test('all six terraces keep shared patch depth priorities above ground and below
 });
 
 function wind(data) {
-  return {data, group:{visible:true,userData:{update(dt){this.updates.push(dt);},updates:[]}},
+  return {data, group:{visible:true,userData:{updatePacked(times,index){this.updates.push(times[index]);},updates:[]}},
     halfLength:data.start?Math.abs(data.end.x-data.start.x)/2:0,
     bounds:new THREE.Sphere(new THREE.Vector3(data.x,0,data.z),data.boundRadius||10),animationDt:0};
 }
+test('camera snap and subsequent flight easing retain Vector3 interpolation behavior',()=>{
+  const scene={camera:new THREE.PerspectiveCamera(56,1,.3,1800),head:new THREE.Vector3(),desired:new THREE.Vector3(),look:new THREE.Vector3(),target:new THREE.Vector3(),frameValues:new Float64Array([1/60,10]),menu:false,overhead:false,reduced:false,cameraSnapPending:true,manualYaw:.4,yaw:0,pitch:.63,distance:26,islands:[],sunOffset:new THREE.Vector3(12,24,36),sun:{position:new THREE.Vector3(),target:new THREE.Object3D()}};
+  const state={player:{x:10000,y:1000,z:10000,vx:2,vz:-3}};
+  AetherScene.prototype.updateCamera.call(scene,state);
+  assert.deepEqual(scene.camera.position.toArray(),scene.desired.toArray());
+  assert.deepEqual(scene.target.toArray(),[10000.5,1002,9999.25]);
+  assert.equal(scene.cameraSnapPending,false);
+  const previousCamera=scene.camera.position.clone(),previousTarget=scene.target.clone();
+  state.player.x+=4;state.player.z-=2;
+  AetherScene.prototype.updateCamera.call(scene,state);
+  assert.deepEqual(scene.camera.position.toArray(),previousCamera.lerp(scene.desired,1-Math.exp(-9/60)).toArray());
+  assert.deepEqual(scene.target.toArray(),previousTarget.lerp(scene.look,1-Math.exp(-10/60)).toArray());
+  assert.deepEqual(scene.sun.position.toArray(),scene.head.clone().add(scene.sunOffset).toArray());
+});
+test('packed wind input preserves particle matrices and path transforms across delta steps',()=>{
+  for(const kind of ['updraft','tailwind','crosswind']){
+    const original=createWind(kind),packed=createWind(kind),times=new Float64Array(3);
+    for(const dt of [0,1/60,.05,.1,0,.003,.15]){
+      original.userData.update(dt);times[2]=dt;packed.userData.updatePacked(times,2);
+      assert.equal(original.children.length,packed.children.length);
+      for(let i=0;i<original.children.length;i++){
+        const a=original.children[i],b=packed.children[i];
+        assert.deepEqual(a.position.toArray(),b.position.toArray());
+        assert.deepEqual(a.quaternion.toArray(),b.quaternion.toArray());
+        assert.deepEqual(a.scale.toArray(),b.scale.toArray());
+        if(a.instanceMatrix){assert.deepEqual(a.instanceMatrix.array,b.instanceMatrix.array);assert.equal(a.instanceMatrix.version,b.instanceMatrix.version);}
+      }
+    }
+    for(const group of [original,packed])group.traverse(object=>{object.geometry?.dispose();object.material?.dispose();});
+  }
+});
 test('software wind animation is bounded at 20 Hz; full crossing corridors, nearest corridor and local thermal survive culling', () => {
   const local=wind({type:'thermal',x:0,z:0,radius:20});
   const nearest=wind({type:'tailwind',routeId:'test-safe',style:'safe',x:0,z:20,start:{x:-10,z:20},end:{x:10,z:20}});
@@ -77,6 +108,29 @@ test('navigation occlusion keeps the transform anchor after resizing and exclude
   occlusion.dispose();
 });
 
+test('occlusion reads rectangle values on refresh and updates all obstacles after layout changes',()=>{
+  let reads=0,obstacleLeft=190;
+  const rectangle=()=>Object.defineProperties({},Object.fromEntries(
+    Object.entries({left:obstacleLeft,right:obstacleLeft+40,top:90,bottom:130,width:40,height:40})
+      .map(([key,value])=>[key,{get(){reads++;return value;}}]),
+  ));
+  const label={style:{},getBoundingClientRect:()=>({left:90,top:90,width:20,height:20})};
+  const card={getBoundingClientRect:()=>({left:400,right:440,top:90,bottom:130,width:40,height:40})};
+  const extra={getBoundingClientRect:rectangle};
+  class Observer {observe(){}disconnect(){}}
+  const occlusion=new NavigationLabelOcclusion(label,card,Observer,[extra]);
+  occlusion.place(100,100);occlusion.refresh();
+  const refreshedReads=reads;
+  occlusion.place(200,100);assert.equal(label.style.visibility,'hidden');
+  occlusion.place(300,100);assert.equal(label.style.visibility,'');
+  assert.equal(reads,refreshedReads,'Flight placement uses the layout snapshot');
+  obstacleLeft=290;
+  label.getBoundingClientRect=()=>({left:290,top:90,width:20,height:20});
+  occlusion.refresh();assert.equal(label.style.visibility,'hidden');
+  assert.ok(reads>refreshedReads,'Layout refresh observes the changed obstacle');
+  occlusion.dispose();
+});
+
 test('label fallback places the first frame immediately and retains its actual anchor between HUD ticks',()=>{
   const record={label:{style:{}},x:NaN,y:NaN,bottom:false,translate:null};
   positionLabel(record,140.4,105.2,false);
@@ -87,3 +141,17 @@ test('label fallback places the first frame immediately and retains its actual a
   positionLabel(record,240.2,150.4,true);
   assert.deepEqual([record.x,record.y],[240,150]);assert.notEqual(record.label.style.transform,first);
 });
+
+ test('adaptive quality retains 90-frame threshold, 29ms boundary and .5 floor', () => {
+   const scene={quality:'auto',autoScale:1,slowSampleCount:0,slowSampleTotal:0,changes:0,setQuality(){this.changes++;}};
+   const sample=ms=>AetherScene.prototype.sampleFrame.call(scene,ms);
+   for(let i=0;i<180;i++)sample(16.67);
+   assert.equal(scene.autoScale,1);assert.equal(scene.changes,0);
+   for(let i=0;i<90;i++)sample(29);
+   assert.equal(scene.autoScale,1);
+   for(let i=0;i<89;i++)sample(40);
+   assert.equal(scene.autoScale,1);sample(40);assert.equal(scene.autoScale,.85);
+   for(let i=0;i<900;i++)sample(40);
+   assert.equal(scene.autoScale,.5);assert.equal(scene.slowSampleCount,0);assert.equal(scene.slowSampleTotal,0);
+   for(const quality of ['high','low']){scene.quality=quality;scene.autoScale=1;for(let i=0;i<90;i++)sample(40);assert.equal(scene.autoScale,1);}
+ });

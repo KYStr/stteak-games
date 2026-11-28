@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { chromium } from '/home/hatch/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
+import { openBrowser, navigate, gameURL, bridgeMode } from './browser-transport.mjs';
 import { browserEnvironment } from './browser-environment.mjs';
-const port=Number(process.env.AETHERWAKE_PORT||8101),url=`http://127.0.0.1:${port}/games/aetherwake/`,output=process.env.AETHERWAKE_EVIDENCE||'/tmp/aetherwake-acceptance';
+const port=Number(process.env.AETHERWAKE_PORT||8101),url=gameURL,output=process.env.AETHERWAKE_EVIDENCE||'/tmp/aetherwake-acceptance';
 let server,browser,env;const report={inputs:[],errors:[],failures:[]};
 await mkdir(output,{recursive:true});
 try {
- try{assert.ok((await fetch(url)).ok);}catch{server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.1','--directory',new URL('../../public',import.meta.url).pathname],{stdio:'ignore'});await new Promise(r=>setTimeout(r,500));}
- env=await browserEnvironment();browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',env:env.env,args:['--no-sandbox','--use-angle=swiftshader','--enable-unsafe-swiftshader','--autoplay-policy=no-user-gesture-required']});
+ try{assert.ok((await fetch(url,{signal:AbortSignal.timeout(120000),headers:{connection:'close'}})).ok);}catch(error){if(bridgeMode)throw error;server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.1','--directory',new URL('../../public',import.meta.url).pathname],{stdio:'ignore'});await new Promise(r=>setTimeout(r,500));}
+ env=await browserEnvironment();browser=await openBrowser({executablePath:'/usr/bin/google-chrome',env:env.env,args:['--no-sandbox','--use-angle=swiftshader','--enable-unsafe-swiftshader','--autoplay-policy=no-user-gesture-required']});
  for(const reducedMotion of ['no-preference','reduce']) for(const touch of [false,true]){
   const context=await browser.newContext({viewport:touch?{width:390,height:844}:{width:1280,height:720},reducedMotion,isMobile:touch,hasTouch:touch});
   try {
    const page=await context.newPage();page.setDefaultTimeout(60000);page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});page.on('requestfailed',r=>report.failures.push(r.url()));
-   await page.goto(url);await page.waitForFunction(()=>window.__aetherwake);await page.locator('#start').click();await page.waitForFunction(()=>__aetherwake.metrics().audio.contextState==='running');
+   await navigate(page,url);await page.waitForFunction(()=>window.__aetherwake);await page.locator('#start').click();await page.waitForFunction(()=>__aetherwake.metrics().audio.contextState==='running');
    for(let i=0;i<12;i++){
     const record=await page.evaluate(({touch,i})=>{
      const before=__aetherwake.metrics().feedback.accepted,voices=__aetherwake.metrics().audio.events,start=performance.now();
@@ -41,3 +41,5 @@ try {
  }
  assert.deepEqual(report.errors,[]);assert.deepEqual(report.failures,[]);report.success=true;
 }finally{await writeFile(`${output}/feedback.json`,JSON.stringify(report,null,2));await browser?.close();server?.kill();await env?.dispose();}
+
+if(bridgeMode&&process.env.AETHERWAKE_BROWSER_WORKER!=='1')process.exit(0);

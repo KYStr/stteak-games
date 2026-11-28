@@ -1,3 +1,4 @@
+import {probeRecorderQuality} from './recorder-quality-probe.mjs';
 import {writeFile} from 'node:fs/promises';
 import {allocationMapper} from './allocation-attribution.mjs';
 import {sampleAllocations} from './browser-instrumentation.mjs';
@@ -7,6 +8,10 @@ import {sampleAllocations} from './browser-instrumentation.mjs';
 // fixed. These are diagnostic application samples, never an engine reclassification
 // or a waiver for the shipped game's recurring gate.
 export async function probeNativeMechanisms(browser,{ready,watch,output}) {
+ // Exact current recorder and adaptive-quality mechanisms are mandatory.
+ // Generic storage probes remain optional diagnostics and cannot waive sites.
+ const exact=await probeRecorderQuality(browser,{output});
+ if(process.env.AETHERWAKE_GENERIC_PROBES!=='1')return exact;
  const context=await browser.newContext({viewport:{width:1280,height:720}});
  try {
   const page=await context.newPage();watch(page);await ready(page);await page.click('#start');

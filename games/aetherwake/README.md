@@ -202,3 +202,23 @@ course, touch, campaign and soak phases to bound software-renderer cache churn.
 Natural resource windows remain continuous within each soak. On a heavily shared
 host, execute the documented isolated phases/batches when an external runner
 terminates a long invocation; preserve its failure/exit status separately.
+
+Round 7 PC bridge acceptance uses the existing shared Chrome and HTTP server:
+
+```sh
+AETHERWAKE_CDP_URL=http://127.0.0.1:9222 \
+AETHERWAKE_BASE_URL=http://127.0.0.1:8122/games/aetherwake/ \
+AETHERWAKE_EVIDENCE=/tmp/aetherwake-r7 \
+npm --prefix games/aetherwake run verify
+```
+
+The transport runs browser stages serially through one CDP attachment, creating
+and closing only suite-owned contexts. Each stage preserves its own report and
+exit status in browser-suite-exits.json. It does not close
+shared Chrome or start a VM server in bridge mode. Navigation retries once on a
+timeout with a 120-second limit. Verification checks the served bundle SHA-256
+against the rebuilt local bytes. The exact-source quality/recorder probes run at
+1 and 64 operations per RAF. Restart soaks initialize menus and restart paths,
+warm flight for 60 seconds, and capture matched paused heap snapshots alongside
+natural heaps during a 180-second flight. Heap reports include node type/name
+deltas, strong-edge immediate dominators, and game-owner retaining references.
