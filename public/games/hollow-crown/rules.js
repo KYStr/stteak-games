@@ -448,7 +448,9 @@ function typedConeHits(a,w){
 function prepareConeAngle(w){w[8]=Math.atan2(w[1],w[2])-w[5];}
 function prepareConeTrig(w){w[10]=Math.sin(w[8]);w[11]=Math.cos(w[8]);}
 function prepareConeArc(w){w[9]=Math.abs(Math.atan2(w[10],w[11]));}
-function prepareConeRadius(w){w[10]=Math.min(1,w[0]/w[3]);w[11]=Math.asin(w[10]);}
+// Clamp the stored quotient before asin, without passing the fractional divide
+// through a generic Math.min argument. Preserve NaN and signed zero unchanged.
+function prepareConeRadius(w){w[10]=w[0]/w[3];if(w[10]>1)w[10]=1;w[11]=Math.asin(w[10]);}
 function coneSpreadWithin(a,w){
   // Numeric falsey values are exactly zero and NaN. Compare as doubles rather
   // than sending a fractional typed load through the generic truthiness path.
@@ -1056,3 +1058,50 @@ export function restoreRun(saved) {
 }
 
 export { ROOMS, TALENTS, STARTING_TALENTS, ROUTES, CHALLENGES, DIFFICULTIES, STORIES, ENEMIES };
+
+// Direct rules consumers also need the countdown movement path tiered before
+// their first live steps. Keep all simulation work in one disposable expedition.
+function warmRulesCountdown(){
+  const run=createRun({seed:72});
+  try{
+    warmRulesCombatShapes(run.player);
+    run.enemies.length=0;
+    if(!run.pendingWaves.length)run.pendingWaves.push(['soldier']);
+    // The entrance has circles; a disposable box covers the other collider arm.
+    run.room.obstacles.push({x:0,z:0,w:2,d:2});run.room.revision++;
+    for(let i=0;i<2000;i++){
+      const position=i%4;
+      // Circle hit, box hit, and misses that visit both collider branches.
+      run.player.x=position===0?-3.9:position===1?.1:0;
+      run.player.z=position===0?-2:position===1?.2:6.8;
+      run.waveArrival=1;
+      step(run,EMPTY_INPUT,.02);
+      run.events.length=0;
+    }
+  }finally{releaseRun(run);}
+}
+// Use disposable typed owners so the same shape dispatch and numeric kernels
+// tier before live combat. No gameplay, random source or persistence is involved.
+function warmRulesCombatShapes(player){
+  const attack={shape:'cone',x:0,z:0,heading:0,range:4,width:.8,angle:1.2};
+  const a=ownTypedNumericFields(attack,ATTACK_NUMERIC),t=numericStorage(player);
+  for(let i=0;i<1008;i++){
+    const branch=i%12;
+    a[2]=branch===9?Math.PI*2:0;
+    a[4]=branch===10?0:.8;
+    a[5]=branch===6?0:branch===7?NaN:1.2;
+    t[10]=branch===8?0:.43;
+    // Range miss, radius overlap, angular miss/hit, projected line bounds,
+    // and both sides of the inclusive cone edge with the original arithmetic.
+    t[0]=branch===2?3:branch===3?-3:branch===4?2*Math.sin(.6+Math.asin(.43/2)):branch===5?2*Math.sin(.6+Math.asin(.43/2)+1e-10):0;
+    t[1]=branch===0?6:branch===1?.2:branch===4?2*Math.cos(.6+Math.asin(.43/2)):branch===5?2*Math.cos(.6+Math.asin(.43/2)+1e-10):branch===11?-2:2;
+    attack.shape='cone';shapeHits(attack,player);
+    attack.shape='line';shapeHits(attack,player);
+    // Valid cone hits return early for radius overlap. Exercise the clamp
+    // directly as well, without changing that gameplay short circuit.
+    shapeWork[0]=branch===1?2:.43;shapeWork[3]=1;
+    prepareConeRadius(shapeWork);
+  }
+}
+
+warmRulesCountdown();

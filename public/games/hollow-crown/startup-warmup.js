@@ -1,10 +1,12 @@
 import {ownTypedNumericFields} from './numeric-fields.js';
 import {createRun,enterRoom,stepFromClock,checkpoint,restoreRun,releaseRun,startTutorial,chooseReward,chooseStory} from './rules.js';
 import {ROOMS,BOSS_ROOM} from './content.js';
+import {WarningCueUI} from './warning-cue-ui.js';
 
 // Private, disposable runs only: no profile, storage, audio, bridge or live input.
 // Exercise the same simulation and presentation entry points used by expeditions.
 export async function warmExpedition(view,camp,present=()=>{},yieldStartup=()=>new Promise(resolve=>setTimeout(resolve,0))){
+  if(typeof document!=='undefined')warmCueAnimations(document);
   const clock=new Float64Array(11);clock[4]=clock[5]=clock[8]=1/60;
   const compiledWarnings=new Set();
   const input={moveX:0,moveZ:0,autoAim:true};ownTypedNumericFields(input,['moveX','moveZ']);
@@ -103,3 +105,36 @@ export async function warmExpedition(view,camp,present=()=>{},yieldStartup=()=>n
 // Startup-only keys include every geometry dimension used by the renderer.
 // Different moves with the same shape must not bypass compilation.
 function warningVariant(attack){return attack.shape+':'+attack.range+':'+attack.width+':'+attack.radius+':'+attack.angle+':'+attack.innerRadius;}
+
+// Use the unchanged validator in a disposable rendered document. The live
+// world's startup visibility and overlay would otherwise stop present before
+// the nonempty animation inventory's effect/target branch can run.
+function warmCueAnimations(document){
+  const frame=document.createElement('iframe');
+  const body=document.body.innerHTML;
+  const css=Array.from(document.styleSheets,sheet=>Array.from(sheet.cssRules,rule=>rule.cssText).join('\n')).join('\n');
+  frame.setAttribute('aria-hidden','true');frame.tabIndex=-1;
+  frame.style.cssText='position:fixed;left:0;top:0;width:1280px;height:720px;visibility:hidden;pointer-events:none;border:0;';
+  let ui,animation;
+  try{
+    document.getElementById('overlay').append(frame);
+    const fixture=frame.contentDocument,window=frame.contentWindow;
+    const style=fixture.createElement('style');style.textContent=css;fixture.head.append(style);
+    fixture.body.innerHTML=body; // Scripts copied through innerHTML stay inert.
+    fixture.body.dataset.menu='false';fixture.body.dataset.tutorial='true';
+    fixture.getElementById('overlay').replaceChildren();
+    fixture.getElementById('world').removeAttribute('style');
+    for(const id of ['hud','tutorial','action-feedback','boss-hud','journey','loadout','touch-controls'])fixture.getElementById(id).hidden=true;
+    ui=new WarningCueUI(fixture,window);
+    const candidate={kind:'windup',rect:{left:-.1,right:.1,top:-.3,bottom:-.1}};
+    // One prior present per inventory was the minimum measured zero-still
+    // warmup; each accepted candidate checks several elements through still.
+    for(const target of [null,fixture.getElementById('warning-cue-text'),fixture.getElementById('world')]){
+      if(target)animation=target.animate([{opacity:1},{opacity:1}],{duration:100000,iterations:Infinity});
+      ui.present(null,true);ui.present(candidate,true);
+      animation?.cancel();animation=null;
+    }
+  }finally{
+    animation?.cancel();ui?.dispose();frame.remove();
+  }
+}

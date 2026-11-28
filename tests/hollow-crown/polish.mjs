@@ -19,14 +19,19 @@ try{
   const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push(e.text())});
   touchPointer=await pointerEmulation(page,true);
   const ready=()=>page.waitForFunction(()=>window.hollowCrownDiagnostics&&hollowCrownDiagnostics.metrics().render.frameSamples>=3);
-  const shot=name=>capturePage(page,{path:artifact(name+'.png')});
+  const shot=async(name,expectedLive)=>{
+    const s=await page.evaluate(()=>window.hollowCrownDiagnostics?.snapshot());
+    const boss=expectedLive?.boss||s?.run?.enemies.find(e=>e.hp>0&&['regent','arbiter'].includes(e.type));
+    return capturePage(page,{path:artifact(name+'.png'),expectedLive,expectedBoss:boss?{id:boss.id,boss:boss.type,phase:boss.phase,overlay:s.overlay,viewport:page.viewportSize()}:undefined});
+  };
+  const live=state=>({overlay:'',paused:false,phase:state.phase,room:state.room.id,journey:!state.tutorial,boss:state.enemies.find(e=>e.hp>0&&['regent','arbiter'].includes(e.type))});
   await page.goto(url);await ready();
   report.camp=await page.locator('.camp-panel').evaluate(el=>({height:el.clientHeight,content:el.scrollHeight}));
   assert.ok(report.camp.content<=report.camp.height+2,'camp choices and instructions fit at 1280×720');
   assert.ok(await page.locator('.camp-panel').evaluate(el=>{const r=el.getBoundingClientRect();return el.scrollTop===0&&[...el.querySelectorAll('.menu-main button,.menu-links button,.subnote:last-child')].every(n=>{const b=n.getBoundingClientRect();return b.top>=r.top&&b.bottom<=r.bottom;});}),'all camp actions and control note are visible without scrolling');
   assert.equal(await page.locator('button.primary').evaluate(el=>el===document.activeElement),true);
-  await shot('camp-1280');await page.setViewportSize({width:1920,height:1080});await shot('camp-1920');
-  await page.setViewportSize({width:390,height:844});await shot('camp-mobile');
+  await shot('camp-1280',{overlay:'camp',paused:false});await page.setViewportSize({width:1920,height:1080});await shot('camp-1920',{overlay:'camp',paused:false});
+  await page.setViewportSize({width:390,height:844});await shot('camp-mobile',{overlay:'camp',paused:false});
   await page.setViewportSize({width:1280,height:720});await page.evaluate(value=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(value)),profile);
   await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');
   await page.waitForFunction(()=>document.querySelector('#room-status').textContent.includes('王座守衛'));
@@ -83,7 +88,7 @@ try{
       assert.ok(journey.right<=target.left||journey.left>=target.right||journey.bottom<=target.top||journey.top>=target.bottom,`journey clears ${target.selector} at ${viewport.width}×${viewport.height}`);
     }
     if(viewport.width>=1280){for(const label of measurements.labels){assert.ok(label.covered,`${label.selector} backdrop covers DOM Range`);for(const sample of label.contrasts)assert.ok(sample.ratio>=4.5,`${label.selector} contrast ${sample.ratio} over ${sample.under}`);}report.hudContrast.push({viewport,labels:measurements.labels});}
-    await shot(`boss-hud-${viewport.width}x${viewport.height}`);
+    await installPilot(page,{defensive:true});await shot(`boss-hud-${viewport.width}x${viewport.height}`,live(fixture));
   }
   await page.setViewportSize({width:1280,height:720});
   // Screenshot/CDP work can leave this unpiloted boss fixture near death.
@@ -93,7 +98,7 @@ try{
   await page.evaluate(value=>localStorage.setItem('stteak.hollow-crown.v1',JSON.stringify(value)),profile);
   await touchPointer.apply();await page.reload();await ready();await page.tap('[data-action="continue"]');
   await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run?.phase==='combat'&&hollowCrownDiagnostics.snapshot().overlay==='');
-  await installPilot(page);await shot('boss-combat');
+  await installPilot(page,{defensive:true});await shot('boss-combat',live(fixture));
   report.settingsNavigation=[await page.evaluate(()=>hollowCrownDiagnostics.snapshot())];
   assert.equal(report.settingsNavigation[0].overlay,'','boss remains live before Escape');
   assert.equal(report.settingsNavigation[0].run.phase,'combat');
@@ -113,7 +118,9 @@ try{
     (report.fixtureLoads||=[]).push({room:state.room.id,phase:state.phase,overlay:boot.overlay,checkpoint:boot.profile.checkpoint});
     await writeFile(artifact('polish.json'),JSON.stringify(report,null,2));
     assert.equal(boot.overlay,'camp');assert.equal(boot.profile.checkpoint?.present,true,'seeded checkpoint survives until camp');
-    await page.tap('[data-action="continue"]');await page.waitForTimeout(600);
+    await page.tap('[data-action="continue"]');
+    if(state.phase==='combat')await installPilot(page,{defensive:true});
+    await page.waitForTimeout(600);
     assert.equal((await page.evaluate(()=>hollowCrownDiagnostics.snapshot())).runId,'visual-fixture');
   };
   report.loadoutLayouts=[];
@@ -170,12 +177,14 @@ try{
   }
   report.adapted=[];
   for(const width of [1280,1920]){
-    await page.setViewportSize({width,height:width*9/16});await load(startTutorial());await page.waitForTimeout(30000);const m=await page.evaluate(()=>hollowCrownDiagnostics.metrics());assert.ok(m.render.drawingBuffer[0]>=768);assert.ok(m.render.drawingBuffer[1]>=432);report.adapted.push({width,...m});await shot('adapted-'+width);
+    await page.setViewportSize({width,height:width*9/16});await load(startTutorial());await page.waitForTimeout(30000);const m=await page.evaluate(()=>hollowCrownDiagnostics.metrics());assert.ok(m.render.drawingBuffer[0]>=768);assert.ok(m.render.drawingBuffer[1]>=432);report.adapted.push({width,...m});await shot('adapted-'+width,live(startTutorial()));
   }
+  // load() starts ordinary defensive input before the room can age during CDP
+  // observations/capture. Captures still reject any actual phase/state change.
   const tour=createRun({seed:72,challenge:'crown-pilgrimage',difficulty:'pilgrim'});report.rooms=[];
   for(let i=0;i<14;i++){
-    await load(tour);if(tour.objective?.attack)await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run.objective?.phase==='telegraph',null,{timeout:15000});report.rooms.push({id:tour.room.id,index:i,render:await page.evaluate(()=>hollowCrownDiagnostics.metrics().render)});await shot('room-'+String(i+1).padStart(2,'0')+'-'+tour.room.id);if(tour.objective?.kind!=='clear'){for(const width of [1280,1920]){await page.setViewportSize({width,height:width*9/16});await shot(`mechanic-${i+1}-${tour.objective?.kind||'boss'}-${width}`);}}
-    if(i===0){await page.setViewportSize({width:390,height:844});await page.waitForTimeout(300);assert.ok(await page.locator('#journey').evaluate(el=>{const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth;}));await shot('journey-mobile');await page.setViewportSize({width:1920,height:1080});}
+    await load(tour);if(tour.objective?.attack)await page.waitForFunction(()=>hollowCrownDiagnostics.snapshot().run.objective?.phase==='telegraph',null,{timeout:15000});report.rooms.push({id:tour.room.id,index:i,render:await page.evaluate(()=>hollowCrownDiagnostics.metrics().render)});await shot('room-'+String(i+1).padStart(2,'0')+'-'+tour.room.id,live(tour));if(tour.objective?.kind!=='clear'){for(const width of [1280,1920]){await page.setViewportSize({width,height:width*9/16});await load(tour);await shot(`mechanic-${i+1}-${tour.objective?.kind||'boss'}-${width}`,live(tour));}}
+    if(i===0){await page.setViewportSize({width:390,height:844});await load(tour);assert.ok(await page.locator('#journey').evaluate(el=>{const r=el.getBoundingClientRect();const style=getComputedStyle(el);return !el.hidden&&style.display!=='none'&&style.visibility==='visible'&&r.width>0&&r.height>0&&r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight;}));await shot('journey-mobile',live(tour));await page.setViewportSize({width:1920,height:1080});}
     for(const enemy of tour.enemies)enemy.hp=0;tour.pendingWaves=[];if(tour.objective){for(const t of tour.objective.targets){t.done=true;t.hp=0;t.progress=tour.objective.chargeRequired;}tour.objective.completed=tour.objective.targets.length;}step(tour,{},.02);
     if(tour.phase==='result')break;
     if(tour.story)chooseStory(tour,tour.story.choices[0].id);
@@ -183,7 +192,7 @@ try{
     chooseReward(tour,'restore');enterRoom(tour,tour.routeOptions[0].roomId,tour.routeOptions[0].risk);
   }
   // Naturally generated warning overlaps, observed through the functional pilot.
-  await load(fixture);await installPilot(page);await page.waitForTimeout(5000);await shot('boss-warnings-1920');await page.evaluate(()=>acceptancePilot.stop());
+  await load(fixture);await installPilot(page,{defensive:true});await page.waitForTimeout(5000);await shot('boss-warnings-1920',live(fixture));await page.evaluate(()=>acceptancePilot.stop());
   // Read-only rendering fixture: verify overlapping authoritative-sized warnings
   // at the minimum buffer, and the tutorial callback after material batching.
   await page.route(origin+'/',route=>route.fulfill({contentType:'text/html',body:'<!doctype html><link rel="icon" href="data:,"><title>Read-only warning fixture</title>'}));

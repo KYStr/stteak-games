@@ -24,7 +24,7 @@ export async function preparePilot(page) {
       }
       if(lastRoom!==s.room.id+':'+s.roomIndex){lastRoom=s.room.id+':'+s.roomIndex;pilot.rooms.push({id:s.room.id,index:s.roomIndex});path=[];pathAge=0;release();}
       const dt=Math.max(0,Math.min(.15,s.time-lastTime));lastTime=s.time;pathAge-=dt;
-      const p=s.player,enemies=s.enemies.filter(e=>e.hp>0).sort((a,b)=>Math.hypot(a.x-p.x,a.z-p.z)-Math.hypot(b.x-p.x,b.z-p.z)),target=enemies[0]||s.objective?.targets?.filter(t=>!t.done).map(t=>({...t,type:s.objective.kind==='seals'?'seal':'beacon',radius:.65,id:t.id})).sort((a,b)=>Math.hypot(a.x-p.x,a.z-p.z)-Math.hypot(b.x-p.x,b.z-p.z))[0];
+      const p=s.player,enemies=s.enemies.filter(e=>e.hp>0).sort((a,b)=>Math.hypot(a.x-p.x,a.z-p.z)-Math.hypot(b.x-p.x,b.z-p.z)),target=enemies[0]||(!defensive&&s.objective?.targets?.filter(t=>!t.done).map(t=>({...t,type:s.objective.kind==='seals'?'seal':'beacon',radius:.65,id:t.id})).sort((a,b)=>Math.hypot(a.x-p.x,a.z-p.z)-Math.hypot(b.x-p.x,b.z-p.z))[0]);
       if(!target){release();return;}
       const dx=target.x-p.x,dz=target.z-p.z,d=Math.hypot(dx,dz)||1;
       let mx=dx/d,mz=dz/d,attack=false,block=false,dodge=false,charge=false;

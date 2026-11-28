@@ -24,6 +24,69 @@ test('owned journey and training action roots, text and meter updates preserve t
  const action=f.nodes.get('action-feedback');action.hidden=false;action.box={left:28,right:258,top:100,bottom:170,width:230,height:70};assert.equal(f.present(),'扇形提示：蓄勢');
  f.ui.consume([{type:'attributes',target:fill,attributeName:'style'},{type:'attributes',target:track,attributeName:'hidden'}]);assert.equal(f.present(),'扇形提示：蓄勢');
 });
+test('disabled startup presentations validate bounded HUD batches before the next async yield',async()=>{
+ const f=fixture(),pending=[];let reads=0;
+ f.ui.observer.takeRecords=()=>{reads++;return pending.splice(0);};
+ const {readFile}=await import('node:fs/promises');
+ const main=await readFile(new URL('../../../public/games/hollow-crown/main.js',import.meta.url),'utf8');
+ const start=main.indexOf('(cue,enabled,state)=>{',main.indexOf('await warmExpedition(')),end=main.indexOf('});}',start);
+ const updateHud=()=>pending.push({type:'childList',target:f.nodes.get('journey')},{type:'childList',target:f.nodes.get('loadout')});
+ // Execute the shipped startup callback, including its temporary run restoration.
+ const original={},owner=Function('warningCueUI','updateHud','renderPanel','run','return {callback:'+main.slice(start,end)+'},current(){return run;}};')(f.ui,updateHud,()=>'',original);
+ for(let frame=0;frame<100;frame++){
+  owner.callback(null,false,{phase:'combat'});assert.equal(owner.current(),original);
+  assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');
+ }
+ assert.equal(reads,100);assert.equal(pending.length,0);assert.equal(f.ui.structureUncertain,false);
+ assert.equal(f.present(),'扇形提示：蓄勢');f.candidate.kind='strike';assert.equal(f.present(),'扇形提示：出招');
+ f.ui.present(null,true);assert.equal(f.nodes.get('warning-cue-text').textContent,'觀察場上動作');assert.equal(f.nodes.get('warning-cue').style.visibility,'visible');
+});
+test('startup mutation flushing retains unknown mutation and overflow rejection',()=>{
+ for(const hidden of [false,true])for(const overflow of [false,true]){
+  const f=fixture();f.document.hidden=hidden;
+  const records=overflow?Array.from({length:33},()=>({type:'childList',target:f.nodes.get('journey')})):[{type:'attributes',attributeName:'style',target:{}}];
+  f.ui.observer.takeRecords=()=>records;f.ui.flushMutations();f.ui.present(null,false);
+  assert.equal(f.ui.structureUncertain,true);f.document.hidden=false;
+  assert.equal(f.present(),'觀察場上動作');assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');
+ }
+});
+test('real tutorial attacks reach windup, strike and neutral through warning receipt and UI validation',async()=>{
+ const {startTutorial,step}=await import('../../../public/games/hollow-crown/rules.js');
+ const {SceneView}=await import('../../../public/games/hollow-crown/scene.js');
+ const {WarningCueView}=await import('../../../public/games/hollow-crown/warning-cue-view.js');
+ const T=await import('../../../public/games/hollow-crown/vendor/three.module.js');
+ const run=startTutorial();
+ for(let i=0;i<120&&run.tutorial.step===0;i++)step(run,{moveZ:-1},1/60);
+ for(let i=0;i<600&&run.tutorial.step===1;i++){
+  const e=run.enemies[0];step(run,{moveX:Math.sign(e.x-run.player.x),moveZ:Math.sign(e.z-run.player.z),autoAim:true,attackPressed:i%30===0},1/60);
+ }
+ for(let i=0;i<120&&run.tutorial.step===2;i++)step(run,{moveX:1,dodge:true},1/60);
+ assert.equal(run.tutorial.step,3);
+ const f=fixture(),scene=new T.Scene(),camera=new T.OrthographicCamera(-5,5,5,-5,.1,100);
+ camera.position.set(0,10,10);camera.lookAt(0,0,0);camera.updateMatrixWorld();
+ const renderer={sortObjects:true,xr:{enabled:false},getRenderTarget:()=>null},receipt=new WarningCueView(renderer,scene,camera);
+ const view=Object.assign(Object.create(SceneView.prototype),{scene,warningCue:receipt,warningGroups:new Map(),motionClock:new Float64Array(1)}),owner={id:'teacher'};
+ const card=f.nodes.get('tutorial');card.hidden=false;card.box={left:365,right:915,top:480,bottom:632,width:550,height:152};card.computed.transform='matrix(1, 0, 0, 1, -275, 0)';
+ let windup=false,strike=false,neutral=false;
+ try{
+  for(let i=0;i<1500&&!neutral;i++){
+   const enemy=run.enemies[0],dx=enemy.x-run.player.x,dz=enemy.z-run.player.z,approach=Math.hypot(dx,dz)>1.3;
+   step(run,{moveX:approach?Math.sign(dx):0,moveZ:approach?Math.sign(dz):0},1/60);run.events.length=0;
+   view.warning(enemy,true,owner);scene.updateMatrixWorld(true);
+   const record=owner.warningRecord,token=receipt.begin(record,true);let candidate=null;
+   if(token){
+    // Model only renderer submission callbacks. This is a Node contract test,
+    // not a browser render or visibility measurement.
+    for(const part of record.group.children)part.onAfterRender(renderer,scene,camera,part.geometry,part.material);
+    candidate=receipt.finish(token,[]);assert.ok(candidate,'genuine submitted warning has a current receipt');
+   }
+   receipt.invalidate();f.ui.present(candidate,true);
+   const text=f.nodes.get('warning-cue-text').textContent;
+   windup ||= text==='扇形提示：蓄勢';strike ||= windup&&text==='扇形提示：出招';neutral ||= strike&&text==='觀察場上動作';
+  }
+  assert.equal(windup,true);assert.equal(strike,true);assert.equal(neutral,true);assert.equal(f.nodes.get('warning-cue').style.visibility,'visible');assert.equal(run.tutorial.step,3);
+ }finally{for(const record of view.warningGroups.values())view.disposeWarning(record);view.warningGroups.clear();view.clearWarningGeometryCache();}
+});
 test('unknown direct body root and a substituted same-ID root suppress cues',()=>{
  for(const substitute of [false,true]){const f=fixture();if(substitute)f.document.body.children[11]={...f.nodes.get('journey')};else f.document.body.children.push({id:'unowned',tagName:'DIV'});assert.equal(f.ui.inspectRoots().valid,false);assert.equal(f.present(),'觀察場上動作');assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');}
 });
@@ -137,4 +200,39 @@ test('known text invalidates only its owning entry and reads its native bounds o
  f.ui.consume([{type:'childList',target:label}]);assert.equal(f.nodes.get('warning-cue').style.visibility,'hidden');
  assert.equal(f.present(),'扇形提示：蓄勢');assert.equal(maskReads,2);assert.equal(canvasReads,1,'unaffected canvas retains its scalar entry');
  f.present();assert.equal(maskReads,2);assert.equal(canvasReads,1);
+});
+
+test('live fractional fixed-box witness reuses exact native lanes across invalidations and detects synchronous geometry changes',()=>{
+ const f=fixture(),e=f.nodes.get('world'),style=e.computed;
+ Object.assign(style,{position:'fixed',boxSizing:'border-box',zoom:'1',transform:'none',translate:'none',rotate:'none',scale:'none',offsetPath:'none',left:'0px',right:'0px',top:'0px',bottom:'0px',width:'1280px',height:'720px',marginLeft:'0px',marginRight:'0px',marginTop:'0px',marginBottom:'0px',direction:'ltr'});
+ for(const root of [f.document.documentElement,f.document.body])Object.assign(root.computed,{zoom:'1',willChange:'auto',contain:'none',contentVisibility:'visible'});
+ Object.assign(e,{offsetParent:null,offsetLeft:0,offsetTop:0,offsetWidth:1280,offsetHeight:720});
+ let reads=0;e.getBoundingClientRect=()=>{reads++;return e.box;};
+ const entry=f.ui.canvasBounds,lanes=f.ui.readBounds(e,entry);assert.equal(reads,1);
+ for(let i=0;i<100;i++){f.ui.boundsVersion++;assert.equal(f.ui.readBounds(e,entry),lanes);assert.equal(reads,1);}
+ // Same rounded offset, distinct fractional current geometry, no mutation flush.
+ style.left='.125px';e.box={left:.125,right:1280.125,top:0,bottom:720,width:1280,height:720};
+ assert.equal(f.ui.readBounds(e,entry)[0],.125);assert.equal(reads,2);
+ // Different native integer geometry with identical serialized declarations.
+ e.offsetLeft=1;e.box={left:1,right:1281,top:0,bottom:720,width:1280,height:720};
+ assert.equal(f.ui.readBounds(e,entry)[0],1);assert.equal(reads,3);
+ for(const change of [{transform:'matrix(1, 0, 0, 1, -.00001, 0)'},{translate:'.00001px'},{zoom:'1.1'},{position:'absolute'}]){
+  const old={...style},before=reads;Object.assign(style,change);f.ui.boundsVersion++;f.ui.readBounds(e,entry);assert.equal(entry.witnessed,false);assert.equal(reads,before+1);Object.assign(style,old);
+ }
+});
+
+test('same-task restored state cannot replace historical mutation and overflow rejection',()=>{
+ for(const mutation of ['style','class','hidden','id','subtree','head','overflow']){
+  const f=fixture();assert.equal(f.present(),'扇形提示：蓄勢');
+  // The current DOM is unchanged. Only the pending record history differs.
+  const target={getAttribute:()=>null,className:'',hidden:false};
+  const records=mutation==='overflow'?Array.from({length:34},()=>({type:'attributes',target:f.nodes.get('charge-track'),attributeName:'hidden'})):
+   mutation==='head'?[{type:'childList',target:f.document.head={}},{type:'childList',target:f.document.head}]:
+   mutation==='subtree'?[{type:'childList',target:f.nodes.get('hud')},{type:'childList',target:f.nodes.get('hud')}]:
+   [{type:'attributes',target,attributeName:mutation},{type:'attributes',target,attributeName:mutation}];
+  let pending=records;f.ui.observer.takeRecords=()=>{const current=pending;pending=[];return current;};
+  assert.equal(f.present(),'觀察場上動作',mutation);
+  assert.equal(mutation==='head'?f.ui.headChanged:f.ui.structureUncertain,true,mutation);
+  assert.equal(f.present(),'觀察場上動作','historical rejection survives queue drainage');
+ }
 });

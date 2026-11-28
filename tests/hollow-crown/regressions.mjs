@@ -1,7 +1,8 @@
+import {observeTutorialCue} from './cue-observations.mjs';
 import {durableReport,resumePrimary} from './durable-report.mjs';
 import {stopAtTutorialBoundary} from './tutorial-boundary.mjs';
 import {capturePage} from './capture-page.mjs';
-import {emulateMotion,waitForMotionMedia} from './motion-observations.mjs';
+import {emulateMotion,waitForMotionMedia,bootMotionPage,clearMotion} from './motion-observations.mjs';
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {url,artifact,harness} from './test-config.mjs';
@@ -13,7 +14,7 @@ const KEY='stteak.hollow-crown.v1',report={passed:false,incomplete:true,checks:[
 const persist=durableReport(report,'regressions.json');
 try {
  runner=await harness();page=await runner.browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.message));page.on('console',e=>{if(e.type()==='error')report.errors.push(e.text());});page.on('requestfailed',r=>{if(!r.failure()?.errorText.includes('ERR_ABORTED'))report.errors.push(r.url());});
- const boot=async()=>{await page.goto(url);await page.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render?.frameSamples>=3);};
+ const boot=()=>bootMotionPage(page,url,report.motionSamples,'regression navigation',()=>page.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render?.frameSamples>=3));
  const snap=()=>page.evaluate(()=>hollowCrownDiagnostics.snapshot());
  const seed=async p=>{await page.evaluate(({p,KEY})=>{localStorage.clear();if(p)localStorage.setItem(KEY,JSON.stringify(p));},{p,KEY});await boot();};
  const check=async name=>{report.checks.push(name);await writeFile(artifact('regressions.json'),JSON.stringify(report,null,2));console.log('PASS '+name);};await boot();
@@ -31,7 +32,7 @@ try {
  }
  for(const os of ['reduce','no-preference']) {
   await emulateMotion(page,os,report.motionSamples);await seed(null);await waitForMotionMedia(page,os==='reduce',report.motionSamples,'fresh reload '+os);assert.equal((await snap()).profile.settings.reducedMotion,os==='reduce');
-  await page.emulateMedia({reducedMotion:os==='reduce'?'no-preference':'reduce'});await page.waitForFunction(expected=>hollowCrownDiagnostics.snapshot().profile.settings.reducedMotion===expected,os!=='reduce');assert.equal((await snap()).profile.settings.reducedMotion,os!=='reduce');await check('fresh OS motion default and changes: '+os);
+  await emulateMotion(page,os==='reduce'?'no-preference':'reduce',report.motionSamples);await page.waitForFunction(expected=>hollowCrownDiagnostics.snapshot().profile.settings.reducedMotion===expected,os!=='reduce');assert.equal((await snap()).profile.settings.reducedMotion,os!=='reduce');await check('fresh OS motion default and changes: '+os);
  }
  for(const value of [false,true]) {
   await emulateMotion(page,value?'no-preference':'reduce',report.motionSamples);await seed(null);await waitForMotionMedia(page,!value,report.motionSamples,'explicit pre-toggle reload');await page.click('[data-action="settings"]');const toggle=page.locator('[data-setting="reducedMotion"]');assert.equal(await toggle.isChecked(),!value,'toggle starts at delivered OS default');await toggle.setChecked(value);assert.equal((await snap()).profile.settings.reducedMotionExplicit,true,'change marks explicit before reload');assert.equal(await page.evaluate(KEY=>JSON.parse(localStorage.getItem(KEY)).settings.reducedMotionExplicit,KEY),true,'change persisted before reload');await boot();assert.equal((await snap()).profile.settings.reducedMotion,value);assert.equal((await snap()).profile.settings.reducedMotionExplicit,true);
@@ -51,9 +52,11 @@ try {
  await seed(null);await page.click('[data-action="tutorial"]');await preparePilot(page);
  report.tutorialBoundary=await page.evaluate(stopAtTutorialBoundary);persist();
  const observeCue=async label=>{
-  await page.waitForFunction(()=>getComputedStyle(document.querySelector('#warning-cue')).visibility==='visible'&&document.querySelector('#warning-cue-text').textContent==='扇形提示：蓄勢',null,{timeout:25000,polling:'raf'});
+  const observation=await page.evaluate(observeTutorialCue,{timeout:25000,engage:true});
+  (report.cueObservations||=[]).push({label,...observation});persist();
+  assert.ok(observation.seen.windup>0,'visible windup observed');
+  assert.ok(observation.seen.strike>0||observation.seen.neutral>0,'visible strike/neutral follows windup');
   await capturePage(page,{path:artifact('warning-'+label+'.png')});
-  await page.waitForFunction(()=>getComputedStyle(document.querySelector('#warning-cue')).visibility==='visible'&&['扇形提示：出招','觀察場上動作'].includes(document.querySelector('#warning-cue-text').textContent),null,{timeout:10000,polling:'raf'});
   await check('shipped tutorial warning windup and strike/neutral: '+label);
  };
  await observeCue('initial');await page.keyboard.down('KeyJ');await page.waitForTimeout(900);await page.keyboard.up('KeyJ');await observeCue('after-charge');
@@ -74,4 +77,4 @@ try {
  saved.checkpoint.run.run.phase='result';saved.checkpoint.run.run.result={...hazard.result,won:false,reason:'training-hazard',damageSources:{'training-hazard':32},rooms:[],time:1,parries:0,hits:1};
  await seed(saved);await page.click('[data-action="continue"]');assert.match(await page.locator('.result-reason').innerText(),/場地交火/);assert.match(await page.locator('#overlay').innerText(),/場地交火 32/);assert.doesNotMatch(await page.locator('#overlay').innerText(),/training-hazard/);await check('environmental damage result and loss reason are localized');
  assert.deepEqual(report.errors,[]);report.passed=true;report.incomplete=false;
-}catch(e){report.failure=e.stack;report.timeoutDiagnostics=await page?.evaluate(()=>({snapshot:window.hollowCrownDiagnostics?.snapshot(),overlay:document.querySelector('#overlay')?.textContent,hidden:document.hidden,media:matchMedia('(prefers-reduced-motion: reduce)').matches,step:window.hollowCrownDiagnostics?.snapshot().run?.tutorial?.step})).catch(()=>null);await writeFile(artifact('regressions.json'),JSON.stringify(report,null,2));report.snapshot=await page?.evaluate(()=>hollowCrownDiagnostics.snapshot()).catch(()=>null);await (page?capturePage(page,{path:artifact('regression-failure.png')}):Promise.resolve()).catch(()=>{});report.passed=false;process.exitCode=1;console.error(e);}finally{await writeFile(artifact('regressions.json'),JSON.stringify(report,null,2));await runner?.cleanup();}
+}catch(e){report.failure=e.stack;report.timeoutDiagnostics=await page?.evaluate(()=>({snapshot:window.hollowCrownDiagnostics?.snapshot(),overlay:document.querySelector('#overlay')?.textContent,hidden:document.hidden,media:matchMedia('(prefers-reduced-motion: reduce)').matches,step:window.hollowCrownDiagnostics?.snapshot().run?.tutorial?.step})).catch(()=>null);await writeFile(artifact('regressions.json'),JSON.stringify(report,null,2));report.snapshot=await page?.evaluate(()=>hollowCrownDiagnostics.snapshot()).catch(()=>null);await (page?capturePage(page,{path:artifact('regression-failure.png')}):Promise.resolve()).catch(()=>{});report.passed=false;process.exitCode=1;console.error(e);}finally{await writeFile(artifact('regressions.json'),JSON.stringify(report,null,2));try{if(page)await clearMotion(page);}finally{await runner?.cleanup();}}

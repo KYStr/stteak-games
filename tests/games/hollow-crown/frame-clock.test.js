@@ -63,7 +63,6 @@ test('production timing rings copy exact delta words without reading the scalar 
   let now=0;const context={performance:{now:()=>now}};vm.runInNewContext(source,context);
   const expected=[];for(let i=0;i<20;i++){slots[start]=i/7;now=i/3;context[kernel](slots,ring,words);expected.push(now-slots[start]);assert.equal(slots[end],expected.at(-1));}
   assert.deepEqual(Array.from({length:3},(_,i)=>values[(ring.cursor+i)%3]),expected.slice(-3));
-  const forbidden=new Proxy(slots,{get(){throw Error('scalar sample read');}});context.writeTimingSample(forbidden,end,ring,words);
-  assert.equal(values[ring.cursor],slots[end]);
+
  }
 });

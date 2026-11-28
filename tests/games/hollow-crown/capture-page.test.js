@@ -48,3 +48,27 @@ for(const changed of ['id','phase','overlay','viewport'])test(`boss capture reje
   const report=JSON.parse(await readFile(path+'.failure.json','utf8'));assert.deepEqual(report.identity.expected,expectedBoss);assert.ok(report.identity.before);assert.ok(report.identity.after);
  }finally{await rm(directory,{recursive:true,force:true});}
 });
+
+for(const failure of [false,true])test(`caller-owned capture session survives ${failure?'failure':'success'}`,async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'hollow-owned-capture-')),path=join(directory,'moment.png');let detached=0,created=0;
+ const session={send:async()=>{if(failure)throw Error('owned transport failure');return {data:Buffer.from('PNG').toString('base64')};},detach:async()=>detached++};
+ const page={url:()=> 'fixture',viewportSize:()=>({width:390,height:844}),evaluate:async()=>({}),context:()=>({newCDPSession:async()=>{created++;throw Error('unwanted session');}})};
+ try{
+  if(failure)await assert.rejects(capturePage(page,{path,session,attempts:1}),/owned transport failure/);
+  else await capturePage(page,{path,session});
+  assert.equal(detached,0);assert.equal(created,0);
+ }finally{await rm(directory,{recursive:true,force:true});}
+});
+
+for(const changed of ['overlay','paused','phase','room','runId','journey'])test(`live capture rejects changed ${changed} and retains failed PNG`,async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'hollow-live-capture-')),path=join(directory,'combat.png');let observations=0,sends=0;
+ const expectedLive={overlay:'',paused:false,phase:'combat',room:'entrance',runId:'fixture',journey:true};
+ const page={url:()=> 'fixture',viewportSize:()=>({width:390,height:844}),evaluate:async()=>{
+  const identity={...expectedLive};if(observations++>0)identity[changed]=({overlay:'result',paused:true,phase:'result',room:'other',runId:'other',journey:false})[changed];return identity;
+ },context:()=>({newCDPSession:async()=>({send:async()=>{sends++;return {data:Buffer.from('failed live PNG').toString('base64')};},detach:async()=>{}})})};
+ try{
+  await assert.rejects(capturePage(page,{path,expectedLive}),/Capture live state changed/);
+  assert.equal(sends,1);assert.equal(await readFile(path+'.failed.png','utf8'),'failed live PNG');
+  const report=JSON.parse(await readFile(path+'.failure.json','utf8'));assert.deepEqual(report.identity.expectedLive,expectedLive);assert.ok(report.identity.after);
+ }finally{await rm(directory,{recursive:true,force:true});}
+});

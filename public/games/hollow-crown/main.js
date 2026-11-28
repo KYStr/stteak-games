@@ -372,11 +372,12 @@ function dispatchEventCue(event){sound.cue(event.type,event.cue==='phase'||event
 try{
   view=new SceneView($('world'),{frameClock,quality:profile.settings.quality,onCueClear:()=>warningCueUI.clear(),onAssetError:()=>{assetNotice='石材貼圖載入失敗，已使用基礎材質繼續。可於設定重新載入頁面，存檔保留。';notice();}}); // SceneView自身完成一次初始品質套用，不再立即重複。
   const startupVisibility=$('world').style.visibility;$('world').style.visibility='hidden';
+  warningCueUI.flushMutations();
   try{await warmExpedition(view,camp,(cue,enabled,state)=>{
     // Controls are not installed yet. Warm production HUD and panel formatting
     // with a temporary disposable run; never call persistence or phase actions.
     const previousRun=run;
-    try{if(state){run=state;updateHud();if(['reward','route','result'].includes(state.phase))renderPanel(state.phase);}warningCueUI.present(cue,enabled);}
+    try{if(state){run=state;updateHud();if(['reward','route','result'].includes(state.phase))renderPanel(state.phase);}warningCueUI.flushMutations();warningCueUI.present(cue,enabled);}
     finally{run=previousRun;}
   });}
   finally{$('world').style.visibility=startupVisibility;}

@@ -1,0 +1,378 @@
+{
+  "version": 1,
+  "sites": [
+    {
+      "id": "warning-present-native-returns",
+      "path": "public/games/hollow-crown/warning-cue-ui.js",
+      "sourceSha256": "b0b3532c1b0d20c0dcf08c2604d6445109e8506069447f409088a9d4544faf7f",
+      "leaf": "present",
+      "parent": {
+        "function": "tickFrame",
+        "path": "public/games/hollow-crown/main.js",
+        "direct": true
+      },
+      "nativeApis": [
+        {
+          "name": "MutationObserver.takeRecords()",
+          "bytesPerAcceptedCandidate": 16
+        },
+        {
+          "name": "Document.getAnimations()",
+          "bytesPerAcceptedCandidate": 16
+        }
+      ],
+      "bytesPerAcceptedCandidate": 32,
+      "caseCount": 35,
+      "proofRefs": [
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix39-retry/report.json",
+          "key": "taskA.nativeControls",
+          "sha256": "ee4d8097a09c15f37b6a6749db686d52e894a8b58bcb98a8c48df4d4166630a5"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix39-retry/report.json",
+          "key": "taskA.floorScope",
+          "sha256": "ee4d8097a09c15f37b6a6749db686d52e894a8b58bcb98a8c48df4d4166630a5"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix39-retry/report.json",
+          "key": "taskA.policy",
+          "sha256": "ee4d8097a09c15f37b6a6749db686d52e894a8b58bcb98a8c48df4d4166630a5"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix40/report.json",
+          "key": "taskA.nativeFloor",
+          "sha256": "b8ee95f3fb91988a0766cc3f6f2052b8490c839feb38881bec68ebe81b392cc6"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix40/report.json",
+          "key": "taskA.history",
+          "sha256": "b8ee95f3fb91988a0766cc3f6f2052b8490c839feb38881bec68ebe81b392cc6"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix40/report.json",
+          "key": "taskA.inventory",
+          "sha256": "b8ee95f3fb91988a0766cc3f6f2052b8490c839feb38881bec68ebe81b392cc6"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix40/report.json",
+          "key": "taskA.synchronousPolicy",
+          "sha256": "b8ee95f3fb91988a0766cc3f6f2052b8490c839feb38881bec68ebe81b392cc6"
+        }
+      ],
+      "alternativesRejected": {
+        "callback-only": "Misses same-task mutations before observer delivery.",
+        "animation-events-only": "Misses synchronous WAAPI start/replay.",
+        "remove-record-polling": "35 history cases: restored attributes, removed descendants/head children and overflow require historical rejection.",
+        "element-scoped-inventory": "Same 16-byte array floor; cue-only scope misses HTML/BODY/world/vignette/hud guarded targets."
+      },
+      "conditions": {
+        "semantics": "Current synchronous mutation-history, arbitrary-animation and obstruction validation.",
+        "path": "Accepted candidate path under tickFrame -> present; rejected/disabled/neutral calls need not incur both inventories.",
+        "scope": "Only hash-bound present leaf samples; no descendant leaf or timing API is covered."
+      },
+      "proofSummary": "Independent fixed-boundary controls separate both arrays; retained native-boundary controls show presentBytes=0. stableBoth sampled residual 18624 remains untyped and is not itself claimed unavoidable; exact census proves two distinct 16-byte native arrays per accepted candidate."
+    },
+    {
+      "id": "timing-tickFrame-native-return",
+      "path": "public/games/hollow-crown/main.js",
+      "sourceSha256": "4ce3d5498255ee4c62b79ab8d3476bb1fd1fd618b968e924f8c46f25fec70338",
+      "leaf": "tickFrame",
+      "parent": {
+        "function": "tick",
+        "path": "public/games/hollow-crown/main.js",
+        "direct": true
+      },
+      "nativeApis": [
+        {
+          "name": "performance.now()",
+          "type": "heap number",
+          "bytesPerCall": 12
+        }
+      ],
+      "bytesPerCall": 12,
+      "proofRefs": [
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix41/report.json",
+          "key": "nativeClockCensus",
+          "sha256": "8aabb6cae26885fb8bc9e396a682d3203e44d4a77eb66f648c2562211a012a9b"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.alternatives",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.census",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix45/report.json",
+          "key": "proofRender.AThreeLeavesAllEstablished",
+          "sha256": "7814d7d868e76ba4d263e0de46e0a95ffa71d4645a44d91d583abf041e426f4d"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.controls.original",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.controls.fixed-start",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.perLeafVerdict.tickFrame",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix40/report.json",
+          "key": "taskB.attribution",
+          "sha256": "b8ee95f3fb91988a0766cc3f6f2052b8490c839feb38881bec68ebe81b392cc6"
+        }
+      ],
+      "alternativesRejected": {
+        "RAF timestamp": {
+          "source": "main.js tick(now)/tickFrame and scene.js render/recordRenderTiming",
+          "reason": "The RAF callback receives one frame timestamp before tickFrame. update begins at writePerformanceStart(frameClock,6), ends at writeUpdateDelta; render starts separately at writePerformanceStart(work,5) and ends after renderer.render at writeRenderDelta. A single frame timestamp supplies neither internal endpoint. Subtracting it would include unrelated preceding work and could not produce the two existing elapsed measurements."
+        },
+        "Date.now": {
+          "reason": "Date.now returns integer epoch milliseconds, so sub-millisecond update/render elapsed values collapse or quantize to millisecond bins. Epoch milliseconds exceed the small-integer range and a Number return does not guarantee zero allocation. It neither preserves performance.now resolution/monotonic time semantics nor proves an allocation-free alternative."
+        },
+        "Typed store": {
+          "source": "performance-clock.js writePerformanceStart/writeUpdateDelta/writeRenderDelta",
+          "reason": "Current source already writes each native return directly into Float64Array storage before elapsed subtraction, and copies ring values through Uint16Array words. Typed storage avoids owner-field value boxing but cannot by itself eliminate the native return boundary; exact-source fixed controls must test whether that boundary explains each leaf."
+        },
+        "Remove timing": {
+          "source": "main.js hollowCrownDiagnostics.metrics and scene.js metrics",
+          "reason": "main timing.updates is summarized into updateAvgMs/updateP95Ms; SceneView.renderTimes supplies renderSubmitP95Ms. Removing native elapsed measurements would leave absent, stale or surrogate values for these diagnostics, changing their current meaning as update duration and CPU render submission duration."
+        }
+      },
+      "conditions": {
+        "semantics": "Preserve diagnostics update duration and CPU render submission elapsed measurements with performance.now resolution/monotonic semantics.",
+        "path": "writePerformanceStart update-start boundary, tick -> tickFrame leaf; both main.js and performance-clock.js hashes required.",
+        "scope": "Only the exact registered leaf, URL pathname and direct parent under current source hashes; no descendant or other timing leaf is exempt."
+      },
+      "proofSummary": "fix44 original [16392,0], fixed-start [0,0]; fix40 native tickFrame tracking 2540 allocations / 30480 bytes, fixed-start removes tickFrame trace. Boundary: writePerformanceStart(frameClock,6). fix41 nativeClockCensus witnesses 12-byte heap numbers; retention can force boxing, includes zero-byte SMI results, and does not type historical collected samples. Bytes per call describes a boxed return, not an asserted allocation at every invocation.",
+      "sourceBindings": [
+        {
+          "path": "public/games/hollow-crown/performance-clock.js",
+          "sha256": "ec50ce4403ff19cb3b75ae41c5d428f95e310fe2ae21df7568c7c3fcaf71bf77"
+        }
+      ]
+    },
+    {
+      "id": "timing-writeUpdateElapsed-native-return",
+      "path": "public/games/hollow-crown/performance-clock.js",
+      "sourceSha256": "ec50ce4403ff19cb3b75ae41c5d428f95e310fe2ae21df7568c7c3fcaf71bf77",
+      "leaf": "writeUpdateElapsed",
+      "parent": {
+        "function": "recordUpdateTiming",
+        "path": "public/games/hollow-crown/main.js",
+        "direct": true
+      },
+      "nativeApis": [
+        {
+          "name": "performance.now()",
+          "type": "heap number",
+          "bytesPerCall": 12
+        }
+      ],
+      "bytesPerCall": 12,
+      "proofRefs": [
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix41/report.json",
+          "key": "nativeClockCensus",
+          "sha256": "8aabb6cae26885fb8bc9e396a682d3203e44d4a77eb66f648c2562211a012a9b"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.alternatives",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.census",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix45/report.json",
+          "key": "proofRender.AThreeLeavesAllEstablished",
+          "sha256": "7814d7d868e76ba4d263e0de46e0a95ffa71d4645a44d91d583abf041e426f4d"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.controls.original",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.controls.fixed-delta",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.perLeafVerdict.writeUpdateElapsed",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        }
+      ],
+      "alternativesRejected": {
+        "RAF timestamp": {
+          "source": "main.js tick(now)/tickFrame and scene.js render/recordRenderTiming",
+          "reason": "The RAF callback receives one frame timestamp before tickFrame. update begins at writePerformanceStart(frameClock,6), ends at writeUpdateDelta; render starts separately at writePerformanceStart(work,5) and ends after renderer.render at writeRenderDelta. A single frame timestamp supplies neither internal endpoint. Subtracting it would include unrelated preceding work and could not produce the two existing elapsed measurements."
+        },
+        "Date.now": {
+          "reason": "Date.now returns integer epoch milliseconds, so sub-millisecond update/render elapsed values collapse or quantize to millisecond bins. Epoch milliseconds exceed the small-integer range and a Number return does not guarantee zero allocation. It neither preserves performance.now resolution/monotonic time semantics nor proves an allocation-free alternative."
+        },
+        "Typed store": {
+          "source": "performance-clock.js writePerformanceStart/writeUpdateDelta/writeRenderDelta",
+          "reason": "Current source already writes each native return directly into Float64Array storage before elapsed subtraction, and copies ring values through Uint16Array words. Typed storage avoids owner-field value boxing but cannot by itself eliminate the native return boundary; exact-source fixed controls must test whether that boundary explains each leaf."
+        },
+        "Remove timing": {
+          "source": "main.js hollowCrownDiagnostics.metrics and scene.js metrics",
+          "reason": "main timing.updates is summarized into updateAvgMs/updateP95Ms; SceneView.renderTimes supplies renderSubmitP95Ms. Removing native elapsed measurements would leave absent, stale or surrogate values for these diagnostics, changing their current meaning as update duration and CPU render submission duration."
+        }
+      },
+      "conditions": {
+        "semantics": "Preserve diagnostics update duration and CPU render submission elapsed measurements with performance.now resolution/monotonic semantics.",
+        "path": "recordUpdateTiming -> writeUpdateElapsed direct leaf at current performance-clock.js source.",
+        "scope": "Only the exact registered leaf, URL pathname and direct parent under current source hashes; no descendant or other timing leaf is exempt."
+      },
+      "proofSummary": "fix44 original [32784,32784], fixed-delta [0,0]. fix41 nativeClockCensus witnesses 12-byte heap numbers; retention can force boxing, includes zero-byte SMI results, and does not type historical collected samples. Bytes per call describes a boxed return, not an asserted allocation at every invocation."
+    },
+    {
+      "id": "timing-writeRenderElapsed-native-return",
+      "path": "public/games/hollow-crown/performance-clock.js",
+      "sourceSha256": "ec50ce4403ff19cb3b75ae41c5d428f95e310fe2ae21df7568c7c3fcaf71bf77",
+      "leaf": "writeRenderElapsed",
+      "parent": {
+        "function": "recordRenderTiming",
+        "path": "public/games/hollow-crown/scene.js",
+        "direct": true
+      },
+      "nativeApis": [
+        {
+          "name": "performance.now()",
+          "type": "heap number",
+          "bytesPerCall": 12
+        }
+      ],
+      "bytesPerCall": 12,
+      "proofRefs": [
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix41/report.json",
+          "key": "nativeClockCensus",
+          "sha256": "8aabb6cae26885fb8bc9e396a682d3203e44d4a77eb66f648c2562211a012a9b"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.alternatives",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix44/report.json",
+          "key": "proofA.census",
+          "sha256": "4454a2afe6ebf92a1a05faaf9ba8fd302c0bac0af238ac2372c9e15853505d6a"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix45/report.json",
+          "key": "proofRender.AThreeLeavesAllEstablished",
+          "sha256": "7814d7d868e76ba4d263e0de46e0a95ffa71d4645a44d91d583abf041e426f4d"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix45/report.json",
+          "key": "proofRender.controls",
+          "sha256": "7814d7d868e76ba4d263e0de46e0a95ffa71d4645a44d91d583abf041e426f4d"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix45/report.json",
+          "key": "proofRender.criterionMet",
+          "sha256": "7814d7d868e76ba4d263e0de46e0a95ffa71d4645a44d91d583abf041e426f4d"
+        }
+      ],
+      "alternativesRejected": {
+        "RAF timestamp": {
+          "source": "main.js tick(now)/tickFrame and scene.js render/recordRenderTiming",
+          "reason": "The RAF callback receives one frame timestamp before tickFrame. update begins at writePerformanceStart(frameClock,6), ends at writeUpdateDelta; render starts separately at writePerformanceStart(work,5) and ends after renderer.render at writeRenderDelta. A single frame timestamp supplies neither internal endpoint. Subtracting it would include unrelated preceding work and could not produce the two existing elapsed measurements."
+        },
+        "Date.now": {
+          "reason": "Date.now returns integer epoch milliseconds, so sub-millisecond update/render elapsed values collapse or quantize to millisecond bins. Epoch milliseconds exceed the small-integer range and a Number return does not guarantee zero allocation. It neither preserves performance.now resolution/monotonic time semantics nor proves an allocation-free alternative."
+        },
+        "Typed store": {
+          "source": "performance-clock.js writePerformanceStart/writeUpdateDelta/writeRenderDelta",
+          "reason": "Current source already writes each native return directly into Float64Array storage before elapsed subtraction, and copies ring values through Uint16Array words. Typed storage avoids owner-field value boxing but cannot by itself eliminate the native return boundary; exact-source fixed controls must test whether that boundary explains each leaf."
+        },
+        "Remove timing": {
+          "source": "main.js hollowCrownDiagnostics.metrics and scene.js metrics",
+          "reason": "main timing.updates is summarized into updateAvgMs/updateP95Ms; SceneView.renderTimes supplies renderSubmitP95Ms. Removing native elapsed measurements would leave absent, stale or surrogate values for these diagnostics, changing their current meaning as update duration and CPU render submission duration."
+        }
+      },
+      "conditions": {
+        "semantics": "Preserve diagnostics update duration and CPU render submission elapsed measurements with performance.now resolution/monotonic semantics.",
+        "path": "recordRenderTiming -> writeRenderElapsed direct leaf at current performance-clock.js source.",
+        "scope": "Only the exact registered leaf, URL pathname and direct parent under current source hashes; no descendant or other timing leaf is exempt."
+      },
+      "proofSummary": "fix45 gate-identical original [16392,16392,0,0], fixed-render [0,0,0,0]. fix41 nativeClockCensus witnesses 12-byte heap numbers; retention can force boxing, includes zero-byte SMI results, and does not type historical collected samples. Bytes per call describes a boxed return, not an asserted allocation at every invocation."
+    },
+    {
+      "id": "raf-tick-timestamp-store-boundary",
+      "path": "public/games/hollow-crown/main.js",
+      "sourceSha256": "4ce3d5498255ee4c62b79ab8d3476bb1fd1fd618b968e924f8c46f25fec70338",
+      "leaf": "tick",
+      "parent": {
+        "function": "(root)",
+        "path": "",
+        "direct": true
+      },
+      "nativeApis": [
+        {
+          "name": "requestAnimationFrame callback timestamp",
+          "type": "heap number",
+          "bytesPerBoxedValue": 12
+        }
+      ],
+      "proofRefs": [
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix50/attribution-proof.json",
+          "key": "criterionMet",
+          "sha256": "2fc7cd18f6fa76c45b99321e90fdfefdab7866cd60383c6a3cbf26047aeeb15c"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix50/attribution-proof.json",
+          "key": "controls",
+          "sha256": "2fc7cd18f6fa76c45b99321e90fdfefdab7866cd60383c6a3cbf26047aeeb15c"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix50/attribution-proof.json",
+          "key": "alternativesRejected",
+          "sha256": "2fc7cd18f6fa76c45b99321e90fdfefdab7866cd60383c6a3cbf26047aeeb15c"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix50/census.json",
+          "key": "completed",
+          "sha256": "4a1311252c24fbad315be86e33a47ee8772353a3df915525f70ad1dc6ed0fb59"
+        },
+        {
+          "path": "../../../../work/hollow-crown/rounds/r11/builder-fix50/census.json",
+          "key": "probes",
+          "sha256": "4a1311252c24fbad315be86e33a47ee8772353a3df915525f70ad1dc6ed0fb59"
+        }
+      ],
+      "alternativesRejected": {
+        "performance.now": "Replacing the RAF timestamp with performance.now changes dt from frame-start timestamp differences to callback execution-time differences, including scheduling delay.",
+        "remove timestamp store": "advanceFrameClock needs the current RAF timestamp and previous timestamp to compute dt; omitting storage or storing a constant changes simulation and presentation clocks.",
+        "typed store": "Current tick already stores now into Float64Array frameClock[9]. This prevents owner-field boxing but the exact current order still samples the boundary residual.",
+        "reorder": "Diagnostic reorder sampled [0,0]. It preserves the RAF call and id store and is not rejected as semantically inequivalent by this proof. No production reorder is made in this segment per requested scope. This evidence establishes the requested current-source attribution, not inevitability across all equivalent orderings."
+      },
+      "conditions": {
+        "semantics": "Preserve RAF frame-start timestamp dt semantics.",
+        "path": "Exact two-frame sampling stack: (root) with empty URL -> tick in bound main.js; no wrapper, descendant or other parent.",
+        "boundary": "frameClock[9]=now in original tick order before requestAnimationFrame and id typed store.",
+        "scope": "Current-source timestamp storage boundary only; not a blanket RAF exemption or universal per-callback floor."
+      },
+      "proofSummary": "RAF timestamp storage boundary in exact original tick order; id store alone is not supported as cause. no-store [0,0], original [16416,0], reorder [0,0]. Retained native 175 distinct 12-byte heap numbers + 5 SMI values; fixed fractional control 180 edges to one shared 12-byte number. Retention is diagnostic."
+    }
+  ]
+}

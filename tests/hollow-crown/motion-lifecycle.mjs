@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {harness,url,artifact} from './test-config.mjs';
-import {sampleMotion,emulateMotion,waitForMotionMedia,bootMotionPage,recoverMotionPage} from './motion-observations.mjs';
+import {sampleMotion,emulateMotion,waitForMotionMedia,bootMotionPage,recoverMotionPage,clearMotion} from './motion-observations.mjs';
 const KEY='stteak.hollow-crown.v1',report={samples:[],errors:[]};
 let runner,page;
 const ready=()=>page.waitForFunction(()=>window.hollowCrownDiagnostics?.metrics().render.frameSamples>=3,null,{timeout:60000});
@@ -58,4 +58,4 @@ try{
   }
   assert.deepEqual(report.errors,[]);report.passed=true;
 }catch(error){report.passed=false;report.failure=error.stack;console.error(error);process.exitCode=1;}
-finally{try{await writeFile(artifact('motion-lifecycle.json'),JSON.stringify(report,null,2));}finally{await runner?.cleanup();}}
+finally{try{await writeFile(artifact('motion-lifecycle.json'),JSON.stringify(report,null,2));}finally{try{if(page)await clearMotion(page);}finally{await runner?.cleanup();}}}

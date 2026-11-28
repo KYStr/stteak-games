@@ -492,7 +492,15 @@ export class SceneView {
     if(pose[1]-pose[1]!==0){if(enemyValues)pose[1]=enemyValues[0];else pose[1]=Number.isFinite(enemy.x)?enemy.x:NaN;}
     if(pose[2]-pose[2]!==0){if(enemyValues)pose[2]=enemyValues[1];else pose[2]=Number.isFinite(enemy.z)?enemy.z:NaN;}
     if(pose[3]-pose[3]!==0){if(enemyValues)pose[3]=enemyValues[2];else pose[3]=Number.isFinite(enemy.angle)?enemy.angle:NaN;}
-    for(let i=1;i<=3;i++)if(pose[i]-pose[i]!==0)pose[i]=0;const position=record.group.position.values;if(position[0]!==pose[1]||position[1]!==.045||position[2]!==pose[2]){position[0]=pose[1];position[1]=.045;position[2]=pose[2];}if(record.group.rotation.values[1]!==pose[3]){pose[0]=pose[3];setEulerAxis(record.group,1,pose,0);}pose[4]=this.motionClock?this.motionClock[0]:this.elapsed;record.opacity[0]=enemy.state==='attack'?.46:.22+.08*Math.sin(pose[4]*12);if(record.colorState!==enemy.state){record.material.color.set(enemy.state==='attack'?0xffb377:0xe77c50);record.tickMaterial.color.copy(record.material.color);record.colorState=enemy.state;}record.tickOpacity[0]=record.opacity[0];record.material.opacity=record.opacity[0];record.tickMaterial.opacity=record.tickOpacity[0];
+    for(let i=1;i<=3;i++)if(pose[i]-pose[i]!==0)pose[i]=0;const position=record.group.position.values;if(position[0]!==pose[1]||position[1]!==.045||position[2]!==pose[2]){position[0]=pose[1];position[1]=.045;position[2]=pose[2];}if(record.group.rotation.values[1]!==pose[3]){pose[0]=pose[3];setEulerAxis(record.group,1,pose,0);}if(record.colorState!==enemy.state){record.material.color.set(enemy.state==='attack'?0xffb377:0xe77c50);record.tickMaterial.color.copy(record.material.color);record.colorState=enemy.state;}this.writeWarningOpacity(record,enemy.state==='attack');
+  }
+  // Keep fractional opacity work after color/vendor calls, in a fixed numeric
+  // kernel. Materials retain ordinary double fields for vendor uniform reads.
+  writeWarningOpacity(record,strike){
+    const pose=record.pose,opacity=record.opacity,tickOpacity=record.tickOpacity,material=record.material,tickMaterial=record.tickMaterial;
+    pose[4]=this.motionClock?this.motionClock[0]:this.elapsed;
+    opacity[0]=strike?.46:.22+.08*Math.sin(pose[4]*12);
+    tickOpacity[0]=opacity[0];material.opacity=opacity[0];tickMaterial.opacity=tickOpacity[0];
   }
   createEffectRecord(effect,shakeEnabled){if(shakeEnabled)this.queueCameraShake(effect.type);const record={id:effect.id,start:Math.max(.05,finite(effect.life,.4)),stamp:0};this.effectGroups.set(effect.id,record);this.effectList.push(record);return record;}
   updatePresentation(state,stamp,shakeEnabled,warningsPruned=false){

@@ -110,6 +110,32 @@ function copyNativeBounds(element,out){
   const rect=element.getBoundingClientRect();
   out[0]=+rect.left;out[1]=+rect.right;out[2]=+rect.top;out[3]=+rect.bottom;out[4]=+rect.width;out[5]=+rect.height;
 }
+// A live resolved-box witness avoids allocating a DOMRect again when a HUD
+// text/meter mutation invalidates the generation but leaves its geometry intact.
+// Only viewport-fixed border boxes qualify. CSSOM left/top are fractional used
+// values; offsetLeft/Top alone round them and are not an equivalent witness.
+// Unsupported layouts retain the exact native path. This is geometry reuse,
+// never animation trust: present still inventories animations on every receipt.
+const BOX_WITNESS=Object.freeze(['left','right','top','bottom','width','height','marginLeft','marginRight','marginTop','marginBottom','direction']);
+function witnessedBounds(element,entry,style,htmlStyle,bodyStyle){
+  if(style.position!=='fixed'||style.boxSizing!=='border-box'||style.transform!=='none'||style.translate!=='none'||style.rotate!=='none'||style.scale!=='none'||style.offsetPath!=='none'||element.offsetParent!==null||
+    style.zoom!=='1'||htmlStyle.zoom!=='1'||bodyStyle.zoom!=='1'||
+    htmlStyle.willChange!=='auto'||bodyStyle.willChange!=='auto'||
+    htmlStyle.contain!=='none'||bodyStyle.contain!=='none'||
+    htmlStyle.contentVisibility!=='visible'||bodyStyle.contentVisibility!=='visible'||
+    style.left==='auto'||style.top==='auto'||style.width==='auto'||style.height==='auto')return false;
+  // The source's small CSS pixel boxes serialize each distinct layout unit
+  // distinctly. Large-coordinate and zoomed layouts use native geometry.
+  if(element.offsetWidth>8192||element.offsetHeight>8192||Math.abs(element.offsetLeft)>8192||Math.abs(element.offsetTop)>8192)return false;
+  const witness=entry.witness;let same=entry.witnessed;
+  const x=element.offsetLeft,y=element.offsetTop,width=element.offsetWidth,height=element.offsetHeight;
+  if(entry.offsets[0]!==x||entry.offsets[1]!==y||entry.offsets[2]!==width||entry.offsets[3]!==height)same=false;
+  entry.offsets[0]=x;entry.offsets[1]=y;entry.offsets[2]=width;entry.offsets[3]=height;
+  for(let i=0;i<BOX_WITNESS.length;i++){const value=style[BOX_WITNESS[i]];if(typeof value!=='string')return false;if(witness[i]!==value)same=false;witness[i]=value;}
+  entry.witnessed=true;
+  if(!same)copyNativeBounds(element,entry.values);
+  return true;
+}
 // Do all four fractional operations before returning to style/DOM inspection.
 // Preserve the full source nub radius and the original arithmetic order.
 function expandTouchBounds(box,out){out[0]=box[0]-49;out[1]=box[1]+49;out[2]=box[2]-49;out[3]=box[3]+49;return out;}
@@ -132,7 +158,7 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
     this.canvas = document.getElementById('world'); this.element = document.getElementById('warning-cue'); this.text = document.getElementById('warning-cue-text'); this.shape = document.getElementById('warning-cue-shape'); // 全為一般玩家看得到的節點。
     this.primaryElements=[document.documentElement,document.body,this.canvas];this.overlay = document.getElementById('overlay'); this.vignette = document.getElementById('vignette'); this.masks = MASK_IDS.map(id => document.getElementById(id)); // 固定引用避免每幀query整棵樹。
     this.extensions = [document.querySelector('.room-label'), document.getElementById('aim-stick')];
-    const bounded=[this.canvas,...this.masks,...this.extensions];for(let i=0;i<bounded.length;i++)if(bounded[i])this.bounds.set(bounded[i],{version:0,values:new Float64Array(6)}); // 只有source已證兩個外伸子框。
+    const bounded=[this.canvas,...this.masks,...this.extensions];for(let i=0;i<bounded.length;i++)if(bounded[i])this.bounds.set(bounded[i],{version:0,values:new Float64Array(6),witness:new Array(BOX_WITNESS.length).fill(null),witnessed:false,offsets:new Float64Array(4)}); // 只有source已證兩個外伸子框。
     // Stable entries avoid repeated ownership lookups within present. Geometry
     // still refreshes against the current version after synchronous mutations.
     this.canvasBounds=this.bounds.get(this.canvas);this.maskBounds=this.masks.map(element=>this.bounds.get(element));this.extensionBounds=this.extensions.map(element=>this.bounds.get(element));
@@ -195,7 +221,12 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
     return this.readBounds(element,this.bounds.get(element));
   }
   readBounds(element,entry){
-    if(!entry)return null;const out=entry.values;if(entry.version!==this.boundsVersion){copyNativeBounds(element,out);entry.version=this.boundsVersion;}return out;
+    if(!entry)return null;const out=entry.values;
+    // Check the live witness even within a generation: CSSOM stylesheet edits
+    // and layout changes need not produce a MutationObserver record.
+    if(witnessedBounds(element,entry,this.style(element),this.style(this.document.documentElement),this.style(this.document.body))){entry.version=this.boundsVersion;return out;}
+    entry.witnessed=false;
+    if(entry.version!==this.boundsVersion){copyNativeBounds(element,out);entry.version=this.boundsVersion;}return out;
   }
   inspectRoots() { // 每次present或observer批次重新核原根與最多四附屬根，不跨幀用cache。
     const snapshot=this.rootSnapshot;snapshot.valid=false;if(snapshot.auxiliaries.size)snapshot.auxiliaries.rootAuxClear();
@@ -208,6 +239,11 @@ export class WarningCueUI { // 正常教學可見文字與形狀，不提供QA�
 
   } // 當前快照只在同步呼叫內傳遞，不保存來源信任或歷史動畫狀態。
   rootsValid(snapshot) { this.dirty = false; this.rootsOkay = !this.headChanged && !this.structureUncertain && snapshot?.valid === true; return this.rootsOkay; } // 不再有跨present的dirty早退；既有永久旗標絕不清空。
+  flushMutations() {
+    // Startup's synchronous HUD batches must pass the same validation before
+    // the room's async yield. Do not defer them into one oversized callback.
+    if(!this.disposed&&this.observer)this.consume(this.observer.takeRecords(),true);
+  }
   present(candidate, enabled) { // 在本幀HUD與main render之後同步完成，不排延時工作。
     if(this.disposed||!enabled||this.document.hidden){this.clear();return;}
     const hasCandidate=!!candidate&&(candidate.kind==='windup'||candidate.kind==='strike');

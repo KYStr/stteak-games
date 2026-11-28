@@ -2,6 +2,18 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {Controls} from '../../../public/games/hollow-crown/input.js';
 import {NumericRing} from '../../../public/games/hollow-crown/ring-buffer.js';
 import {createRun,step,findPath,ROOMS,releaseRun} from '../../../public/games/hollow-crown/rules.js';
+test('cone numeric kernels preserve legacy doubles at wraps, clamps, signed zero and exceptional inputs',async()=>{
+ const {readFile}=await import('node:fs/promises'),{runInNewContext}=await import('node:vm');
+ const source=await readFile(new URL('../../../public/games/hollow-crown/rules.js',import.meta.url),'utf8');
+ const context={};runInNewContext(source.match(/^function prepareConeArc\(w\).*$/m)[0]+'\n'+source.match(/^function prepareConeRadius\(w\).*$/m)[0],context);
+ const numbers=[-Infinity,-Math.PI,-1,-Number.MIN_VALUE,-0,0,Number.MIN_VALUE,.125,1,Math.PI,Infinity,NaN];
+ for(const x of numbers)for(const y of numbers){
+  const w=new Float64Array(12);w[10]=x;w[11]=y;context.prepareConeArc(w);
+  assert.ok(Object.is(w[9],Math.abs(Math.atan2(x,y))),`arc ${x}/${y}`);
+  w[0]=x;w[3]=y;context.prepareConeRadius(w);const ratio=Math.min(1,x/y);
+  assert.ok(Object.is(w[10],ratio),`clamp ${x}/${y}`);assert.ok(Object.is(w[11],Math.asin(ratio)),`radius ${x}/${y}`);
+ }
+});
 test('input sampling reuses its owned record and consumes action edges once',()=>{const c=Object.assign(Object.create(Controls.prototype),{record:{},keys:new Set(['KeyD']),touchMove:{x:0,z:0},touchAim:null,aim:{x:5,z:-5},pressed:true,held:true,released:false,block:false,dodge:true,dodgeSources:new Set()});const first=c.read({x:0,z:0},true);assert.equal(first.attackPressed,true);assert.equal(first.dodge,true);const second=c.read({x:0,z:0},false);assert.equal(first,second);assert.equal(second.attackPressed,false);assert.equal(second.dodge,false);assert.equal(second.aimX,5);assert.equal(second.moveX,1);});
 test('numeric timing history wraps in fixed storage and preserves chronological order',()=>{const ring=new NumericRing(3),storage=ring.values;for(let i=0;i<10000;i++)ring.push(i);assert.equal(ring.values,storage);assert.equal(ring.length,3);assert.deepEqual(ring.toArray(),[9997,9998,9999]);});
 test('navigation reuses caller output and point storage without sharing two navigators',()=>{const a=[],b=[];assert.equal(findPath(ROOMS[0],{x:0,z:6.8},{x:8,z:-8},.5,a),a);const point=a[0],saved=structuredClone(a);findPath(ROOMS[0],{x:0,z:6.8},{x:7,z:-8},.5,a);assert.equal(a[0],point);findPath(ROOMS[0],{x:0,z:6.8},{x:8,z:-8},.5,b);assert.deepEqual(b,saved);assert.notEqual(a[0],b[0]);});
@@ -92,4 +104,17 @@ test('caller effect accessors keep age-all-then-compact ordering',async()=>{
  step(state,{},.01);
  assert.deepEqual(calls,['read 0','write 0','read 1','write 1','read 2','write 2','read 0','read 1','read 2']);
  assert.deepEqual(state.effects.map(item=>item.id),[0,2]);
+});
+
+test('warning opacity kernel preserves full precision, strike constants and material writes',async()=>{
+ const {SceneView}=await import('../../../public/games/hollow-crown/scene.js');
+ const owner={motionClock:new Float64Array(1)},record={pose:new Float64Array(5),opacity:new Float64Array(1),tickOpacity:new Float64Array(1),material:{opacity:NaN},tickMaterial:{opacity:NaN}};
+ for(let i=0;i<1000;i++)for(const strike of [false,true]){
+  owner.motionClock[0]=i/137;
+  SceneView.prototype.writeWarningOpacity.call(owner,record,strike);
+  const expected=strike?.46:.22+.08*Math.sin(owner.motionClock[0]*12);
+  assert.equal(record.material.opacity,expected);assert.equal(record.tickMaterial.opacity,expected);
+ }
+ owner.motionClock=null;owner.elapsed=12.3456789;SceneView.prototype.writeWarningOpacity.call(owner,record,false);
+ assert.equal(record.material.opacity,.22+.08*Math.sin(owner.elapsed*12));
 });
