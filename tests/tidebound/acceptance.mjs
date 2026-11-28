@@ -1,7 +1,10 @@
 import {writeFileSync,appendFileSync,existsSync} from 'node:fs';
+import {cdpEndpoint,pcBase,playwright,servedHash,disconnect} from './browser-runner.mjs';
+import {runLifecycle} from './lifecycle.mjs';
 import {driveDive} from './dive-pilot.mjs';
 import {assertBudgets,sampleCountsFor,updateP95For} from './performance-budget.mjs';
 import {auditHotContainers,summarizeAllocations,assertAllocationWindows} from './allocation-audit.mjs';
+import {retainedSnapshot,retainedDiff,sendCDP,deadline,windowViolations} from './heap-retained.mjs';
 import {build} from '../../games/tidebound/node_modules/esbuild/lib/main.js';
 // Real browser inputs drive the short commission. Save fixtures separately cover dive/endgame recovery.
 import assert from 'node:assert/strict';
@@ -15,23 +18,25 @@ import {runStory} from './story.mjs';
 import {runBots} from './bots.mjs';
 import {createState,depart,dock,interact,startDive,serialize} from '../../games/tidebound/src/rules.js';
 import {ISLANDS,DIVE_SITES} from '../../games/tidebound/src/world.js';
-const sharedPlaywright='/workspace/stteak8/tools/node_modules/playwright-core/index.mjs';
-const {chromium}=await import(existsSync(sharedPlaywright)?sharedPlaywright:'../../games/tidebound/node_modules/playwright-core/index.mjs');
-const chromePath=process.env.TIDEBOUND_CHROME||(existsSync('/usr/bin/google-chrome')?'/usr/bin/google-chrome':chromium.executablePath());
-const scenario=process.env.TIDEBOUND_SCENARIO||'all';if(!['all','smoke','regressions','story','performance'].includes(scenario))throw Error('Invalid TIDEBOUND_SCENARIO');
+const {chromium}=await playwright();
+const scenario=process.env.TIDEBOUND_SCENARIO||'all';if(!['all','smoke','regressions','story','bots','performance','lifecycle'].includes(scenario))throw Error('Invalid TIDEBOUND_SCENARIO');
 const port=Number(process.env.TIDEBOUND_PORT??8108);if(!Number.isInteger(port)||port<1024||port>65535)throw Error('TIDEBOUND_PORT must be an integer from 1024 to 65535');
-const root=fileURLToPath(new URL('../../',import.meta.url)),base=`http://127.0.0.1:${port}/games/tidebound/`;
+const root=fileURLToPath(new URL('../../',import.meta.url)),base=cdpEndpoint?pcBase:`http://127.0.0.1:${port}/games/tidebound/`;
 const output=process.env.TIDEBOUND_ARTIFACTS||fileURLToPath(new URL('../../games/tidebound/test-results/',import.meta.url));await mkdir(output,{recursive:true});
 async function bounded(promise,label,ms=120000){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>timer=setTimeout(()=>reject(Error(label+' exceeded '+ms+'ms')),ms))]);}finally{clearTimeout(timer);}}
-let server,browser,page;const report={scope:scenario,passed:false,status:'running',environment:{availableCPUs:availableParallelism(),port,soakMs:Number(process.env.TIDEBOUND_SOAK_MS||180000)},runtimeSha256:createHash('sha256').update(await readFile(root+'public/games/tidebound/game.js')).digest('hex'),checks:[],errors:[],requests:[]};const persist=()=>writeFileSync(output+'/acceptance.json',JSON.stringify(report,null,2));const phase=label=>{report.phase=label;report.phaseStartedAt=Date.now();persist();console.log('PHASE',label)};const check=name=>{report.checks.push(name);console.log('PASS',name);writeFileSync(output+'/acceptance.json',JSON.stringify(report,null,2))};
-let cleaning=false;async function signalCleanup(signal){if(cleaning)return;cleaning=true;report.interrupted=signal;report.status='interrupted';report.passed=false;report.cleanupStartedAt=Date.now();persist();try{await browser?.close();report.browserClosed=true;}finally{if(server&&!server.killed)server.kill('SIGTERM');report.serverClosed=!!server;await writeFile(output+'/acceptance.json',JSON.stringify(report,null,2));process.exit(130);}}for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>signalCleanup(signal));
+let server,browser,page;const ownedContexts=new Set();async function closeBrowser(){for(const context of ownedContexts){await context.close();ownedContexts.delete(context);}if(cdpEndpoint)await disconnect(browser);else await browser?.close();}const report={scope:scenario,passed:false,status:'running',environment:{availableCPUs:availableParallelism(),port,soakMs:Number(process.env.TIDEBOUND_SOAK_MS||180000)},runtimeSha256:createHash('sha256').update(await readFile(root+'public/games/tidebound/game.js')).digest('hex'),checks:[],errors:[],requests:[]};const persist=()=>writeFileSync(output+'/acceptance.json',JSON.stringify(report,null,2));const phase=label=>{report.phase=label;report.phaseStartedAt=Date.now();persist();console.log('PHASE',label)};const check=name=>{report.checks.push(name);console.log('PASS',name);writeFileSync(output+'/acceptance.json',JSON.stringify(report,null,2))};
+let cleaning=false;async function signalCleanup(signal){if(cleaning)return;cleaning=true;report.interrupted=signal;report.status='interrupted';report.passed=false;report.cleanupStartedAt=Date.now();persist();try{await closeBrowser();report.browserClosed=true;}finally{if(server&&!server.killed)server.kill('SIGTERM');report.serverClosed=!!server;await writeFile(output+'/acceptance.json',JSON.stringify(report,null,2));process.exit(130);}}for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>signalCleanup(signal));
 try{
+  if(scenario==='performance'&&!cdpEndpoint)throw Error('performance scope requires TIDEBOUND_CDP');
+  if(!cdpEndpoint){
   let existing=false;try{const response=await fetch(base);if(!response.ok||!(await response.text()).includes('逐潮'))throw Error('Port is serving a different application');existing=true}catch(e){if(e.message.includes('different application'))throw e;}
   if(!existing){writeFileSync(output+'/server.stdout.log','');writeFileSync(output+'/server.stderr.log','');server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.1','--directory',root+'public'],{stdio:['ignore','pipe','pipe']});server.stdout.on('data',data=>appendFileSync(output+'/server.stdout.log',data));server.stderr.on('data',data=>appendFileSync(output+'/server.stderr.log',data));for(let i=0;i<50;i++){try{if((await fetch(base)).ok)break}catch{}await new Promise(r=>setTimeout(r,100));}}
   report.serverPid=server?.pid||null;console.log('Owned server PID',report.serverPid);
+  const chromePath=process.env.TIDEBOUND_CHROME||(existsSync('/usr/bin/google-chrome')?'/usr/bin/google-chrome':chromium.executablePath());
   browser=await chromium.launch({executablePath:chromePath,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
-  report.networkFailures=[];async function newPageForPhase(label,{native=false}={}){phase(label);if(page)await bounded(page.context().close(),'close previous context',30000);
-const context=await browser.newContext({viewport:{width:1280,height:720}});page=await bounded(context.newPage(),'new page');const evaluate=page.evaluate.bind(page);page.evaluate=(...args)=>bounded(evaluate(...args),'page.evaluate '+String(args[0]).slice(0,80),600000);page.setDefaultTimeout(120000);page.setDefaultNavigationTimeout(120000);
+  }else{browser=await chromium.connectOverCDP(cdpEndpoint);report.connection='CDP';report.base=base;}
+  report.networkFailures=[];async function newPageForPhase(label,{native=false}={}){phase(label);if(page){const previous=page.context();await bounded(previous.close(),'close previous context',30000);ownedContexts.delete(previous);}
+const context=await browser.newContext({viewport:{width:1280,height:720}});ownedContexts.add(context);page=await bounded(context.newPage(),'new page');const evaluate=page.evaluate.bind(page);page.evaluate=(...args)=>bounded(evaluate(...args),'page.evaluate '+String(args[0]).slice(0,80),600000);page.setDefaultTimeout(120000);page.setDefaultNavigationTimeout(120000);
   const event=(kind,data={})=>{const record={kind,at:Date.now(),phase:report.phase,...data};(report.navigationEvents??=[]).push(record);appendFileSync(output+'/navigation.jsonl',JSON.stringify(record)+'\n');};
   page.on('request',r=>event('request',{url:r.url(),method:r.method(),resourceType:r.resourceType()}));
   page.on('response',r=>event('response',{url:r.url(),status:r.status()}));
@@ -49,18 +54,18 @@ const context=await browser.newContext({viewport:{width:1280,height:720}});page=
   await page.addInitScript(()=>{
     if(sessionStorage.getItem('tidebound.test.fresh')){localStorage.clear();sessionStorage.removeItem('tidebound.test.fresh');}
     const fixture=sessionStorage.getItem('tidebound.test.fixture');if(fixture!==null){localStorage.setItem('stteak.tidebound.save.v1',fixture);sessionStorage.removeItem('tidebound.test.fixture');}
-    window.__testAudio=[];window.__qa={sources:[],raf:new Set(),pointer:null,pageShows:[],inputs:[]};
+    const boundedPush=(a,v)=>{if(a.length===256)a.shift();a.push(v)};window.__testAudio=[];window.__qa={sources:[],raf:new Set(),pointer:null,pageShows:[],inputs:[]};
     const raf=window.requestAnimationFrame.bind(window),cancel=window.cancelAnimationFrame.bind(window);window.__nativeRAF=raf;
     window.requestAnimationFrame=cb=>{const id=raf(t=>{__qa.raf.delete(id);cb(t)});__qa.raf.add(id);return id};window.cancelAnimationFrame=id=>{__qa.raf.delete(id);cancel(id)};
-    const C=window.AudioContext;window.AudioContext=class extends C{constructor(...args){super(...args);window.__testAudio.push(this)}createBufferSource(){const s=super.createBufferSource(),start=s.start;s.start=function(...a){__qa.sources.push({loop:s.loop,sound:s.sound,time:performance.now()});return start.apply(s,a)};return s}};
-    document.addEventListener('keydown',e=>{__qa.lastInputAt=performance.now();__qa.inputs.push({kind:'key',key:e.key,time:__qa.lastInputAt});},true);document.addEventListener('click',e=>{__qa.lastInputAt=performance.now();__qa.inputs.push({kind:'click',id:e.target.id,time:__qa.lastInputAt});},true);
-    window.addEventListener('pointerdown',e=>__qa.pointer=e.pointerId,true);window.addEventListener('pageshow',e=>__qa.pageShows.push(e.persisted));
+    const C=window.AudioContext;window.AudioContext=class extends C{constructor(...args){super(...args);window.__testAudio.push(this)}createBufferSource(){const s=super.createBufferSource(),start=s.start;s.start=function(...a){boundedPush(__qa.sources,{loop:s.loop,sound:s.sound,time:performance.now()});return start.apply(s,a)};return s}};
+    document.addEventListener('keydown',e=>{__qa.lastInputAt=performance.now();boundedPush(__qa.inputs,{kind:'key',key:e.key,time:__qa.lastInputAt});},true);document.addEventListener('click',e=>{__qa.lastInputAt=performance.now();boundedPush(__qa.inputs,{kind:'click',id:e.target.id,time:__qa.lastInputAt});},true);
+    window.addEventListener('pointerdown',e=>__qa.pointer=e.pointerId,true);window.addEventListener('pageshow',e=>boundedPush(__qa.pageShows,e.persisted));
   });
-  const network=await page.context().newCDPSession(page);await network.send('Network.enable');network.on('Network.loadingFailed',e=>report.networkFailures.push(e));network.on('Network.responseReceived',e=>{if(e.response.status>=400)report.networkFailures.push({url:e.response.url,status:e.response.status,type:e.type})});
+  const network=await page.context().newCDPSession(page);await sendCDP(network,'Network.enable');network.on('Network.loadingFailed',e=>report.networkFailures.push(e));network.on('Network.responseReceived',e=>{if(e.response.status>=400)report.networkFailures.push({url:e.response.url,status:e.response.status,type:e.type})});
 await page.bringToFront();}
   await newPageForPhase('initial');
   const load=async()=>{report.initialization={phase:report.phase,navigationStart:Date.now()};persist();await page.goto(base,{waitUntil:'domcontentloaded'});report.initialization.domReady=Date.now();await page.waitForFunction(()=>window.tidebound);report.initialization.gameReady=Date.now();(report.initializations??=[]).push({...report.initialization});persist();};const snapshot=()=>page.evaluate(()=>tidebound.snapshot());const metrics=()=>page.evaluate(()=>tidebound.metrics());
-  await load();assert.equal((await metrics()).audio.context,'locked');assert.equal(report.errors.length,0);await page.screenshot({path:output+'/harbor-1280.png'});check('clean load; sound locked before gesture; visible launch');
+  await load();report.servedRuntimeSha256Before=await servedHash(page,base);assert.equal(report.servedRuntimeSha256Before,report.runtimeSha256,'served runtime must match local build');persist();assert.equal((await metrics()).audio.context,'locked');assert.equal(report.errors.length,0);await page.screenshot({path:output+'/harbor-1280.png'});check('clean load; sound locked before gesture; visible launch');
   async function fixture(state){await page.evaluate(raw=>sessionStorage.setItem('tidebound.test.fixture',raw),serialize(state));await page.reload({waitUntil:'domcontentloaded'});await page.waitForFunction(()=>window.tidebound);}
   async function representativeSample(label,collection,{since}={}){
    phase(label);const cold=await metrics(),coldState=await snapshot(),mode=coldState.mode;
@@ -79,9 +84,9 @@ await page.bringToFront();}
    // Keep the initial physics sample in cumulative telemetry. Gather actual
    // sailing updates before E stops physics, rather than score one entry call.
    const cdp=await page.context().newCDPSession(page),file=label+'-cpu-profile.json';
-   (report.cpuProfiles??=[]).push({label,file});persist();await cdp.send('Profiler.enable');await cdp.send('Profiler.start');
+   (report.cpuProfiles??=[]).push({label,file});persist();await sendCDP(cdp,'Profiler.enable');await sendCDP(cdp,'Profiler.start');
    try{return await representativeSample(label,report.homecomingApproaches??=[]);}
-   finally{const profile=await cdp.send('Profiler.stop');await writeFile(output+'/'+file,JSON.stringify(profile));await cdp.detach();}
+   finally{const profile=await sendCDP(cdp,'Profiler.stop');await writeFile(output+'/'+file,JSON.stringify(profile));await deadline(cdp.detach(),'CDP detach');}
   }
   if(['all','smoke','regressions'].includes(scenario)){
    report.coldGestures=[];
@@ -119,7 +124,8 @@ await page.bringToFront();}
   }
   if(['all','story'].includes(scenario)){await newPageForPhase('story');await load();await runStory({page,base,output,report,check,fresh:true});}
   if(['all','regressions'].includes(scenario)){await newPageForPhase('regressions');await load();await runRegressions({page,base,output,report,check,setPhase:phase});}
-  if(scenario==='all'){await newPageForPhase('bots');await load();await runBots({page,fixture,snapshot,metrics,report,check});}
+  if(['all','bots'].includes(scenario)){await newPageForPhase('bots');await load();await runBots({page,fixture,snapshot,metrics,report,check});}
+  if(['all','lifecycle'].includes(scenario)){await newPageForPhase('lifecycle');await load();await runLifecycle({page,base,report,check});}
   if(['all','regressions','performance'].includes(scenario)){
    await newPageForPhase('standard-renderer-branch',{native:true});await load();assert.equal((await metrics()).renderer.software,false);await page.waitForFunction(()=>tidebound.metrics().renderer.frames>0);
    report.standardRenderer=[];for(const label of ['harbor','celebration']){if(label==='celebration'){const s=createState();s.parts=DIVE_SITES.map(s=>s.partId);s.lighthouseFixed=true;depart(s);await fixture(s);await page.click('#continue-voyage');await sampleHomecomingApproach('standard-homecoming-approach');await page.keyboard.press('e');await page.waitForFunction(()=>tidebound.metrics().renderer.celebration.visible&&tidebound.metrics().renderer.celebration.confetti);}
@@ -129,18 +135,56 @@ await page.bringToFront();}
   if(['all','performance'].includes(scenario)){
   await newPageForPhase('performance');await load();
   const sources=Object.fromEntries(await Promise.all(['main.js','rules.js','scene.js'].map(async file=>[file,await readFile(root+'games/tidebound/src/'+file,'utf8')])));report.hotContainerAudit=auditHotContainers(sources);
-  const mapped=await build({entryPoints:[root+'games/tidebound/src/main.js'],bundle:true,minify:true,format:'esm',target:'es2022',legalComments:'eof',sourcemap:'external',outfile:root+'public/games/tidebound/game.js',write:false});assert.equal(mapped.outputFiles.find(f=>f.path.endsWith('game.js')).text,await readFile(root+'public/games/tidebound/game.js','utf8'));const allocationMap=JSON.parse(mapped.outputFiles.find(f=>f.path.endsWith('.map')).text);await writeFile(output+'/allocation-source-map.json',JSON.stringify(allocationMap));
-  const cdp=await page.context().newCDPSession(page);await cdp.send('Performance.enable');async function memory(){await cdp.send('HeapProfiler.collectGarbage');const m=Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(v=>[v.name,v.value]));return{heap:m.JSHeapUsedSize,nodes:m.Nodes,listeners:m.JSEventListeners,renderer:(await metrics()).renderer};}
+  let allocationMap;
+  if(process.env.TIDEBOUND_ALLOCATION_MAP){const prepared=JSON.parse(await readFile(process.env.TIDEBOUND_ALLOCATION_MAP,'utf8'));assert.equal(prepared.runtimeSha256,report.runtimeSha256,'prepared allocation map runtime hash');allocationMap=prepared.map;}
+  else{const mapped=await build({entryPoints:[root+'games/tidebound/src/main.js'],bundle:true,minify:true,format:'esm',target:'es2022',legalComments:'eof',sourcemap:'external',outfile:root+'public/games/tidebound/game.js',write:false});assert.equal(mapped.outputFiles.find(f=>f.path.endsWith('game.js')).text,await readFile(root+'public/games/tidebound/game.js','utf8'));allocationMap=JSON.parse(mapped.outputFiles.find(f=>f.path.endsWith('.map')).text);}
+  await writeFile(output+'/allocation-source-map.json',JSON.stringify(allocationMap));
+  const cdp=await page.context().newCDPSession(page);await sendCDP(cdp,'Performance.enable');
+  report.windowViolations=[];
+  async function memory(filename){
+    // Both endpoints use snapshot's own live-object collection, plus the original
+    // forced-GC Performance.getMetrics diagnostic. All counters precede asserts.
+    let retained;try{retained=await retainedSnapshot(cdp,output+'/'+filename);}catch(e){retained={status:'MISSING',failure:e.message};}
+    await sendCDP(cdp,'HeapProfiler.collectGarbage');
+    const m=Object.fromEntries((await sendCDP(cdp,'Performance.getMetrics')).metrics.map(v=>[v.name,v.value]));
+    const counters=await page.evaluate(()=>({raf:__qa.raf.size,renderer:tidebound.metrics().renderer}));
+    return{retained,snapshot:filename,heap:m.JSHeapUsedSize,nodes:m.Nodes,listeners:m.JSEventListeners,...counters};
+  }
+  async function restartSailing(){await page.keyboard.press('Escape');await page.click('#restart-button');await page.click('#confirm-restart');await page.click('#depart');}
   async function soakCase(label,duration){
-    phase(label);const sceneBaseline=sampleCountsFor(await metrics());
-    await page.waitForTimeout(3000);const before=await memory();const trace=[];const collect=e=>trace.push(...e.value);cdp.on('Tracing.dataCollected',collect);await cdp.send('Tracing.start',{categories:'v8',options:'record-as-much-as-possible'});await cdp.send('HeapProfiler.startSampling',{samplingInterval:65536,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true});console.log(`Performance ${label} ${duration/1000}s…`);
-    await page.evaluate(()=>{window.__frameTimes=[];let last=performance.now();window.__perfStop=false;function sample(now){if(window.__perfStop)return;window.__frameTimes.push(now-last);last=now;window.__nativeRAF(sample)}window.__nativeRAF(sample)});
-    for(let elapsed=0;elapsed<duration;elapsed+=15000){await page.waitForTimeout(Math.min(15000,duration-elapsed));console.log(label,Math.min(duration,elapsed+15000)/1000,'seconds');if(label==='fresh stationary sailing'&&elapsed>=duration/2&&!report.soakRestart){await page.keyboard.press('Escape');await page.click('#restart-button');await page.click('#confirm-restart');await page.click('#depart');report.soakRestart=true;}}
-    const sampled=await representativeSample(label+'-scored',report.soakSamples??=[],{since:sceneBaseline});
-    const perf=await page.evaluate(()=>{window.__perfStop=true;const a=window.__frameTimes.sort((a,b)=>a-b);return{frames:a.length,average:a.reduce((s,n)=>s+n,0)/a.length,p95:a[Math.floor(a.length*.95)],cpu:tidebound.metrics().cpu}});const after=await memory();
-    const profile=await cdp.send('HeapProfiler.stopSampling');const tracingDone=new Promise(resolve=>cdp.once('Tracing.tracingComplete',resolve));await cdp.send('Tracing.end');await tracingDone;cdp.off('Tracing.dataCollected',collect);const filename=label.replaceAll(' ','-');await writeFile(output+'/'+filename+'-allocations.json',JSON.stringify(profile));const gc=trace.filter(e=>/MinorGC|MajorGC/.test(e.name));await writeFile(output+'/'+filename+'-gc.json',JSON.stringify(gc));const result={label,...perf,before,after,sampleCounts:sampled.sampleCounts,mode:sampled.mode,transferBytes:sampled.transferBytes,coldUpdateP95:sampled.coldUpdateP95,scoredUpdateP95:sampled.scoredUpdateP95,samplingMethod:sampled.samplingMethod,gcEvents:gc.filter(e=>e.ph==='X'||e.ph==='B').length,allocationProfile:filename+'-allocations.json',allocations:summarizeAllocations(profile,allocationMap,perf.frames)};report.performance??=[];report.performance.push(result);await writeFile(output+'/acceptance.json',JSON.stringify(report,null,2));
-    assert.ok((after.heap-before.heap)/before.heap<.10,`heap growth ${((after.heap-before.heap)/before.heap*100).toFixed(2)}% exceeds 10%`);assert.equal(after.listeners,before.listeners);assert.ok(after.nodes-before.nodes<80);assert.ok(after.renderer.geometries<=before.renderer.geometries+2,'unbounded GPU geometry growth');assert.equal(after.renderer.sceneMeshes,before.renderer.sceneMeshes);assert.equal(after.renderer.textures,before.renderer.textures);assert.equal(await page.evaluate(()=>__qa.raf.size),1);
-    check(label+': measured frame times, bounded memory/resources, one game RAF');return result;
+    phase(label);const filename=label.replaceAll(' ','-'),sceneBaseline=sampleCountsFor(await metrics());
+    const gated=['fresh stationary sailing','restored stationary sailing'].includes(label);await page.waitForTimeout(3000);
+    const before=await memory(filename+'-baseline.heapsnapshot');
+    const frameBefore=await page.evaluate(()=>tidebound.metrics().renderer.frames),activeStart=Date.now();let restarted=false;
+    // No snapshot, tracing or sampling work is inside this active wall interval.
+    while(Date.now()-activeStart<duration){await page.waitForTimeout(Math.min(15000,duration-(Date.now()-activeStart)));const elapsed=Date.now()-activeStart;console.log(label,elapsed/1000,'seconds');if(gated&&!restarted&&elapsed>=duration/2){await restartSailing();restarted=true;}}
+    const activeRunMs=Date.now()-activeStart,perf=await metrics();
+    const after=await memory(filename+'-end.heapsnapshot');
+    const result={label,before,after,activeRunMs,restarted,frames:perf.renderer.frames-frameBefore,average:perf.average,p95:perf.p95,cpu:perf.cpu,retainedGrowthPct:(after.retained.retainedBytes/before.retained.retainedBytes-1)*100,getMetricsGrowthPct:(after.heap/before.heap-1)*100,violations:gated?windowViolations(before,after,activeRunMs):windowViolations(before,after,180000),passed:false};
+    report.performance??=[];report.performance.push(result);persist();
+    try{result.retainedDiff=before.retained.status||after.retained.status?{status:'MISSING',before:before.retained,after:after.retained}:await retainedDiff(output+'/'+before.snapshot,output+'/'+after.snapshot);}catch(e){result.retainedDiff={status:'MISSING',failure:e.message};result.violations.push('retained diff MISSING');}await writeFile(output+'/'+filename+'-retained-diff.json',JSON.stringify(result.retainedDiff,null,2));persist();
+    // Budget scoring also accumulates failures after complete endpoint collection.
+    try{const sampled=await representativeSample(label+'-scored',report.soakSamples??=[],{since:sceneBaseline});Object.assign(result,{sampleCounts:sampled.sampleCounts,mode:sampled.mode,transferBytes:sampled.transferBytes,coldUpdateP95:sampled.coldUpdateP95,scoredUpdateP95:sampled.scoredUpdateP95,samplingMethod:sampled.samplingMethod});}catch(e){result.violations.push('render budget: '+e.message);}
+    result.passed=result.violations.length===0;report.windowViolations.push(...result.violations.map(v=>label+': '+v));persist();
+    return result;
+  }
+  async function allocationWindow(label,duration=30000){
+    // Separate diagnostic window: snapshots never pollute normalized GC counts.
+    const trace=[],collect=e=>trace.push(...e.value);let started=false,sampling=false,complete;
+    const tracingDone=new Promise(resolve=>{complete=resolve;cdp.on('Tracing.tracingComplete',complete)});
+    cdp.on('Tracing.dataCollected',collect);
+    try{
+      await sendCDP(cdp,'Tracing.start',{categories:'v8',options:'record-as-much-as-possible'});started=true;
+      await sendCDP(cdp,'HeapProfiler.startSampling',{samplingInterval:65536,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true});sampling=true;
+      const before=await page.evaluate(()=>tidebound.metrics().renderer.frames);await page.waitForTimeout(duration);const frames=await page.evaluate(()=>tidebound.metrics().renderer.frames)-before;
+      const profile=await sendCDP(cdp,'HeapProfiler.stopSampling');sampling=false;
+      await sendCDP(cdp,'Tracing.end');started=false;await deadline(tracingDone,'Tracing.tracingComplete');
+      await writeFile(output+'/'+label+'-allocations.json',JSON.stringify(profile));const gc=trace.filter(e=>/MinorGC|MajorGC/.test(e.name));await writeFile(output+'/'+label+'-gc.json',JSON.stringify(gc));
+      return{label,duration,frames,gcEvents:gc.filter(e=>e.ph==='X'||e.ph==='B').length,allocations:summarizeAllocations(profile,allocationMap,frames)};
+    }finally{
+      try{if(sampling)await sendCDP(cdp,'HeapProfiler.stopSampling');if(started){await sendCDP(cdp,'Tracing.end');await deadline(tracingDone,'Tracing cleanup');}}
+      finally{cdp.off('Tracing.dataCollected',collect);cdp.off('Tracing.tracingComplete',complete);}
+    }
   }
   // Stationary sailing, fresh and restored context, full three-minute runs.
   await fixture(createState());await page.click('#depart');
@@ -148,17 +192,22 @@ await page.bringToFront();}
   // Warm the restart's shore camera and skinned island models before taking the baseline.
   await page.keyboard.press('Escape');await page.click('#restart-button');await page.click('#confirm-restart');await page.waitForTimeout(3000);await page.click('#depart');report.restartWarmup=true;
   const soak=Number(process.env.TIDEBOUND_SOAK_MS||180000);await soakCase('fresh stationary sailing',soak);
-  await page.evaluate(()=>{window.__testLoss=document.querySelector('#sea').getContext('webgl2').getExtension('WEBGL_lose_context');__testLoss.loseContext()});await page.waitForFunction(()=>tidebound.metrics().contextLost);await page.waitForTimeout(500);await page.evaluate(()=>__testLoss.restoreContext());await page.waitForFunction(()=>!tidebound.metrics().contextLost);await page.keyboard.press('Escape');await soakCase('restored stationary sailing',soak);
-  for(const window of report.performance.slice(0,2)){assert.ok(window.gcEvents>0,'GC tracing must contain actual collections');assert.ok(window.allocations.applicationBytes>0&&window.allocations.engineBytes>0,'allocation map must attribute both application and engine samples');}
-  report.allocationGate=assertAllocationWindows(report.performance[0],report.performance[1],report.hotContainerAudit);check('no recurring application hot-path containers; equal-window normalized GC rate stable');
+  report.allocationWindows=[await allocationWindow('allocation-fresh')];persist();
+  await page.evaluate(()=>{window.__testLoss=document.querySelector('#sea').getContext('webgl2').getExtension('WEBGL_lose_context');__testLoss.loseContext()});await page.waitForFunction(()=>tidebound.metrics().contextLost);await page.waitForTimeout(500);await page.evaluate(()=>__testLoss.restoreContext());await page.waitForFunction(()=>!tidebound.metrics().contextLost);await page.keyboard.press('Escape');await restartSailing();await page.waitForTimeout(3000);await soakCase('restored stationary sailing',soak);
+  report.allocationWindows.push(await allocationWindow('allocation-restored'));persist();
+  try{for(const w of report.allocationWindows){assert.ok(w.gcEvents>0,'GC tracing must contain actual collections');assert.ok(w.allocations.applicationBytes>0&&w.allocations.engineBytes>0,'allocation map must attribute both application and engine samples');}report.allocationGate=assertAllocationWindows(...report.allocationWindows,report.hotContainerAudit);}
+  catch(e){report.windowViolations.push('normalized GC/allocation: '+e.message);report.allocationGate={status:'FAIL',failure:e.message};}
+  persist();
   await page.setViewportSize({width:1920,height:1080});await soakCase('1920 stationary sailing',15000);await page.screenshot({path:output+'/performance-1920.png'});await page.setViewportSize({width:1280,height:720});
   const dive=createState();depart(dive);Object.assign(dive.boat,ISLANDS.find(i=>i.id==='coral').dock);dock(dive);startDive(dive,'coral-dive');await fixture(dive);await page.click('#continue-voyage');await soakCase('representative stationary dive',15000);
   const late=createState();late.parts=DIVE_SITES.map(s=>s.partId);late.lighthouseFixed=true;depart(late);await fixture(late);await page.click('#continue-voyage');await page.keyboard.press('Escape');await page.selectOption('#quality','high');await page.keyboard.press('Escape');await sampleHomecomingApproach('high-quality-homecoming-approach');await page.keyboard.press('e');await soakCase('high quality homecoming shadow and celebration',15000);await page.screenshot({path:output+'/high-celebration-1920.png'});
-  for(const perf of report.performance)perf.updateP95=assertBudgets({renderer:perf.after.renderer,cpu:perf.cpu,textureBytes:perf.after.renderer.textureBytesUpperBound,transferBytes:perf.transferBytes,sampleCounts:perf.sampleCounts,mode:perf.mode});check('all hardware-independent rendering, CPU and memory budgets pass; frame intervals reported only');
+  for(const perf of report.performance){try{perf.updateP95=assertBudgets({renderer:perf.after.renderer,cpu:perf.cpu,textureBytes:perf.after.renderer.textureBytesUpperBound,transferBytes:perf.transferBytes,sampleCounts:perf.sampleCounts,mode:perf.mode});}catch(e){report.windowViolations.push(perf.label+': '+e.message);}}if(!report.windowViolations.some(v=>/budget|draw|texture|CPU|update/i.test(v)))check('render/texture/update budgets pass');
   await newPageForPhase('post-soak-standard-dives',{native:true});await load();report.standardDives=[];
   for(const site of DIVE_SITES){const s=createState();s.parts=DIVE_SITES.filter(d=>d.id!==site.id).map(d=>d.partId);depart(s);Object.assign(s.boat,ISLANDS.find(i=>i.id===site.islandId).dock);dock(s);startDive(s,site.id);await fixture(s);await page.click('#continue-voyage');await page.keyboard.press('Escape');await page.selectOption('#quality','high');await page.keyboard.press('Escape');const sample=await representativeSample('post-soak-high-'+site.id,report.standardDives);assert.equal(sample.renderer.software,false);assert.equal(sample.renderer.quality,'high');assert.equal(sample.scoredState.mode,'diving');assert.equal(sample.scoredState.activeDive,site.id);}
   check('post-soak high-quality Coral, Reef and Ruin representative samples pass unchanged budgets');
+  assert.equal(report.windowViolations.length,0,JSON.stringify(report.windowViolations));
   }
   phase('corrupt-save-recovery');await page.evaluate(()=>{sessionStorage.setItem('tidebound.test.fixture','{broken');localStorage.setItem('stteak.tidebound.preferences.v1','null')});await page.reload({waitUntil:'domcontentloaded'});await page.waitForFunction(()=>window.tidebound);assert.equal((await snapshot()).mode,'harbor');assert.ok(await page.locator('#depart').isVisible());check('corrupt save/preferences recover to playable harbour');
+  report.servedRuntimeSha256After=await servedHash(page,base);assert.equal(report.servedRuntimeSha256After,report.servedRuntimeSha256Before,'served runtime changed');
   assert.deepEqual(report.errors,[]);assert.deepEqual(report.requests,[]);assert.deepEqual(report.networkFailures,[]);assert.equal(createHash('sha256').update(await readFile(root+'public/games/tidebound/game.js')).digest('hex'),report.runtimeSha256);check('zero console errors, uncaught exceptions, HTTP errors or failed requests');report.assertionsPassed=true;report.scope=scenario;console.log(JSON.stringify(report.performance,null,2));
-}catch(e){report.passed=false;report.failure=e.stack;report.failedAt=Date.now();persist();if(page){report.initializationFailure=await bounded(page.evaluate(()=>({url:location.href,dom:document.readyState,loading:document.querySelector('#loading')?.innerText,tideboundPresent:!!window.tidebound,metrics:window.tidebound?.metrics(),resources:performance.getEntriesByType('resource').map(r=>({url:r.name,start:r.startTime,duration:r.duration,transferSize:r.transferSize,responseEnd:r.responseEnd}))})),'failure diagnostics',5000).catch(()=>null);persist();report.snapshot=await bounded(page.evaluate(()=>window.tidebound?.snapshot()),'failure snapshot',5000).catch(()=>null);persist();await page.screenshot({path:output+'/failure.png',timeout:10000}).catch(()=>{});}throw e;}finally{report.runtimeSha256After=createHash('sha256').update(await readFile(root+'public/games/tidebound/game.js')).digest('hex');report.cleanupStartedAt=Date.now();report.passed=false;report.status='cleanup-incomplete';persist();try{await bounded(browser?.close(),'browser cleanup',30000);report.browserClosed=true;}finally{if(server&&server.exitCode===null&&server.signalCode===null){server.kill('SIGTERM');await bounded(new Promise(r=>server.once('exit',r)),'server cleanup',10000);}report.serverClosed=server?server.exitCode!==null||server.signalCode!==null:null;report.cleanupFinishedAt=Date.now();report.passed=report.assertionsPassed===true&&report.browserClosed===true&&(!server||report.serverClosed===true);report.status=report.passed?'passed':'failed';persist();console.log('browserClosed',report.browserClosed,'serverClosed',report.serverClosed);}}
+}catch(e){report.passed=false;report.failure=e.stack;report.failedAt=Date.now();persist();if(page){report.initializationFailure=await bounded(page.evaluate(()=>({url:location.href,dom:document.readyState,loading:document.querySelector('#loading')?.innerText,tideboundPresent:!!window.tidebound,metrics:window.tidebound?.metrics(),resources:performance.getEntriesByType('resource').map(r=>({url:r.name,start:r.startTime,duration:r.duration,transferSize:r.transferSize,responseEnd:r.responseEnd}))})),'failure diagnostics',5000).catch(()=>null);persist();report.snapshot=await bounded(page.evaluate(()=>window.tidebound?.snapshot()),'failure snapshot',5000).catch(()=>null);persist();await page.screenshot({path:output+'/failure.png',timeout:10000}).catch(()=>{});}throw e;}finally{if(page)report.servedRuntimeSha256After=await bounded(servedHash(page,base),'final served runtime hash',10000).catch(()=> 'MISSING');report.runtimeSha256After=createHash('sha256').update(await readFile(root+'public/games/tidebound/game.js')).digest('hex');report.cleanupStartedAt=Date.now();report.passed=false;report.status='cleanup-incomplete';persist();try{await bounded(closeBrowser(),'owned contexts cleanup and disconnect',30000);report.browserClosed=true;}finally{if(server&&server.exitCode===null&&server.signalCode===null){server.kill('SIGTERM');await bounded(new Promise(r=>server.once('exit',r)),'server cleanup',10000);}report.serverClosed=server?server.exitCode!==null||server.signalCode!==null:null;report.cleanupFinishedAt=Date.now();report.passed=report.assertionsPassed===true&&(report.windowViolations?.length??0)===0&&report.browserClosed===true&&(!server||report.serverClosed===true);report.status=report.passed?'passed':'failed';persist();console.log('browserClosed',report.browserClosed,'serverClosed',report.serverClosed);}}

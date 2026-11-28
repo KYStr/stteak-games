@@ -627,7 +627,24 @@ export function restore(raw) {
   if (raw === null || raw === undefined || raw === '') return fallback('新航程準備好了。選擇第一份委託，從潮音港開始。');
   let saved;
   try { saved = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return fallback('存檔格式損壞，已安全建立新航程。'); }
-  if (!saved || typeof saved !== 'object' || Array.isArray(saved) || saved.schemaVersion !== 1) return fallback('存檔版本不相容，已安全建立新航程。');
+  if (!saved || typeof saved !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(saved))) return fallback('存檔版本不相容，已安全建立新航程。');
+  const migrated = saved.schemaVersion === 0;
+  if (migrated) {
+    // Migrate permanent progress only; legacy positions and voyages are untrusted.
+    const base = createState(Number.isFinite(saved.seed) ? saved.seed : 1);
+    saved = {
+      ...base,
+      schemaVersion: 1,
+      discoveries: cleanIds(saved.discoveries, DISCOVERIES.map((item) => item.id)),
+      parts: cleanIds(saved.parts, DIVE_SITES.map((item) => item.partId)),
+      completed: cleanIds(saved.completed, CONTRACTS.map((item) => item.id)),
+      credits: saved.credits,
+      records: saved.records,
+      lighthouseFixed: saved.lighthouseFixed === true,
+      storyComplete: saved.storyComplete === true,
+    };
+  }
+  if (saved.schemaVersion !== 1) return fallback('存檔版本不相容，已安全建立新航程。');
   if (!Number.isFinite(saved.time) || !Number.isFinite(saved.seed) || saved.time < 0) return fallback('存檔時間或海流種子無效，已安全建立新航程。');
   const state = createState(saved.seed);
   state.time = saved.time;
@@ -701,5 +718,6 @@ export function restore(raw) {
     }
   }
   if(interrupted)return {state,message:`已安全回到${safeIsland.name}。無效船位已修復，貨物與主線進度保留。`};
+  if (migrated) return { state, message: '已完成舊版存檔遷移，永久進度已保留；船已安全回到潮音港。' };
   return { state, message: `已恢復${safeIsland.name}的靠港紀錄。潮汐、圖鑑、零件與獎勵保持不變；船已免費修復。` };
 }

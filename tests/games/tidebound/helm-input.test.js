@@ -8,7 +8,7 @@ import vm from 'node:vm';
 function harness(){
  const source=readFileSync(new URL('../../../games/tidebound/src/main.js',import.meta.url),'utf8');
  function section(start,end){assert.equal(source.split(start).length,2,`unique ${start}`);const i=source.indexOf(start),j=source.indexOf(end,i);assert.ok(j>i);return source.slice(i,j)}
- const state=section('const keys=new Set(),holds=new Map(),samples=[];','let markedObservation');
+ const state=section('const keys=new Set(),holds=new Map();','let markedObservation');
  const clear=section('function clearInput(){','function notify(');
  const binding=section("const helm=document.createElement('div');","document.querySelectorAll('[data-hold]')");
  const blur=section("window.addEventListener('blur',", "document.addEventListener('visibilitychange'");

@@ -8,7 +8,8 @@
     "assets": "node export-assets.mjs",
     "test": "node --test ../../tests/games/tidebound/*.test.js ../../tests/tidebound/*.test.mjs",
     "verify": "npm run build && npm run check",
-    "check": "npm test && node ../../tests/tidebound/acceptance.mjs"
+    "check": "npm test && node ../../tests/tidebound/acceptance.mjs",
+    "check:pc": "node ../../tests/tidebound/check-pc.mjs"
   },
   "dependencies": {
     "three": "0.180.0"

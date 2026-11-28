@@ -1,3 +1,4 @@
+import {backCheckpoint} from './lifecycle.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {driveDive} from './dive-pilot.mjs';
@@ -32,7 +33,7 @@ export async function runRegressions({page,base,output:out,report,check,setPhase
   await touch('touchStart',[[1,x,y],[2,x+80,y]]);await touch('touchMove',[[1,x,y],[2,x+100,y]]);await touch('touchMove',[[1,x,y],[2,x+140,y]]);
   assert.equal(await page.evaluate(()=>__touchIds.length),2);assert.equal(await page.evaluate(()=>__touchIds.every(id=>document.querySelector('#map-wrap').hasPointerCapture(id))),true);
   await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));assert.equal(await page.evaluate(()=>__touchIds.some(id=>document.querySelector('#map-wrap').hasPointerCapture(id))),false);const view=await chartView();await touch('touchMove',[[1,x+10,y],[2,x+160,y]]);assert.equal(await chartView(),view);await touch('touchEnd',[]);
-  await touch('touchStart',[[3,x,y],[4,x+60,y]]);await touch('touchMove',[[3,x,y],[4,x+70,y]]);assert.equal(await chartView(),view);await touch('touchMove',[[3,x,y],[4,x+120,y]]);assert.notEqual(await chartView(),view);await touch('touchEnd',[]);await cdp.detach();await page.keyboard.press('Escape');return {view};
+  await touch('touchStart',[[3,x,y],[4,x+60,y]]);await touch('touchMove',[[3,x,y],[4,x+70,y]]);assert.equal(await chartView(),view);await touch('touchMove',[[3,x,y],[4,x+120,y]]);await page.waitForFunction(v=>document.querySelector('#chart').getAttribute('viewBox')!==v,view);assert.notEqual(await chartView(),view);await touch('touchEnd',[]);await cdp.detach();await page.keyboard.press('Escape');return {view};
  });
  await test('running chart freezes boat time and oxygen then resumes with neutral input',async()=>{
   for(const diving of [false,true]){const s=createState();depart(s);if(diving){Object.assign(s.boat,ISLANDS.find(i=>i.id==='coral').dock);dock(s);startDive(s,'coral-dive');}await fixture(s);await page.click('#continue-voyage');await page.keyboard.down('w');await page.keyboard.press('m');await page.keyboard.up('w');await chartDrag();const before=await snap();await page.waitForTimeout(350);const after=await snap();assert.deepEqual(after.boat,before.boat);assert.equal(after.time,before.time);assert.equal(after.oxygen,before.oxygen);
@@ -92,7 +93,28 @@ export async function runRegressions({page,base,output:out,report,check,setPhase
   }}await page.setViewportSize({width:1280,height:720});return results;
  });
  await test('real Ruin entry grants two seconds to react at both overlapping phases',async()=>{
-  const results=[];for(const time of [0,4]){const s=createState();depart(s);s.parts=STORY_STAGES.slice(0,2).map(s=>s.partId);Object.assign(s.boat,ISLANDS.find(i=>i.id==='ruin').dock);dock(s);s.time=time;await fixture(s);assert.match(await page.locator('#panel').innerText(),/2 秒緩衝/);await page.click('#dive');await page.waitForFunction(t=>tidebound.snapshot().time>t+.1,time);const entered=await snap();assert.ok(entered.time-time<1,'entry observation must precede reaction grace expiry');assert.ok(entered.oxygen>44);assert.doesNotMatch(await page.locator('#toast').innerText(),/氧氣 -4/);await page.keyboard.down('d');await page.waitForTimeout(500);await page.keyboard.up('d');results.push({time,entered,afterMove:await snap()});}return results;
+  const results=[];for(const time of [0,4]){const s=createState();depart(s);s.parts=STORY_STAGES.slice(0,2).map(s=>s.partId);Object.assign(s.boat,ISLANDS.find(i=>i.id==='ruin').dock);dock(s);s.time=time;await fixture(s);assert.match(await page.locator('#panel').innerText(),/2 秒緩衝/);// Capture in the click dispatch turn, after the game's button handler.
+   // A later CDP wait/snapshot is diagnostic only: it cannot date entry.
+   await page.evaluate(()=>{
+    window.__ruinEntry=null;
+    const button=document.querySelector('#dive');let clickAt;
+    button.addEventListener('click',()=>{clickAt=performance.now();},{once:true,capture:true});
+    button.addEventListener('click',()=>{
+     const entered=tidebound.snapshot(),snapshotAt=performance.now();
+     window.__ruinEntry={entered,toast:document.querySelector('#toast').textContent,clickAt,snapshotAt,clickToSnapshotMs:snapshotAt-clickAt};
+    },{once:true});
+   });
+   const clickRequestedAt=Date.now();await page.click('#dive');
+   await page.waitForFunction(t=>tidebound.snapshot().time>t+.1,time);
+   const observation=await page.evaluate(()=>({entry:window.__ruinEntry,late:{entered:tidebound.snapshot(),toast:document.querySelector('#toast').textContent,snapshotAt:performance.now()}}));
+   const {entry,late}=observation,{entered,toast}=entry;
+   const data={time,...entry,late:{...late,clickToSnapshotMs:late.snapshotAt-entry.clickAt},clickRequestToReadbackMs:Date.now()-clickRequestedAt};
+   (report.ruinEntryObservations??=[]).push(data);check('Ruin entry observation recorded at phase '+time);
+   assert.equal(entered.mode,'diving');assert.ok(entered.time>=time);
+   assert.ok(entered.time-time<1,'entry observation must precede reaction grace expiry');
+   assert.ok(entered.guardianCooldown>1,'entry retains the two-second reaction grace');
+   assert.ok(entered.oxygen>44);assert.doesNotMatch(toast,/氧氣 -4/);
+   await page.keyboard.down('d');await page.waitForTimeout(500);await page.keyboard.up('d');results.push({...data,afterMove:await snap()});}return results;
  });
  const initial=createState();depart(initial);await fixture(initial);await page.click('#continue-voyage');
  await test('held Escape and M stay open and freeze simulation, audio and position',async()=>{
@@ -130,8 +152,9 @@ export async function runRegressions({page,base,output:out,report,check,setPhase
   let held=new Set();const until=Date.now()+180000;while(true){const s=await snap();if(!s.voyage.navigation)break;assert.ok(Date.now()<until,'restored guidance must be completable');const p=s.voyage.navigation.waypoints[s.voyage.navigation.index],angle=Math.atan2(p.x-s.boat.x,-(p.z-s.boat.z)),e=Math.atan2(Math.sin(angle-s.boat.heading),Math.cos(angle-s.boat.heading)),next=new Set([...(Math.abs(e)>.08?[e>0?'d':'a']:[]),Math.abs(e)>.8?'Space':'w']);for(const k of held)if(!next.has(k))await page.keyboard.up(k);for(const k of next)if(!held.has(k))await page.keyboard.down(k);held=next;await page.waitForTimeout(180);}for(const k of held)await page.keyboard.up(k);await page.keyboard.down('Space');await page.waitForTimeout(800);await page.keyboard.up('Space');assert.equal((await snap()).voyage.navigation,null);
  });
  await test('old save and invalid live position recover visibly',async()=>{
-  await fixture('{"schemaVersion":0,"time":50,"seed":1}');assert.equal((await snap()).mode,'harbor');assert.match(await page.locator('#panel').innerText(),/版本不相容/);
-  const s=createState();depart(s);s.parts=['prism'];s.boat.x=999;await fixture(s);assert.equal((await snap()).mode,'harbor');assert.deepEqual((await snap()).parts,['prism']);return {oldVersion:true,invalidPosition:true};
+  await fixture('{"schemaVersion":0,"time":50,"seed":1}');assert.equal((await snap()).mode,'harbor');assert.match(await page.locator('#panel').innerText(),/舊版存檔遷移.*永久進度已保留/);
+  await fixture('{"schemaVersion":99}');assert.equal((await snap()).mode,'harbor');assert.match(await page.locator('#panel').innerText(),/版本不相容/);
+  const s=createState();depart(s);s.parts=['prism'];s.boat.x=999;await fixture(s);assert.equal((await snap()).mode,'harbor');assert.deepEqual((await snap()).parts,['prism']);return {oldVersionMigrated:true,unsupportedVersion:true,invalidPosition:true};
  });
  await test('oxygen loss rescue preserves parts and can restart',async()=>{
   const s=createState();depart(s);Object.assign(s.boat,ISLANDS.find(i=>i.id==='coral').dock);dock(s);interact(s);startDive(s,'coral-dive');s.oxygen=.4;s.parts=['gear'];s.cargo=['tern','turtle','fan-coral','mangrove-root'];await fixture(s);await page.click('#continue-voyage');await page.waitForFunction(()=>tidebound.snapshot().mode==='island');const rescued=await snap();assert.equal(rescued.records.rescues,1);assert.equal(rescued.cargo.length,2);assert.deepEqual(rescued.parts,['gear']);await page.screenshot({path:out+'/oxygen-rescue.png'});await page.click('#dive');assert.equal((await snap()).mode,'diving');return {rescued,canRetry:true};
@@ -148,7 +171,7 @@ export async function runRegressions({page,base,output:out,report,check,setPhase
   await page.keyboard.press('Escape');await page.click('#save-voyage');await page.reload({waitUntil:'domcontentloaded'});await page.waitForFunction(()=>window.tidebound);await page.click('#continue-voyage');await page.keyboard.press('Escape');assert.equal(await page.locator('#music').inputValue(),'0');assert.equal(await page.locator('#reduced').isChecked(),true);assert.equal((await metrics()).renderer.motionScale,.18);return {pendingRAF:await page.evaluate(()=>__qa.raf.size),preferencesPersist:true};
  });
  await test('back navigation restores safely',async()=>{
-  await page.keyboard.press('Escape');await page.keyboard.down('w');await page.waitForTimeout(500);await page.keyboard.up('w');const before=await snap();await page.route(base+'qa-back.html',r=>r.fulfill({status:200,contentType:'text/html',body:'<!doctype html><link rel="icon" href="data:,"><title>Back-navigation fixture</title><p>Return to the voyage.</p>'}));await page.goto(base+'qa-back.html',{waitUntil:'domcontentloaded'});await page.goBack({waitUntil:'domcontentloaded'});await page.waitForFunction(()=>window.tidebound);const after=await snap();assert.ok(Math.abs(after.boat.x-before.boat.x)<2);assert.notEqual((await metrics()).phase,'running');return {pageshow:await page.evaluate(()=>__qa.pageShows),phase:(await metrics()).phase,position:after.boat};
+  await page.keyboard.press('Escape');return backCheckpoint({page,base});
  });
  await test('target viewports and map screenshots',async()=>{
   await fixture(createState());for(const [w,h]of [[1280,720],[1920,1080]]){await page.setViewportSize({width:w,height:h});await page.waitForTimeout(600);await page.screenshot({path:out+`/harbor-${w}.png`});await page.click('#map-button');await page.screenshot({path:out+`/map-${w}.png`});await page.keyboard.press('Escape');assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)}await page.setViewportSize({width:1280,height:720});return {viewports:['1280x720','1920x1080']};
