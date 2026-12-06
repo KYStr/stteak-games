@@ -966,13 +966,26 @@ export function canIntervene(simTime, installedAtSim, lastInterventionSim = -Inf
   return simTime - installedAtSim >= 2 && simTime - lastInterventionSim >= 2;
 }
 
+export function interactApproachDecision({
+  matched, anchorGap, targetGap, radius = 0.05, interactionRadius = 1.6,
+}) {
+  if (anchorGap > Math.max(radius, 0.06) || targetGap > interactionRadius) return "approach";
+  return matched ? "press" : "wait";
+}
+
+export function arrivalSupplyDue({ hp, medkit, itemsUsed, allowSupply }) {
+  return allowSupply === true && hp > 0 && hp < 50 && medkit > 0 && itemsUsed === 0;
+}
+
 export function interactionWaitDecision(
-  expected, d, referenceHp, { allowSupply = true, exposed, telegraph, coverAvailable, watchdogState } = {},
+  expected, d, referenceHp,
+  { allowSupply = true, exposed, telegraph, coverAvailable, watchdogState, startSimTime } = {},
 ) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (expected.includes(d.mode)) return d.mode;
   const drop = referenceHp - d.player?.hp;
-  if (drop >= 15 || (drop >= 10 && (exposed || telegraph) && (coverAvailable || watchdogState)))
+  if (d.challenge?.activeSeconds - startSimTime >= 3 || drop >= 15 ||
+      (drop >= 10 && (exposed || telegraph) && (coverAvailable || watchdogState)))
     return "watchdog";
   if (allowSupply && d.mode === "playing" && d.player?.hp < 35 && d.stats?.itemsUsed === 0)
     return "supply";

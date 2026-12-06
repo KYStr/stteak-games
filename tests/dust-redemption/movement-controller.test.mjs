@@ -85,6 +85,8 @@ import {
   canIntervene,
   canRetryInteraction,
   interactionWaitDecision,
+  interactApproachDecision,
+  arrivalSupplyDue,
   isTargetClosedError,
   gamePageCandidates,
   interactReconnectDecision,
@@ -2445,6 +2447,37 @@ test("page interventions require two simulation seconds of runtime and cooldown"
   assert.equal(canIntervene(12, 10, 10), true);
 });
 
+test("matching interaction prompts still require both approach and target range", () => {
+  const state = { matched: true, anchorGap: 0.06, targetGap: 1.6, radius: 0.05 };
+  assert.equal(interactApproachDecision({ ...state, anchorGap: 0.675 }), "approach");
+  assert.equal(interactApproachDecision({ ...state, targetGap: 1.639 }), "approach");
+  assert.equal(interactApproachDecision(state), "press");
+  assert.equal(interactApproachDecision({ ...state, matched: false }), "wait");
+});
+
+test("arrival supply is due once for a living player below 50 HP with a medkit", () => {
+  const state = { hp: 46, medkit: 1, itemsUsed: 0, allowSupply: true };
+  assert.equal(arrivalSupplyDue(state), true);
+  for (const override of [{ hp: 50 }, { hp: 0 }, { medkit: 0 }, { itemsUsed: 1 }, { allowSupply: false }]) {
+    assert.equal(arrivalSupplyDue({ ...state, ...override }), false);
+  }
+});
+
+test("interaction wait uses a three-second simulation deadline after the press", () => {
+  const config = { expected: ["field"], referenceHp: 46, startSimTime: 12 };
+  const frame = runInNewContext(`(${interactionWaitFrame})`);
+  for (const [mode, hp, activeSeconds, decision] of [
+    ["playing", 46, 14.99, false],
+    ["playing", 46, 15, "watchdog"],
+    ["field", 46, 15, "field"],
+    ["dead", 0, 15, "dead"],
+  ]) {
+    const d = { mode, player: { hp }, challenge: { activeSeconds } };
+    assert.equal(interactionWaitDecision(config.expected, d, config.referenceHp, config), decision);
+    assert.equal(frame(config, d), decision);
+  }
+});
+
 test("interaction waits match the panel, detect damage and death, or keep waiting", () => {
   const config = { expected: ["field", "clue"], referenceHp: 80 };
   for (const [mode, hp, decision, itemsUsed = 0, referenceHp = 80] of [
@@ -3065,11 +3098,12 @@ function fakeInteractionPage({
       async down(key) { held.add(key); },
       async up(key) { held.delete(key); },
     },
-    async waitForTimeout() {
+    async waitForTimeout(ms) {
       const x = Number(held.has("KeyD")) - Number(held.has("KeyA"));
       const z = Number(held.has("KeyS")) - Number(held.has("KeyW"));
-      d.player.x += (x + z) * 0.15;
-      d.player.z += (z - x) * 0.15;
+      const step = Math.min(1, ms / 35) * 0.15;
+      d.player.x += (x + z) * step;
+      d.player.z += (z - x) * step;
       d.challenge.activeSeconds += 0.05;
     },
     async waitForFunction(fn, config) {
@@ -3113,7 +3147,7 @@ test("a mismatched clue prompt repositions before pressing E", async () => {
   assert.deepEqual(rows.filter((row) => row.event === "interactionPrompt").map((row) => [
     row.matched, row.interactionId,
   ]), [[false, "contract"], [true, "contract"]]);
-  assert.equal(rows[1].event, "walkStart");
+  assert.equal(rows.filter((row) => row.event !== "interactionApproach")[1].event, "walkStart");
 });
 
 test("interaction repositions to fresh anchors on prompt mismatch and retry", async () => {

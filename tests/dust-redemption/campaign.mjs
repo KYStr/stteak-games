@@ -118,7 +118,9 @@ export async function completeMail(
   const switchTarget = { x: 6, z: 5 };
   const switchApproach = { x: 7.1, z: 5.4 };
   const switchMode = await walkAndInteract(switchTarget, "mail-switch-or-communication",
-    ["parley", "field"], [...switchPrompt, ...communicationPrompts], { target: switchApproach, radius: 0.05, walkRadius: 1.6 });
+    ["parley", "field"], [...switchPrompt, ...communicationPrompts], {
+      target: switchApproach, interactionTarget: switchTarget, radius: 0.05, walkRadius: 1.6,
+    });
   if (switchMode === "parley") {
     if (!combat && handoff === "mutual-aid") await action(p, "mission-relay");
     await action(p, "mission-close");

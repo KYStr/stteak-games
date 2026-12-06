@@ -15,6 +15,8 @@ import {
   coverRouteDecision,
   preferCoverRoute,
   arrivalInteractDecision,
+  interactApproachDecision,
+  arrivalSupplyDue,
   cluePromptWaitDecision,
   interactionRetreatDecision,
   supplyThresholdMet,
@@ -521,13 +523,14 @@ export function interactionMode(expected, d = dustDiagnostics()) {
 
 // Keep this in sync with interactionWaitDecision for Playwright serialization.
 export function interactionWaitFrame(
-  { expected, referenceHp, allowSupply = true, watchdogState = false, exposed, telegraph, coverAvailable },
+  { expected, referenceHp, allowSupply = true, watchdogState = false, exposed, telegraph, coverAvailable, startSimTime },
   d = dustDiagnostics(),
 ) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (expected.includes(d.mode)) return d.mode;
   const drop = referenceHp - d.player?.hp;
-  if (drop >= 15 || (drop >= 10 && (exposed || telegraph) && (coverAvailable || watchdogState))) {
+  if (d.challenge?.activeSeconds - startSimTime >= 3 || drop >= 15 ||
+      (drop >= 10 && (exposed || telegraph) && (coverAvailable || watchdogState))) {
     if (!watchdogState) return "watchdog";
     const { x, z, hp } = d.player;
     return { reason: "watchdog", state: {
@@ -1012,13 +1015,16 @@ export async function interact(p, expected, options = {}) {
   const trace = (event, state, details = {}) => {
     traces.poll.append(traces.nextId, [{ ...state, event, ...details }]);
   };
-  const { target, resolveTarget, radius = 0.05, interactionId, expectInteraction } = options;
+  const {
+    target, resolveTarget, radius = 0.05, interactionId, expectInteraction, interactionTarget,
+    interactionRadius = expectInteraction?.interactionRadius ?? 1.6,
+  } = options;
   let { promptTitle } = options;
   const approach = (point) => walk(p, point, {
-    radius,
-    expectInteraction: expectInteraction ?? {
-      id: interactionId, modes, promptTitles: promptTitle == null ? [] : [promptTitle],
-      autoFire: false,
+    radius: Math.min(Math.max(radius, 0.06), interactionRadius),
+    expectInteraction: {
+      id: interactionId ?? expectInteraction?.id, modes,
+      promptTitles: [], interactionRadius, autoFire: false, requireAnchor: true,
     },
   });
   const read = (blur = false, page = p) =>
@@ -1075,11 +1081,20 @@ export async function interact(p, expected, options = {}) {
     }
     checkAlive(state);
     if (modes.includes(state.mode)) return state.mode;
-    if (!anchor && resolveTarget && state.matched) anchor = await resolveTarget();
-    if (promptTitle !== undefined) trace("interactionPrompt", state, { attempt });
-    if (!state.matched && (resolveTarget || (target &&
-        Math.hypot(state.pos.x - anchor.x, state.pos.z - anchor.z) > Math.max(radius, 0.06)))) {
-      if (resolveTarget) anchor = await resolveTarget();
+    if (resolveTarget && (attempt > 1 || !anchor || !state.matched)) anchor = await resolveTarget();
+    const decideApproach = (phase) => {
+      const gap = (point) => point && (state.pos
+        ? Math.hypot(state.pos.x - point.x, state.pos.z - point.z) : Infinity);
+      const gaps = { anchorGap: gap(anchor), targetGap: gap(interactionTarget ?? anchor) };
+      const decision = interactApproachDecision({ ...gaps, matched: state.matched, radius, interactionRadius });
+      if (anchor || interactionTarget) {
+        trace("interactionApproach", state, { attempt, phase, decision, ...gaps, radius, interactionRadius });
+      }
+      return decision;
+    };
+    const approachDecision = decideApproach("arrival");
+    if (options.promptTitle !== undefined) trace("interactionPrompt", state, { attempt });
+    if (anchor && (approachDecision === "approach" || (!state.matched && resolveTarget))) {
       await approach(anchor);
       state = await read(true);
       checkAlive(state);
@@ -1112,29 +1127,31 @@ export async function interact(p, expected, options = {}) {
       if (reason === "matched") trace("interactionPrompt", state, { attempt });
     }
     const promptAborted = waitingForPrompt && reason === "watchdog";
-    if (!waitingForPrompt || reason === "matched") {
+    const promptReady = !waitingForPrompt || reason === "matched";
+    if (promptReady && arrivalSupplyDue({ hp: state.hp, ...state.supplies, allowSupply })) {
+      allowSupply = false;
+      await pressSupply(p);
+    }
+    if (promptReady) {
+      if (anchor || interactionTarget || promptTitle !== undefined || !allowSupply) state = await read(true);
+      checkAlive(state);
+      if (modes.includes(state.mode)) return state.mode;
+      reason = decideApproach("before-press");
+    }
+    if (reason === "press") {
       referenceHp = state.hp;
+      const startSimTime = state.simTime;
       try {
         requireOpenPage();
         await p.keyboard.press("KeyE");
       } catch (error) {
         const result = await recover(error, state, "press");
         if (result.decision === "arrived") return result.after.mode;
-        state = result.state;
-        if (!state.matched) {
-          attempt--;
-          continue;
-        }
-        referenceHp = state.hp;
-        try {
-          requireOpenPage();
-          await p.keyboard.press("KeyE");
-        } catch (retryError) {
-          await recover(retryError, state, "retry-press");
-        }
+        attempt--;
+        continue;
       }
       const waitForMode = () => waitForInteraction(p, {
-        expected: modes, referenceHp, allowSupply, ...evidence, coverAvailable: Boolean(verifiedCover),
+        expected: modes, referenceHp, startSimTime, allowSupply, ...evidence, coverAvailable: Boolean(verifiedCover),
         ...(verifiedCover && { watchdogState: true }),
       });
       let result = await waitForMode();
@@ -1203,8 +1220,6 @@ export async function interact(p, expected, options = {}) {
         `Expected interaction prompt ${JSON.stringify(promptTitle)}, got ${JSON.stringify(state.prompt)}`);
       assertExpected(state.mode);
     }
-    if (resolveTarget) anchor = await resolveTarget();
-    if (target || resolveTarget) await approach(anchor);
   }
 }
 export function fieldStepReadyFrame(step) {
@@ -3637,6 +3652,7 @@ async function walkRoute(
       });
   }
   for (const waypoint of route) {
+    const preciseArrival = expectInteraction?.requireAnchor && waypoint === route.at(-1);
     let tries = 0;
     const clock = new ProgressClock({
       label: "keyboard movement",
@@ -3679,7 +3695,7 @@ async function walkRoute(
       const dx = waypoint.x - d.player.x,
         dz = waypoint.z - d.player.z,
         gap = Math.hypot(dx, dz);
-      if (gap < 0.26 || (tries > 12 && gap < 0.6)) break;
+      if (preciseArrival ? gap <= radius : gap < 0.26 || (tries > 12 && gap < 0.6)) break;
       tries++;
       clock.observe(d);
       const a = Math.PI / 4 + (d.camera * Math.PI) / 2,
@@ -3696,7 +3712,8 @@ async function walkRoute(
       for (const k of held) await p.keyboard.down(k);
       try {
         if (moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
-        await p.waitForTimeout(Math.max(35, Math.min(130, (gap / 5) * 1000)));
+        const minPulseMs = preciseArrival ? 1 : 35;
+        await p.waitForTimeout(Math.max(minPulseMs, Math.min(130, (gap / 5) * 1000)));
       } finally {
         for (const k of held) await p.keyboard.up(k);
       }
