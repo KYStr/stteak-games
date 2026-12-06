@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { movementFieldsOf, walk } from "./driver.mjs";
 import {
+  overshootRecovery,
   pollAwarePressure,
   stickPressure,
   subdividePath,
@@ -51,6 +52,35 @@ test("poll-aware pressure brakes for slow feedback and preserves fast-poll press
       stickPressure(gap),
     );
   assert.equal(pollAwarePressure(10, true, 0.12), 0.4);
+});
+
+test("pressure is capped for a 1.95-second simulation cycle", () => {
+  const pressure = pollAwarePressure(0.703, false, 1.95);
+  assert.ok(pressure > 0 && pressure <= 0.0722);
+});
+
+test("capped pressure closes the gap without overshooting at 1.95 seconds per cycle", () => {
+  const simCycle = 1.95;
+  let gap = 3.75;
+  for (let cycle = 0; gap >= 0.06 && cycle < 20; cycle++) {
+    const travel = 5 * pollAwarePressure(gap, false, simCycle) * simCycle;
+    assert.ok(travel <= gap + Number.EPSILON);
+    const nextGap = gap - Math.min(gap, travel);
+    assert.ok(nextGap < gap);
+    gap = nextGap;
+  }
+  assert.ok(gap < 0.06);
+});
+
+test("gap growth inserts one neutral cycle and clears the comparison baseline", () => {
+  const gaps = [0.703, 1.531, 2.066, 2.066, 1.5];
+  let previousGap;
+  const neutral = gaps.map((gap) => {
+    const recover = overshootRecovery(previousGap, gap);
+    previousGap = recover ? undefined : gap;
+    return recover;
+  });
+  assert.deepEqual(neutral, [false, true, false, false, false]);
 });
 
 test("path subdivision limits each step and preserves exact endpoints", () => {

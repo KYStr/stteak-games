@@ -1,6 +1,7 @@
 import {
   ProgressClock,
   WaypointProgress,
+  overshootRecovery,
   pollAwarePressure,
   subdividePath,
   updatePollInterval,
@@ -299,6 +300,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     await p.mouse.down();
     let retry = false,
       pollInterval,
+      simCycleEMA,
       lastPollWall,
       lastPollSim,
       heldPressure = 0;
@@ -319,10 +321,15 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         pollInterval,
         (finished - (lastPollWall ?? started)) / 1000,
       );
+      const simGapBefore =
+        lastPollSim == null || sim == null ? null : sim - lastPollSim;
+      if (simGapBefore !== null)
+        simCycleEMA = updatePollInterval(simCycleEMA, simGapBefore);
       pollTrace.push({
         wallMs: finished - started,
-        simGapBefore:
-          lastPollSim == null || sim == null ? null : sim - lastPollSim,
+        simGapBefore,
+        simCycleEMA: simCycleEMA ?? null,
+        pollSeconds: null,
         gap: state.player
           ? Math.hypot(waypoint.x - state.player.x, waypoint.z - state.player.z)
           : null,
@@ -338,6 +345,8 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       let previous = path[0];
       waypoints: for (const waypoint of subdividePath(path)) {
         const progress = new WaypointProgress();
+        let previousGap,
+          recovering = false;
 
         const clock = new ProgressClock({
           label: "analog movement",
@@ -374,11 +383,15 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             suspended: waiting || resumed,
           });
           if (waiting) {
+            previousGap = undefined;
+            recovering = false;
             await center();
             await p.waitForTimeout(180);
             continue;
           }
-          if (stalled) {
+          // Give a neutralized stick one fresh steering update before acting
+          // on a stall. The progress clock still counts the neutral cycle.
+          if (stalled && !recovering) {
             if (replans >= 2) {
               await center();
               const full = await snapshot(p);
@@ -412,11 +425,23 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             retry = true;
             break waypoints;
           }
+          if (!resumed && overshootRecovery(previousGap, gap)) {
+            // Drop the comparison baseline so the next poll can steer from
+            // its fresh position. WaypointProgress keeps its net best gap.
+            previousGap = undefined;
+            recovering = true;
+            await center();
+            continue;
+          }
+          previousGap = gap;
+          recovering = false;
           const a = Math.PI / 4 + (d.camera * Math.PI) / 2;
+          const pollSeconds = simCycleEMA ?? pollInterval;
+          pollTrace.at(-1).pollSeconds = pollSeconds;
           const pressure = pollAwarePressure(
             gap,
             d.field.traversal?.type === "push",
-            pollInterval,
+            pollSeconds,
           );
           await p.mouse.move(
             cx + ((dx * Math.cos(a) - dz * Math.sin(a)) / gap) * r * pressure,

@@ -73,6 +73,10 @@ export function pollAwarePressure(gap, pushing, pollSeconds) {
   );
 }
 
+export function overshootRecovery(previousGap, gap) {
+  return previousGap !== undefined && gap > previousGap;
+}
+
 export function subdividePath(path, maxStep = 0.75) {
   const route = [];
   for (let i = 1; i < path.length; i++) {
