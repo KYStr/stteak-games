@@ -1,7 +1,8 @@
 import {
   ProgressClock,
   WaypointProgress,
-  stickPressure,
+  pollAwarePressure,
+  subdividePath,
 } from "./progress-clock.mjs";
 import assert from "node:assert/strict";
 import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
@@ -15,6 +16,66 @@ export const url =
     ? `${process.env.DUST_BASE_URL.replace(/\/+$/, "")}/`
     : `http://127.0.0.1:${port}/games/dust-redemption/`;
 export const snapshot = (p) => p.evaluate(() => dustDiagnostics());
+// Playwright runs this self-contained function with an undefined argument.
+// Passing diagnostics explicitly lets unit tests exercise the same projection.
+export function movementFieldsOf(d = dustDiagnostics()) {
+  const {
+    mode,
+    mission,
+    player,
+    camera,
+    challenge,
+    stats,
+    profile,
+    field,
+    nightFlow,
+  } = d;
+  const traversal = field?.traversal,
+    onward = field?.onward;
+  const pickMembers = (members) =>
+    members?.map(({ id, state, position }) => ({ id, state, position }));
+  return {
+    mode,
+    mission,
+    player: player
+      ? {
+          x: player.x,
+          z: player.z,
+          hp: player.hp,
+          handsOccupied: player.handsOccupied,
+        }
+      : null,
+    camera,
+    challenge: challenge ? { activeSeconds: challenge.activeSeconds } : null,
+    stats: { itemsUsed: stats.itemsUsed },
+    profile: profile
+      ? {
+          equipment: { item: profile.equipment?.item },
+          supplies: { medicine: profile.supplies?.medicine },
+        }
+      : null,
+    field: {
+      active: field?.active,
+      traversal: traversal
+        ? {
+            type: traversal.type,
+            index: traversal.index,
+            route: traversal.route,
+          }
+        : null,
+      onward: onward
+        ? { following: onward.following, members: pickMembers(onward.members) }
+        : null,
+      state: {
+        progress: { "night-escort": field?.state?.progress?.["night-escort"] },
+      },
+    },
+    nightFlow: nightFlow?.party
+      ? { party: { members: pickMembers(nightFlow.party.members) ?? [] } }
+      : null,
+  };
+}
+export const movementSnapshot = (p) => p.evaluate(movementFieldsOf);
 export function completedEscortWaypoint(d, target) {
   const traversal = d.field?.traversal;
   if (
@@ -227,10 +288,20 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       r = pad.width * 0.38;
     await p.mouse.move(cx, cy);
     await p.mouse.down();
-    let retry = false;
+    let retry = false,
+      lastPollSeconds = 0;
+    // The onward corner callback reads colliders, so onSample walks use full polls.
+    const sample = onSample ? snapshot : movementSnapshot;
+    const poll = async () => {
+      if (lastPollSeconds > 0.25) await p.mouse.move(cx, cy);
+      const started = Date.now();
+      const state = await sample(p);
+      lastPollSeconds = (Date.now() - started) / 1000;
+      return state;
+    };
     try {
       let previous = path[0];
-      waypoints: for (const waypoint of path.slice(1)) {
+      waypoints: for (const waypoint of subdividePath(path)) {
         const progress = new WaypointProgress();
 
         const clock = new ProgressClock({
@@ -240,7 +311,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             30,
         });
         for (;;) {
-          d = await snapshot(p);
+          d = await poll();
           if (completedEscortWaypoint(d, target)) {
             assert.equal(
               d.mode,
@@ -255,7 +326,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           if (resumed) {
             await p.mouse.move(cx, cy);
             await p.mouse.down();
-            d = await snapshot(p);
+            d = await poll();
           }
           if (needsSupply(d)) await p.keyboard.press("KeyF");
           const dx = waypoint.x - d.player.x,
@@ -273,10 +344,14 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             continue;
           }
           if (stalled) {
-            assert.ok(
-              replans < 2,
-              `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, waypoint, target, colliders: d.colliders })}`,
-            );
+            if (replans >= 2) {
+              await p.mouse.move(cx, cy);
+              const full = await snapshot(p);
+              assert.ok(
+                replans < 2,
+                `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, waypoint, target, colliders: full.colliders })}`,
+              );
+            }
             // Release and re-acquire the real stick, briefly retrace the last
             // certified segment, then plan again from current collision bounds.
             await p.mouse.move(cx, cy);
@@ -303,9 +378,10 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             break waypoints;
           }
           const a = Math.PI / 4 + (d.camera * Math.PI) / 2;
-          const pressure = stickPressure(
+          const pressure = pollAwarePressure(
             gap,
             d.field.traversal?.type === "push",
+            lastPollSeconds,
           );
           await p.mouse.move(
             cx + ((dx * Math.cos(a) - dz * Math.sin(a)) / gap) * r * pressure,

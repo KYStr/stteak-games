@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { stickPressure, WaypointProgress } from "./progress-clock.mjs";
+import { movementFieldsOf } from "./driver.mjs";
+import {
+  pollAwarePressure,
+  stickPressure,
+  subdividePath,
+  WaypointProgress,
+} from "./progress-clock.mjs";
 
 function approach(initialError, intervals, pressure) {
   let error = initialError;
@@ -31,6 +37,133 @@ test("proportional pressure converges with mixed feedback intervals and keeps th
   const errors = approach(1.6, [0.18, 0.3, 0.23, 0.26], stickPressure);
   assert.ok(Math.abs(errors.at(-1)) <= 0.06);
   assert.equal(stickPressure(1.6, true), 0.4);
+});
+
+test("poll-aware pressure brakes for slow feedback and preserves fast-poll pressure", () => {
+  const gap = 0.75;
+  const slow = pollAwarePressure(gap, false, 2.5);
+  assert.ok(slow <= gap / (5 * 2.5) + Number.EPSILON);
+  assert.ok(slow < stickPressure(gap, false));
+  for (const pollSeconds of [0, 0.12])
+    assert.equal(
+      pollAwarePressure(gap, false, pollSeconds),
+      stickPressure(gap),
+    );
+  assert.equal(pollAwarePressure(10, true, 0.12), 0.4);
+});
+
+test("path subdivision limits each step and preserves exact endpoints", () => {
+  const start = { x: 0, z: 0 },
+    end = { x: 7, z: 0 },
+    route = subdividePath([start, end]);
+  assert.equal(route.length, 10);
+  assert.deepEqual(route.at(-1), end);
+  let previous = start;
+  for (const waypoint of route) {
+    assert.ok(
+      Math.hypot(waypoint.x - previous.x, waypoint.z - previous.z) <= 0.75,
+    );
+    previous = waypoint;
+  }
+  const near = { x: 0.25, z: 0.25 };
+  assert.deepEqual(subdividePath([start, near]), [near]);
+});
+
+test("a 2.5-second feedback interval settles an analog route with bounded overshoot", () => {
+  const route = subdividePath([
+    { x: 0, z: 0 },
+    { x: 7, z: 0 },
+  ]);
+  const pollSeconds = 2.5,
+    stepLimit = 50;
+  function simulate(pressure) {
+    let x = 0,
+      index = 0,
+      steps = 0,
+      overshoot = 0;
+    while (index < route.length && steps < stepLimit) {
+      const error = route[index].x - x;
+      if (Math.abs(error) < 0.06) {
+        index++;
+        continue;
+      }
+      x += Math.sign(error) * pressure(Math.abs(error)) * 5 * pollSeconds;
+      overshoot = Math.max(overshoot, x - route[index].x);
+      steps++;
+    }
+    return {
+      index,
+      steps,
+      overshoot,
+      finalError: Math.abs(x - route.at(-1).x),
+    };
+  }
+  const braked = simulate((gap) => pollAwarePressure(gap, false, pollSeconds));
+  assert.equal(braked.index, route.length);
+  assert.ok(braked.steps < stepLimit);
+  assert.ok(braked.overshoot <= 1);
+  assert.ok(braked.finalError <= 0.06);
+  assert.ok(simulate(() => 1).overshoot > 1);
+});
+
+test("movement diagnostics retain only the fields used by analog polls", () => {
+  const member = { id: "a", state: "safe", position: [2, 3] };
+  const player = { x: 1, z: 2, hp: 40, handsOccupied: false };
+  const traversal = { type: "escort", index: 1, route: [[1, 2]] };
+  const onward = { following: true, members: [{ ...member, hp: 100 }] };
+  const progress = { "night-escort": ["group-checkpoints"] };
+  const diagnostics = {
+    mode: "playing",
+    mission: "night",
+    player: { ...player, firing: false },
+    camera: 1,
+    challenge: { activeSeconds: 4, score: 15 },
+    stats: { itemsUsed: 0, shots: 2 },
+    profile: {
+      equipment: { item: "medkit", weapon: "rifle" },
+      supplies: { medicine: 2, ammo: 10 },
+    },
+    field: {
+      active: "night-escort",
+      traversal: { ...traversal, paused: false },
+      onward: { ...onward, target: [4, 5] },
+      state: { progress: { ...progress, other: [] }, completed: [] },
+    },
+    nightFlow: { status: {}, party: { members: onward.members } },
+    colliders: [],
+    encounter: {},
+    tasks: [],
+  };
+  assert.deepEqual(movementFieldsOf(diagnostics), {
+    mode: "playing",
+    mission: "night",
+    player,
+    camera: 1,
+    challenge: { activeSeconds: 4 },
+    stats: { itemsUsed: 0 },
+    profile: { equipment: { item: "medkit" }, supplies: { medicine: 2 } },
+    field: {
+      active: "night-escort",
+      traversal,
+      onward: { following: true, members: [member] },
+      state: { progress },
+    },
+    nightFlow: { party: { members: [member] } },
+  });
+  const absent = movementFieldsOf({
+    ...diagnostics,
+    profile: null,
+    field: null,
+    nightFlow: { party: null },
+  });
+  assert.equal(absent.profile, null);
+  assert.equal(absent.nightFlow, null);
+  assert.deepEqual(absent.field, {
+    active: undefined,
+    traversal: null,
+    onward: null,
+    state: { progress: { "night-escort": undefined } },
+  });
 });
 
 test("stationary and circular-orbit gaps stall after two simulated seconds", () => {

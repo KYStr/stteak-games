@@ -62,6 +62,29 @@ export function stickPressure(gap, pushing = false) {
   return Math.min(pushing ? 0.4 : 1, gap / 1.6);
 }
 
+export function pollAwarePressure(gap, pushing, pollSeconds) {
+  return Math.min(
+    stickPressure(gap, pushing),
+    gap / (5 * Math.max(0.12, pollSeconds || 0)),
+  );
+}
+
+export function subdividePath(path, maxStep = 0.75) {
+  const route = [];
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1],
+      b = path[i],
+      n = Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / maxStep);
+    for (let j = 1; j < n; j++)
+      route.push({
+        x: a.x + ((b.x - a.x) * j) / n,
+        z: a.z + ((b.z - a.z) * j) / n,
+      });
+    if (n > 0) route.push({ x: b.x, z: b.z });
+  }
+  return route;
+}
+
 export class WaypointProgress {
   observe(gap, sim, { suspended = false } = {}) {
     if (this.bestGap === undefined || this.bestGap - gap >= 0.015) {
