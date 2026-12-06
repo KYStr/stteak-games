@@ -7,14 +7,16 @@ import {
   action,
   mode,
   interact,
+  interactionThreatEvidence,
   useSupplyIfNeeded,
+  coverHopIfExposed,
   waitForFieldStep,
   waitForProgress,
   releaseSteeringMouse,
   traversalPassed,
   NoReachableRouteError,
 } from "./driver.mjs";
-import { traversalCheckpointDecision } from "./progress-clock.mjs";
+import { exposedInteractSupplyDue, traversalCheckpointDecision } from "./progress-clock.mjs";
 export async function completeMail(
   p,
   {
@@ -267,11 +269,17 @@ async function go(p, position, r = 0.4) {
 }
 async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
   console.log("Work", id);
-  let d = await snapshot(p);
-  const task = d.field.tasks.find((t) => t.id === id);
+  const { field } = await snapshot(p);
+  const task = field.tasks.find((t) => t.id === id);
   await go(p, position || task.position, approachRadius);
-  await useSupplyIfNeeded(p);
-  await interact(p, "field");
+  const d = await snapshot(p);
+  const guardDue = exposedInteractSupplyDue({
+    hp: d.player.hp,
+    medkit: d.profile?.equipment?.item === "medkit",
+    ...interactionThreatEvidence(d.enemies),
+  });
+  await useSupplyIfNeeded(p, guardDue, d);
+  await interact(p, "field", { target: task.position, radius: approachRadius, interactionId: id });
   assert.equal((await snapshot(p)).field.active, id);
   await captureWork(p, id);
 }
@@ -350,6 +358,7 @@ export async function completeWater(p, route = "retain-bypass") {
   await choose(p, "bypass-downstream");
   await done(p, "water-bypass");
   await close(p);
+  await coverHopIfExposed(p);
   await open(p, "water-allocation");
   await adjust(p, "set-clinic", 2);
   await adjust(p, "set-homes", 2);

@@ -18,6 +18,7 @@ import {
   cluePromptWaitDecision,
   interactionRetreatDecision,
   supplyThresholdMet,
+  postFieldCoverDecision,
   coverWaypoints,
   nearbyCoverWaypoints,
   interactionCoverPoint,
@@ -267,6 +268,13 @@ function supplyAvailable(d) {
   return itemsUsed === 0 && (item !== "medkit" || medkit > 0);
 }
 
+export function interactionThreatEvidence(enemies = []) {
+  return {
+    exposed: enemies.some((enemy) => enemy.hp > 0 && enemy.shotLineClear === true),
+    telegraph: enemies.some((enemy) => enemy.hp > 0 && enemy.windup > 0),
+  };
+}
+
 function supplyTraceFields(d) {
   return {
     itemsUsed: d.stats?.itemsUsed ?? null,
@@ -382,6 +390,7 @@ export async function useSupplyIfNeeded(p, guardZone = false, known, movingFirst
     simTime: d.challenge?.activeSeconds,
     hp,
     pos: d.player && { x: d.player.x, z: d.player.z },
+    ...(d.enemies && interactionThreatEvidence(d.enemies)),
     due, available, statsItemsUsed: d.stats?.itemsUsed ?? null, mode: d.mode ?? null,
     pressOutcome: press?.pressOutcome ?? (!due ? "not-due" : !available ? "unavailable" : "deferred-to-movement"),
     ...(press && { pressInitialMode: press.initialMode, pressFinalMode: press.state.mode,
@@ -397,6 +406,30 @@ export async function useSupplyIfNeeded(p, guardZone = false, known, movingFirst
   }]);
   return applied;
 }
+
+export async function coverHopIfExposed(p) {
+  p = currentPage(p);
+  const d = await snapshot(p);
+  const { player, enemies, colliders } = d;
+  const { hp, x, z } = player;
+  const pos = { x, z };
+  const evidence = interactionThreatEvidence(enemies);
+  const coverPoint = hp > 0
+    ? interactionCoverPoint(player, pos, enemies?.filter((enemy) => enemy.hp > 0), colliders, true)
+    : null;
+  const atCover = Boolean(coverPoint && Math.hypot(x - coverPoint.x, z - coverPoint.z) <= 0.06);
+  const available = supplyAvailable(d);
+  const decision = postFieldCoverDecision({ hp, ...evidence, coverPoint, atCover, supplyAvailable: available });
+  const traces = campaignTraces(p);
+  traces.poll.append(traces.nextId, [{
+    event: "coverHop", simTime: d.challenge?.activeSeconds, hp, pos,
+    ...evidence, coverPoint, atCover, supplyAvailable: available, decision,
+  }]);
+  if (decision === "cover") await walk(p, coverPoint, 0.06);
+  if (decision === "supply") await useSupplyIfNeeded(p, true, d);
+  return decision;
+}
+
 export function trailingFollowers(d, target) {
   return escortFollowers(d).some((follower) =>
     isTrailingFollower(follower, d.player, target));
@@ -488,12 +521,13 @@ export function interactionMode(expected, d = dustDiagnostics()) {
 
 // Keep this in sync with interactionWaitDecision for Playwright serialization.
 export function interactionWaitFrame(
-  { expected, referenceHp, allowSupply = true, watchdogState = false }, d = dustDiagnostics(),
+  { expected, referenceHp, allowSupply = true, watchdogState = false, exposed, telegraph, coverAvailable },
+  d = dustDiagnostics(),
 ) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (expected.includes(d.mode)) return d.mode;
   const drop = referenceHp - d.player?.hp;
-  if (drop >= 15) {
+  if (drop >= 15 || (drop >= 10 && (exposed || telegraph) && (coverAvailable || watchdogState))) {
     if (!watchdogState) return "watchdog";
     const { x, z, hp } = d.player;
     return { reason: "watchdog", state: {
@@ -1028,6 +1062,7 @@ export async function interact(p, expected, options = {}) {
   let anchor = target;
   let coverAnchor;
   let verifiedCover = null;
+  let evidence = interactionThreatEvidence();
   for (let attempt = 1; ; attempt++) {
     let state;
     try {
@@ -1056,6 +1091,7 @@ export async function interact(p, expected, options = {}) {
       const d = await snapshot(p);
       checkAlive({ mode: d.mode, hp: d.player?.hp });
       if (modes.includes(d.mode)) return d.mode;
+      evidence = interactionThreatEvidence(d.enemies);
       verifiedCover = interactionCoverPoint(
         d.player, anchor, d.enemies?.filter((enemy) => enemy.hp > 0), d.colliders,
       );
@@ -1098,7 +1134,8 @@ export async function interact(p, expected, options = {}) {
         }
       }
       const waitForMode = () => waitForInteraction(p, {
-        expected: modes, referenceHp, allowSupply, ...(verifiedCover && { watchdogState: true }),
+        expected: modes, referenceHp, allowSupply, ...evidence, coverAvailable: Boolean(verifiedCover),
+        ...(verifiedCover && { watchdogState: true }),
       });
       let result = await waitForMode();
       reason = result.reason ?? result;
@@ -1123,7 +1160,7 @@ export async function interact(p, expected, options = {}) {
     if (reason === "watchdog") {
       const phase = promptAborted ? "prompt" : "mode";
       const drop = referenceHp - state.hp;
-      trace("interactionAbort", state, { drop, coverPoint: verifiedCover, retreatCount, phase });
+      trace("interactionAbort", state, { ...evidence, drop, coverPoint: verifiedCover, retreatCount, phase });
       if (verifiedCover && canRetryInteraction(attempt) && retreatCount < 3) {
         const retreat = await waitForInteraction(p, {
           expected: modes, coverPoint: verifiedCover, anchor, radius,
@@ -1132,13 +1169,13 @@ export async function interact(p, expected, options = {}) {
         if (retreat.reason === "returned") {
           retreatCount++;
           trace("interactionWatchdog", state, {
-            drop, coverPoint: verifiedCover, retreatCount, phase, retreatMode: "page",
+            ...evidence, drop, coverPoint: verifiedCover, retreatCount, phase, retreatMode: "page",
           });
           continue;
         }
         if (retreat.reason === "dead" || modes.includes(retreat.reason)) {
           trace("interactionWatchdog", state, {
-            drop, coverPoint: verifiedCover, retreatCount, phase, retreatMode: "page",
+            ...evidence, drop, coverPoint: verifiedCover, retreatCount, phase, retreatMode: "page",
           });
           checkAlive(retreat.state);
           return retreat.reason;
@@ -1147,7 +1184,7 @@ export async function interact(p, expected, options = {}) {
       const coverPoint = canRetryInteraction(attempt) && retreatCount < 2 ? verifiedCover : null;
       if (coverPoint) retreatCount++;
       trace("interactionWatchdog", state, {
-        drop, coverPoint, retreatCount,
+        ...evidence, drop, coverPoint, retreatCount,
         ...(coverPoint && { retreatMode: "walk" }),
         ...(promptAborted && { phase: "prompt" }),
       });

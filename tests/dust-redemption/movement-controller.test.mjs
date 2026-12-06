@@ -92,6 +92,8 @@ import {
   coverRouteDecision,
   preferCoverRoute,
   supplyThresholdMet,
+  exposedInteractSupplyDue,
+  postFieldCoverDecision,
   arrivalInteractDecision,
   cluePromptWaitDecision,
   overlayWaitDecision,
@@ -2469,6 +2471,44 @@ test("interaction waits match the panel, detect damage and death, or keep waitin
     });
     assert.equal(frame({ ...config, referenceHp }), decision);
   }
+});
+
+test("interaction waits trigger the watchdog after ten damage when threatened with cover available", () => {
+  const config = { expected: ["field"], referenceHp: 44 };
+  const d = { mode: "playing", player: { hp: 34, x: 1, z: 2 }, stats: { itemsUsed: 0 } };
+  const frame = runInNewContext(`(${interactionWaitFrame})`, { dustDiagnostics: () => d });
+  for (const [options, decision] of [
+    [{ exposed: true, coverAvailable: true }, "watchdog"],
+    [{ telegraph: true, watchdogState: true }, "watchdog"],
+    [{ exposed: true }, "supply"],
+    [{ coverAvailable: true }, "supply"],
+    [{ exposed: true, allowSupply: false }, "hp-drop"],
+  ]) {
+    assert.equal(interactionWaitDecision(config.expected, d, config.referenceHp, options), decision);
+    const result = frame({ ...config, ...options });
+    assert.equal(result.reason ?? result, decision);
+  }
+});
+
+test("exposed field interactions use the guard supply threshold", () => {
+  const state = { hp: 37, medkit: true, exposed: true, telegraph: false };
+  assert.equal(exposedInteractSupplyDue(state), true);
+  assert.equal(exposedInteractSupplyDue({ ...state, exposed: false }), false);
+  assert.equal(exposedInteractSupplyDue({ ...state, hp: 50 }), false);
+  assert.equal(exposedInteractSupplyDue({ ...state, exposed: false, telegraph: true }), true);
+  assert.equal(exposedInteractSupplyDue({ ...state, hp: 0 }), false);
+});
+
+test("post-field decisions prioritize reachable cover and fall back to supply", () => {
+  const state = { hp: 37, exposed: true, coverPoint: { x: 1, z: 2 }, supplyAvailable: true };
+  assert.equal(postFieldCoverDecision(state), "cover");
+  assert.equal(postFieldCoverDecision({ ...state, exposed: false, telegraph: true }), "cover");
+  assert.equal(postFieldCoverDecision({ ...state, coverPoint: null }), "supply");
+  assert.equal(postFieldCoverDecision({ ...state, coverPoint: null, hp: 50 }), "continue");
+  assert.equal(postFieldCoverDecision({ ...state, coverPoint: null, supplyAvailable: false }), "continue");
+  assert.equal(postFieldCoverDecision({ ...state, exposed: false }), "continue");
+  assert.equal(postFieldCoverDecision({ ...state, atCover: true }), "continue");
+  assert.equal(postFieldCoverDecision({ ...state, hp: 0 }), "dead");
 });
 
 test("overlay waits require a visible enabled control and guard against damage and death", () => {

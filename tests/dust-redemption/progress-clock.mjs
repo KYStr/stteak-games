@@ -664,6 +664,17 @@ export function supplyThresholdMet(hp, medkit, guardZone = false) {
   return hp > 0 && hp < (medkit ? (guardZone ? 50 : 35) : 45);
 }
 
+export function exposedInteractSupplyDue({ hp, medkit, exposed, telegraph }) {
+  return Boolean((exposed || telegraph) && supplyThresholdMet(hp, medkit, true));
+}
+
+export function postFieldCoverDecision({ hp, exposed, telegraph, coverPoint, atCover, supplyAvailable }) {
+  if (hp <= 0) return "dead";
+  if ((exposed || telegraph) && coverPoint && !atCover) return "cover";
+  if (!coverPoint && hp < 50 && supplyAvailable) return "supply";
+  return "continue";
+}
+
 export function arrivalInteractDecision(expected, prompt, elapsed, mode = "playing") {
   if (!expected || elapsed >= 0.5 || mode !== "playing") return "fallback";
   return expected.promptTitles.includes(prompt.trim().replace(/^E\s+/, "")) ? "fire" : "wait";
@@ -955,12 +966,15 @@ export function canIntervene(simTime, installedAtSim, lastInterventionSim = -Inf
   return simTime - installedAtSim >= 2 && simTime - lastInterventionSim >= 2;
 }
 
-export function interactionWaitDecision(expected, d, referenceHp) {
+export function interactionWaitDecision(
+  expected, d, referenceHp, { allowSupply = true, exposed, telegraph, coverAvailable, watchdogState } = {},
+) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (expected.includes(d.mode)) return d.mode;
   const drop = referenceHp - d.player?.hp;
-  if (drop >= 15) return "watchdog";
-  if (d.mode === "playing" && d.player?.hp < 35 && d.stats?.itemsUsed === 0)
+  if (drop >= 15 || (drop >= 10 && (exposed || telegraph) && (coverAvailable || watchdogState)))
+    return "watchdog";
+  if (allowSupply && d.mode === "playing" && d.player?.hp < 35 && d.stats?.itemsUsed === 0)
     return "supply";
   return drop >= 10 ? "hp-drop" : false;
 }
