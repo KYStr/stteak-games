@@ -324,6 +324,7 @@ export function pageSteeringInstall({
       state.lastGap = gap;
       let pressure = 0;
       let stopReason;
+      let nearest;
       try {
         if (!state.paused && gap <= arrivalTol && player.hp > 0) {
           state.arrived = true;
@@ -343,6 +344,7 @@ export function pageSteeringInstall({
             Math.max(0.12, state.ema ?? 0.48),
             pushing || field?.traversal?.type === "push",
           );
+          nearest = decision.nearest;
           const dx = decision.lookahead.x - player.x;
           const dz = decision.lookahead.z - player.z;
           const length = Math.hypot(dx, dz);
@@ -360,7 +362,17 @@ export function pageSteeringInstall({
           }
         }
       } finally {
-        state.trace.push({ simTime, gap, pressure, hp: player.hp, mode });
+        state.trace.push({
+          simTime,
+          gap,
+          pressure,
+          hp: player.hp,
+          mode,
+          x: player.x,
+          z: player.z,
+          crossTrack: nearest?.distance,
+          remainingDistance: nearest?.remainingDistance,
+        });
         if (state.trace.length > 200) state.trace.shift();
       }
       if (stopReason) state.stop(stopReason);

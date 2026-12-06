@@ -31,6 +31,19 @@ export async function reserveEvidence(requested, reportName) {
   return mkdtemp(`${directory}-attempt-`);
 }
 
+export async function persistWalkTraces(evidence, error) {
+  const files = {};
+  for (const [key, file] of [
+    ["pollTrace", "poll-trace.json"],
+    ["pageTrace", "page-trace.json"],
+  ]) {
+    if (!Array.isArray(error[key])) continue;
+    await writeFile(resolve(evidence, file), JSON.stringify(error[key], null, 2));
+    files[key] = file;
+  }
+  return Object.keys(files).length ? files : undefined;
+}
+
 export function runnerSession() {
   const endpoint = process.env.DUST_CDP_URL;
   let server, serverDone, browser, context, page;

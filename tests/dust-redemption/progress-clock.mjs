@@ -208,8 +208,7 @@ export function lookaheadPoint(
   length,
   nearest = nearestPathPoint(path, pos),
 ) {
-  const turn = distanceToPathTurn(path, nearest);
-  let ahead = turn < length ? Math.min(length, turn + cornerMargin) : length;
+  let ahead = length;
   let from = nearest;
   for (let i = nearest.segment + 1; i < path.length; i++) {
     const to = path[i];
@@ -241,8 +240,11 @@ export function purePursuitPressure(
 
 export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
   const nearest = nearestPathPoint(path, pos);
-  const length = Math.max(0.75, Math.min(2, 2.5 * simCycleWorst));
-  const lookahead = lookaheadPoint(path, pos, length, nearest);
+  const length = 0.75;
+  const rejoining = nearest.distance > 0.5;
+  const lookahead = rejoining
+    ? { x: nearest.x, z: nearest.z }
+    : lookaheadPoint(path, pos, length, nearest);
   const end = path.at(-1);
   const distToArrival = Math.hypot(end.x - pos.x, end.z - pos.z);
   // Bound held travel on a leg leading into a turn to the steering point.
@@ -250,8 +252,10 @@ export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
   const turn = distanceToPathTurn(path, nearest);
   let pressure = purePursuitPressure(distToArrival, simCycleWorst, pushing);
   const correctingLateralError =
-    nearest.remainingDistance > 0 && nearest.distance > arrivalTolerance;
-  if (Number.isFinite(turn) || correctingLateralError) {
+    nearest.remainingDistance > 0 && nearest.distance > arrivalTolerance / 2;
+  if (rejoining) {
+    pressure = Math.min(pressure, nearest.distance / (5 * simCycleWorst));
+  } else if (Number.isFinite(turn) || correctingLateralError) {
     const steeringGap = Math.hypot(lookahead.x - pos.x, lookahead.z - pos.z);
     // Keep extra headroom while turning or correcting lateral error. Long
     // feedback cycles can extend an angled input past the outgoing leg.
@@ -270,7 +274,6 @@ export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
 // Keep the page decision self-contained so Playwright can serialize it.
 export function steeringDecision(path, pos, tickSimDelta, pushing = false) {
   const arrivalTolerance = 0.06;
-  const cornerMargin = 0.3;
 
   function nearestPathPoint(path, pos) {
     const start = path[0];
@@ -334,8 +337,7 @@ export function steeringDecision(path, pos, tickSimDelta, pushing = false) {
     length,
     nearest = nearestPathPoint(path, pos),
   ) {
-    const turn = distanceToPathTurn(path, nearest);
-    let ahead = turn < length ? Math.min(length, turn + cornerMargin) : length;
+    let ahead = length;
     let from = nearest;
     for (let i = nearest.segment + 1; i < path.length; i++) {
       const to = path[i];
@@ -355,14 +357,34 @@ export function steeringDecision(path, pos, tickSimDelta, pushing = false) {
   }
 
   const nearest = nearestPathPoint(path, pos);
-  const length = Math.max(0.75, Math.min(2, 2.5 * tickSimDelta));
-  const lookahead = lookaheadPoint(path, pos, length, nearest);
+  const length = 0.75;
+  const rejoining = nearest.distance > 0.5;
+  const lookahead = rejoining
+    ? { x: nearest.x, z: nearest.z }
+    : lookaheadPoint(path, pos, length, nearest);
   const end = path.at(-1);
   const distToArrival = Math.hypot(end.x - pos.x, end.z - pos.z);
   const cruisePressure = pushing ? 0.4 : 1;
-  const pressure = distToArrival > 1
+  const cycleTravel = 5 * tickSimDelta;
+  let pressure = distToArrival > 1
     ? cruisePressure
-    : Math.min(cruisePressure, distToArrival / (5 * tickSimDelta));
+    : Math.min(cruisePressure, distToArrival / cycleTravel);
+  if (rejoining) {
+    pressure = Math.min(pressure, nearest.distance / cycleTravel);
+  } else {
+    const turn = distanceToPathTurn(path, nearest);
+    if (
+      turn < length ||
+      (nearest.remainingDistance > 0 && nearest.distance > arrivalTolerance)
+    ) {
+      // Keep an angled input from carrying past the steering point.
+      const gap = Math.hypot(lookahead.x - pos.x, lookahead.z - pos.z);
+      pressure = Math.min(pressure, gap / cycleTravel);
+    } else {
+      // A cruise tick can reach the bend before the next steering update.
+      pressure = Math.min(pressure, turn / cycleTravel);
+    }
+  }
   return {
     nearest,
     lookahead,

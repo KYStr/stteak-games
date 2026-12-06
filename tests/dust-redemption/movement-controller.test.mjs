@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
+import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
   pageSteeringInstall,
@@ -230,7 +234,7 @@ test("pure pursuit completes a 26m turning route across a 4.83s cycle spike", ()
   assert.ok(samples.at(-1).distToArrival < 0.06);
 });
 
-test("lookahead shortens to 0.3m beyond a nearby turn", () => {
+test("lookahead advances 0.75m along the path through a nearby turn", () => {
   const path = [
     { x: 0, z: 0 },
     { x: 2, z: 0 },
@@ -238,9 +242,10 @@ test("lookahead shortens to 0.3m beyond a nearby turn", () => {
   ];
   const route = [path[0], ...subdividePath(path)];
   const pos = { x: 1.5, z: -0.25 };
-  const lookahead = lookaheadPoint(route, pos, 2);
-  assert.equal(lookahead.x, 2);
-  assert.ok(Math.abs(lookahead.z - 0.3) < 1e-12);
+  const lookahead = lookaheadPoint(route, pos, 0.75);
+  assert.deepEqual(lookahead, { x: 2, z: 0.25 });
+  for (const steer of [pursuitSteering, steeringDecision])
+    assert.deepEqual(steer(route, pos, 1.95).lookahead, lookahead);
   assert.equal(remainingPathDistance(route, pos), 2.5);
 });
 
@@ -578,16 +583,17 @@ function pageStep(player, decision, delta) {
   };
 }
 
-function simulatePageSteering(path, deltas) {
+function simulatePageSteering(path, deltas, start = path[0]) {
   const decide = runInNewContext(`(${steeringDecision.toString()})`);
   const route = [path[0], ...subdividePath(path)];
   const progress = new WaypointProgress();
   const samples = [];
   const fastTick = 0.05 * 9.6;
-  let player = path[0], sim = 0, ema;
+  let player = start, sim = 0, ema;
   for (let tick = 0; tick < 200; tick++) {
-    const decision = decide(route, player, Math.max(0.12, ema ?? 0.48));
-    samples.push({ player, gap: decision.distToArrival, sim });
+    const cycle = Math.max(0.12, ema ?? 0.48);
+    const decision = decide(route, player, cycle);
+    samples.push({ player, gap: decision.distToArrival, sim, decision, cycle });
     assert.equal(
       progress.observe(
         Math.max(decision.nearest.remainingDistance, decision.distToArrival),
@@ -640,6 +646,61 @@ test("page ticks steer a 26m L route through a simulation spike", () => {
   assert.ok(outsideCorner.length <= 1);
   assert.ok(outsideCorner.every(({ player }) => player.x - 13 <= 5 * 0.48));
   assertMonotonicApproach(samples);
+});
+
+test("page ticks stay within 0.5m of an L-shaped cover path through spikes", () => {
+  const path = [{ x: 0, z: 0 }, { x: 13, z: 0 }, { x: 13, z: 13 }];
+  const samples = simulatePageSteering(path, [0.48, 0.48, 1.5, 0.48, 0.72]);
+  for (const { decision } of samples)
+    assert.ok(
+      decision.nearest.distance <= 0.5,
+      `cross-track: ${decision.nearest.distance}`,
+    );
+  assert.ok(samples.at(-1).gap <= 0.06);
+});
+
+test("steering rejoins from 1.5m off path before advancing the target", () => {
+  const path = [{ x: 0, z: 0 }, { x: 8, z: 0 }, { x: 8, z: 8 }];
+  const start = { x: 2, z: -1.5 };
+  const samples = simulatePageSteering(path, [0.24, 0.24], start);
+  const rejoined = samples.findIndex(
+    ({ decision }) => decision.nearest.distance <= 0.5,
+  );
+  assert.ok(rejoined >= 2);
+  for (const { decision, cycle } of samples.slice(0, rejoined)) {
+    const { nearest, lookahead, pressure } = decision;
+    assert.equal(lookahead.x, nearest.x);
+    assert.equal(lookahead.z, nearest.z);
+    assert.ok(pressure <= nearest.distance / (5 * cycle));
+  }
+  for (const { decision } of samples)
+    assert.ok(decision.nearest.distance <= 1.5);
+  for (const { decision } of samples.slice(rejoined))
+    assert.ok(decision.nearest.distance <= 0.5);
+  assert.ok(samples.at(-1).gap <= 0.06);
+
+  const fallback = pursuitSteering(path, start, 1.95);
+  assert.deepEqual(fallback.lookahead, { x: 2, z: 0 });
+  assert.ok(fallback.pressure <= 1.5 / (5 * 1.95));
+});
+
+test("walk traces persist as JSON arrays of poll and page tick rows", async (t) => {
+  const evidence = await mkdtemp(join(tmpdir(), "dust-walk-traces-"));
+  t.after(() => rm(evidence, { recursive: true }));
+  const error = Object.assign(new Error("walk failed"), {
+    pollTrace: [{ simCycleWorst: 0.48, gap: 0.05 }],
+    pageTrace: [{ simTime: 2, gap: 0.05, hp: 0, mode: "dead", x: 9.95, z: 0 }],
+  });
+  const files = await persistWalkTraces(evidence, error);
+  assert.deepEqual(files, {
+    pollTrace: "poll-trace.json",
+    pageTrace: "page-trace.json",
+  });
+  for (const [key, file] of Object.entries(files))
+    assert.deepEqual(
+      JSON.parse(await readFile(join(evidence, file), "utf8")),
+      error[key],
+    );
 });
 
 test("page ticks brake an approach from 3.3m", () => {

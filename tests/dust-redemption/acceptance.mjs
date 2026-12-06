@@ -6,7 +6,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { writeFile, readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { reserveEvidence, runnerSession } from "./runner-session.mjs";
+import {
+  persistWalkTraces,
+  reserveEvidence,
+  runnerSession,
+} from "./runner-session.mjs";
 import { url, start, walk, snapshot, action, mode, click } from "./driver.mjs";
 import {
   completeMail,
@@ -586,6 +590,13 @@ try {
 } catch (error) {
   report.status = stopping ? "interrupted" : "failed";
   if (!stopping) report.failure = error.stack;
+  try {
+    report.walkTraces = await persistWalkTraces(evidence, error);
+  } catch (traceError) {
+    report.walkTraceWriteError = traceError.message;
+    report.pollTrace = error.pollTrace;
+    report.pageTrace = error.pageTrace;
+  }
   persist();
   console.error(error);
   process.exitCode = 1;
