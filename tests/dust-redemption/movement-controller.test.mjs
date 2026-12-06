@@ -35,6 +35,7 @@ import {
   pageSteeringSetPaused,
   pageSteeringSetEscort,
   pageSteeringStatus,
+  pageCaptureSurfaceStatus,
   pageSteeringStop,
   walk,
   releaseSteeringMouse,
@@ -51,6 +52,8 @@ import {
   pressureWatchdogDue,
   captureFailureDue,
   capturePrewarmDecision,
+  captureReadinessDecision,
+  keyboardKeysForVector,
   ackLatencyFailureDue,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -775,18 +778,61 @@ test("page supply requires low HP, an unused item, and an available compatible m
   ]) assert.equal(pageSupplyDue({ ...ready, ...overrides }), false);
 });
 
+const readyCaptureSurface = (pointerId = null, overrides = {}) => ({
+  mode: "playing", canvasVisible: true, padVisible: true, padHit: true,
+  element: "#move-pad", point: { x: 50, y: 50 }, pointerId, ...overrides,
+});
+
+function fakeFallbackKeyboard(move) {
+  const held = new Set();
+  return {
+    held,
+    keyboard: {
+      async down(key) { assert.match(key, /^Arrow/); held.add(key); },
+      async up(key) { assert.ok(held.delete(key)); },
+    },
+    async waitForTimeout(ms) {
+      const x = Number(held.has("ArrowRight")) - Number(held.has("ArrowLeft"));
+      const z = Number(held.has("ArrowDown")) - Number(held.has("ArrowUp"));
+      if (x || z) move((x + z) / Math.hypot(x, z) * Math.SQRT1_2 * 4 * ms / 1000);
+    },
+  };
+}
+
+test("keyboard directions rotate with the camera and quantize to eight directions", () => {
+  assert.deepEqual(keyboardKeysForVector(0, 0, 0), []);
+  assert.deepEqual(keyboardKeysForVector(1, 0, 0), ["ArrowRight", "ArrowDown"]);
+  assert.deepEqual(keyboardKeysForVector(1, 0, 1), ["ArrowLeft", "ArrowDown"]);
+  assert.deepEqual(keyboardKeysForVector(1, -1, 0), ["ArrowRight"]);
+  assert.deepEqual(keyboardKeysForVector(-1, -1, 0), ["ArrowUp"]);
+});
+
+test("capture readiness requires a playable mode and a visible, unobstructed pad", () => {
+  assert.equal(captureReadinessDecision(undefined), "status-timeout");
+  for (const [overrides, decision] of [
+    [{ mode: "parley" }, "mode"],
+    [{ canvasVisible: false }, "canvas-hidden"],
+    [{ padVisible: false }, "pad-hidden"],
+    [{ point: null }, "pad-hidden"],
+    [{ padHit: false }, "pad-obstructed"],
+    [{}, "ready"],
+    [{ mode: "town-walk" }, "ready"],
+  ]) assert.equal(captureReadinessDecision(readyCaptureSurface(null, overrides)), decision);
+});
+
 for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
   const stalledPoll = scenario !== "pressure";
   const lateAck = scenario === "late-ack";
   const deadline = lateAck ? 2 : 1.5;
   const stopReason = lateAck ? "fallback" : "watchdog";
   test(
-    lateAck ? "a late acknowledgement falls back over CDP with a stalled movement poll" : stalledPoll
-      ? "the page watchdog completes the walk over CDP with a stalled poll"
-      : "the pressure watchdog releases page steering and completes the walk over CDP",
+    lateAck ? "a late acknowledgement falls back to keyboard with a stalled movement poll" : stalledPoll
+      ? "the page watchdog completes the walk with the keyboard with a stalled poll"
+      : "the pressure watchdog releases page steering and completes the walk with the keyboard",
     async () => {
-      let sim = 0, x = 0, pointerX = 50, polls = 0, fallback = false;
+      let sim = 0, x = 0, polls = 0, fallback = false;
       const input = [];
+      const keys = fakeFallbackKeyboard((dx) => { x += dx; });
       let resolveInstall;
       const install = new Promise((resolve) => { resolveInstall = resolve; });
       const page = {
@@ -795,12 +841,12 @@ for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
           boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
         }),
         mouse: {
-          move: async (nextX) => { pointerX = nextX; },
-          down: async () => { input.push("down"); },
-          up: async () => { input.push("up"); },
+          move: async () => assert.fail("fallback moved the mouse"),
+          down: async () => assert.fail("fallback pressed the mouse"),
         },
+        keyboard: keys.keyboard,
         waitForFunction: async () => ({ dispose: async () => {} }),
-        waitForTimeout: async () => {},
+        waitForTimeout: keys.waitForTimeout,
         evaluate: async (read, payload) => {
           if (read === pageSteeringInstall) return install;
           if (read === pageSteeringStatus)
@@ -819,13 +865,7 @@ for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
               sim = deadline;
               return new Promise(() => {});
             }
-            if (fallback) {
-              const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
-              sim += 0.7;
-              x += pressure * 4 * 0.7;
-            } else {
-              sim += 0.75;
-            }
+            sim += fallback ? 0.15 : 0.75;
           }
           const state = {
             mode: "playing",
@@ -841,7 +881,8 @@ for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
       };
       await walk(page, { x: 0.75, z: 0 }, 0);
       assert.ok(Math.abs(x - 0.75) < 0.06);
-      assert.deepEqual(input, [stopReason, "down", "up"]);
+      assert.deepEqual(input, [stopReason]);
+      assert.equal(keys.held.size, 0);
       const traces = {};
       attachCampaignWalkTraces(page, traces);
       const watchdogs = traces.campaignPageTrace.filter((row) => row.event === "pressureWatchdog");
@@ -859,71 +900,89 @@ for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
   );
 }
 
-test("a failed capture retries and falls back while a monitor poll is pending", async () => {
-  let sim = 0, x = 0, pointerX = 50, fallback = false;
-  let resolveInstall, resolvePoll;
-  const pendingInstall = new Promise((resolve) => { resolveInstall = resolve; });
-  const pendingPoll = new Promise((resolve) => { resolvePoll = resolve; });
-  const commands = [];
-  const input = [];
-  const failedAck = { active: true, captured: false, simTime: 0, hp: 100, pos: { x: 0, z: 0 } };
-  const page = {
-    locator: () => ({
-      evaluate: async () => true,
-      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
-    }),
-    mouse: {
-      move: async (nextX) => { pointerX = nextX; },
-      down: async () => { input.push("down"); },
-      up: async () => { input.push("up"); },
-    },
-    waitForTimeout: async () => {},
-    evaluate: async (read, payload) => {
-      if (read === pageSteeringInstall) {
-        commands.push(payload.reinstall);
-        return payload.reinstall ? failedAck : pendingInstall;
-      }
-      if (read === pageSteeringStatus)
-        return { pointerId: null, pressuredTicks: 1, watchdogDue: true };
-      if (read === pageSteeringStop) {
-        assert.equal(payload, "fallback");
-        fallback = true;
-        resolvePoll();
-        return { trace: [] };
-      }
-      if (read === movementFieldsOf) {
-        if (!fallback) {
-          resolveInstall(failedAck);
-          return pendingPoll;
+for (const outcome of ["capture", "fallback"]) {
+  test(`monitor retries a missing pointer across cycles until ${outcome}`, async () => {
+    const target = { x: 0.75, z: 0 };
+    let x = 0, sim = 0, waits = 0, installed = false, pointerId = null;
+    const commands = [], presses = [];
+    const keys = fakeFallbackKeyboard((dx) => { x += dx; });
+    const page = {
+      locator: () => ({ evaluate: async () => true }),
+      context: () => ({
+        newCDPSession: async () => ({
+          async send(method, event) {
+            assert.equal(method, "Input.dispatchMouseEvent");
+            if (event.type === "mousePressed") {
+              presses.push(waits);
+              if (outcome === "capture" && waits === 2) pointerId = 7;
+            }
+            if (event.type === "mouseReleased") pointerId = null;
+          },
+        }),
+      }),
+      mouse: { move: async () => assert.fail("unexpected mouse steering") },
+      keyboard: keys.keyboard,
+      waitForTimeout: keys.waitForTimeout,
+      async waitForFunction(predicate) {
+        assert.equal(predicate, pageSteeringMonitorReady);
+        waits++;
+        return { dispose: async () => {} };
+      },
+      async evaluate(read, arg) {
+        if (read === pageSteeringInstall) {
+          installed = true;
+          commands.push(arg.reinstall);
+          return { active: true, captured: false };
         }
-        sim += 0.7;
-        x += ((pointerX - 50) / (38 * Math.cos(Math.PI / 4))) * 4 * 0.7;
-        assert.ok(sim < 20);
-      }
-      const state = {
-        mode: "playing", player: { x, z: 0, hp: 100 },
-        challenge: { activeSeconds: sim }, field: {}, camera: 0, stats: { itemsUsed: 0 },
-        colliders: [],
-      };
-      return read === movementFieldsOf ? read(state) : state;
-    },
-  };
-
-  await walk(page, { x: 0.75, z: 0 }, 0);
-  assert.ok(Math.abs(x - 0.75) < 0.06);
-  assert.deepEqual(commands, [false, true]);
-  assert.deepEqual(input, ["down", "up", "down", "up"]);
-  const traces = {};
-  attachCampaignWalkTraces(page, traces);
-  assert.equal(traces.campaignPageTrace.filter((row) => row.event === "captureRetry").length, 1);
-  assert.equal(traces.campaignPageTrace.some((row) => row.event === "pressureWatchdogSuppressed"), false);
-});
+        if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(pointerId, {
+          padHit: outcome === "capture" ? waits > 0 : true,
+        });
+        if (read === pageSteeringStatus) return installed
+          ? { ticks: 0, pointerId }
+          : { stopReason: "missing" };
+        if (read === pageSteeringStop) return { trace: [] };
+        if (read === movementFieldsOf) {
+          if (pointerId !== null) x = target.x;
+          sim += 0.15;
+        }
+        const state = {
+          mode: "playing", player: { x, z: 0, hp: 100 }, camera: 0,
+          challenge: { activeSeconds: sim }, stats: { itemsUsed: 0 }, field: {}, colliders: [],
+        };
+        return read === movementFieldsOf ? read(state) : state;
+      },
+    };
+    await walk(page, target, 0);
+    assert.ok(Math.abs(x - target.x) <= 0.06);
+    assert.equal(keys.held.size, 0);
+    assert.deepEqual(commands, [false, true]);
+    const traces = {};
+    attachCampaignWalkTraces(page, traces);
+    const attempts = traces.campaignPageTrace.filter(({ event }) => event === "captureAttempt");
+    assert.ok(new Set(attempts.filter(({ phase }) => phase === "monitor")
+      .map(({ monitorCycle }) => monitorCycle)).size >= 2);
+    assert.ok(presses.length >= 2);
+    if (outcome === "capture") {
+      assert.equal(attempts[0].reason, "pad-obstructed");
+      const last = attempts.at(-1);
+      assert.deepEqual(
+        [last.mode, last.element, last.pointerId, last.inputMethod, last.canvasVisible, last.padVisible],
+        ["playing", "#move-pad", 7, "cdp", true, true],
+      );
+      await releaseSteeringMouse(page);
+    } else {
+      assert.ok(traces.campaignPageTrace.some(({ event, keys }) =>
+        event === "fallbackKeyState" && keys.length > 0));
+      assert.deepEqual(traces.campaignPageTrace.filter(({ event }) =>
+        event === "fallbackKeyState").at(-1).keys, []);
+    }
+  });
+}
 
 test("capture pre-warm distinguishes a captured pointer, a missing controller, and failure", () => {
   for (const pointerId of [0, 7]) assert.equal(capturePrewarmDecision({ pointerId }), "confirmed");
-  for (const status of [undefined, { ticks: 5, pointerId: null }])
-    assert.equal(capturePrewarmDecision(status), "fallback");
-  for (const status of [{ stopReason: "missing" }, {}, { pointerId: null, pressuredTicks: 1 }])
+  assert.equal(capturePrewarmDecision({ ticks: 5, pointerId: null }), "press");
+  for (const status of [undefined, { stopReason: "missing" }, {}, { pointerId: null, pressuredTicks: 1 }])
     assert.equal(capturePrewarmDecision(status), "install");
 });
 
@@ -943,6 +1002,7 @@ test("a walk pre-warms an existing controller before sending the page command", 
       up: async () => { pointerId = null; },
     },
     async evaluate(read, config) {
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(pointerId);
       if (read === pageSteeringStatus) return { ticks: 5, pointerId, pressuredTicks: 5 };
       if (read === pageSteeringInstall) {
         commands++;
@@ -966,7 +1026,7 @@ test("a walk pre-warms an existing controller before sending the page command", 
   attachCampaignWalkTraces(page, traces);
   assert.deepEqual(traces.campaignPageTrace.filter((row) => row.event === "capturePrewarm")
     .map(({ phase, decision, pointerId }) => [phase, decision, pointerId]),
-  [["initial", "fallback", null], ["retry", "confirmed", 9]]);
+  [["initial", "press", null], ["retry", "confirmed", 9]]);
   assert.equal(traces.campaignPageTrace.some((row) => row.event === "captureRetry"), false);
   await releaseSteeringMouse(page);
 });
@@ -978,88 +1038,8 @@ function declinedPageSteering(read) {
     return {};
 }
 
-for (const { initialCycle, noTrustedPointer } of [
-  { initialCycle: 0.7 },
-  { initialCycle: 4.833 },
-  { initialCycle: 0.7, noTrustedPointer: true },
-]) {
-  const name = noTrustedPointer
-    ? "analog driver falls back after three monitor polls without a trusted pointer"
-    : `analog driver settles with a ${initialCycle}s first deflected cycle`;
-  test(name, async (t) => {
-    let wall = 0,
-      x = 0,
-      pointerX = 50,
-      movementPolls = 0,
-      monitorPolls = 0,
-      monitoring = false;
-    t.mock.method(Date, "now", () => wall);
-    const activePolls = [];
-    const page = {
-      locator: () => ({
-        evaluate: async () => true,
-        boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
-      }),
-      mouse: {
-        move: async (nextX) => {
-          pointerX = nextX;
-        },
-        down: async () => {},
-        up: async () => {},
-      },
-      waitForFunction: async () => ({ dispose: async () => {} }),
-      waitForTimeout: async () => {},
-      evaluate: async (read, payload) => {
-        if (noTrustedPointer && read === pageSteeringInstall) {
-          monitoring = true;
-          return { active: true, armed: true };
-        }
-        if (monitoring && read === pageSteeringStatus)
-          return { ticks: 0, pressuredTicks: 0, pointerId: null };
-        if (monitoring && read === pageSteeringStop) {
-          assert.equal(payload, "fallback");
-          monitoring = false;
-          return { trace: [] };
-        }
-        const pageSteering = declinedPageSteering(read);
-        if (pageSteering) return pageSteering;
-        if (monitoring && read === movementFieldsOf) {
-          assert.ok(++monitorPolls <= 3);
-          wall += 400;
-        } else if (read === movementFieldsOf) {
-          assert.ok(++movementPolls <= 20);
-          const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
-          activePolls.push(pressure);
-          const cycle = movementPolls === 2 ? initialCycle : 0.7;
-          wall += cycle * 1000;
-          x += pressure * 4 * cycle;
-          assert.ok(x - 0.75 <= 0.375);
-        }
-        const state = {
-          mode: "playing",
-          player: { x, z: 0, hp: 100 },
-          challenge: { activeSeconds: wall / 1000 },
-          field: {},
-          stats: { itemsUsed: 0 },
-          camera: 0,
-          colliders: [],
-        };
-        return read === movementFieldsOf ? read(state) : state;
-      },
-    };
-    await walk(page, { x: 0.75, z: 0 }, 0);
-    assert.equal(monitorPolls, noTrustedPointer ? 3 : 0);
-    assert.equal(activePolls[0], 0);
-    assert.ok(activePolls.length > 2);
-    assert.ok(activePolls[1] > 0);
-    assert.ok(activePolls.slice(1).every((pressure) => pressure !== 0));
-    assert.ok(Math.abs(x - 0.75) < 0.06);
-    assert.equal(pointerX, 50);
-  });
-}
-
 for (const failure of ["budget error", "death assertion"]) {
-  test(`an analog movement ${failure} includes the last 200 polls`, async () => {
+  test(`a keyboard fallback ${failure} includes the last 200 polls`, async () => {
     let polls = 0;
     const page = {
       locator: () => ({
@@ -1386,6 +1366,7 @@ test("analog walks reuse captured steering and reinstall once after a page reset
     },
     evaluate: async (read, payload) => {
       pageActions.push(read);
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(captured ? 1 : null);
       if (read === pageSteeringInstall) {
         const fresh = !installed;
         if (fresh) events.push("install");
@@ -1397,7 +1378,7 @@ test("analog walks reuse captured steering and reinstall once after a page reset
         return { active: true, installed: fresh, captured, simTime: sim };
       }
       if (read === pageSteeringStatus)
-        return installed ? { ticks, pressuredTicks: ticks, pointerId: 1 } : { stopReason: "missing" };
+        return installed ? { ticks, pressuredTicks: ticks, pointerId: captured ? 1 : null } : { stopReason: "missing" };
       if (read === pageSteeringStop) {
         events.push("stop");
         return { arrived: true, trace: [] };
@@ -1505,9 +1486,11 @@ for (const arrival of ["none", "trace", "latch", "snapshot-latch"]) {
           up: async () => events.push("up"),
         },
         evaluate: async (read, reason) => {
-          if (read === pageSteeringInstall) return { active: true };
+          if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(events.includes("down") ? 1 : null);
+          if (read === pageSteeringInstall) return { active: true, captured: false };
           if (read === pageSteeringStatus)
             return {
+              pointerId: events.includes("down") ? 1 : null,
               arrived: arrival === "snapshot-latch" ? replanSnapshot : arrivedAlive,
               stopReason: arrival !== "snapshot-latch" || replanSnapshot ? "death" : null,
               arrivalLatch: arrival === "latch" || replanSnapshot
@@ -2150,7 +2133,7 @@ test("a pending telegraph replan yields to parley reached after the monitor samp
         state.player = { x: 9.948, z: 0, hp: 73 };
         state.walkArrivalLatch = latch;
         state.challenge.activeSeconds = latch.simTime;
-        return { ticks: 3, pressuredTicks: 1, telegraphCoverDue: true };
+        return { ticks: 3, pointerId: 1, pressuredTicks: 1, telegraphCoverDue: true };
       }
       return structuredClone(state);
     },
@@ -2183,14 +2166,14 @@ test("the monitor plans an exit when the player is inside the inflated stuck box
         if (backtrackRoute)
           return { arrived: true, arrivalLatch: { simTime: 8, hp: 100, gap: 0 } };
         if (replannedRoute) return {
-          stuckDue: true, stuckPoint,
+          pointerId: 1, stuckDue: true, stuckPoint,
           recoveryDue: {
             kind: "replan", stage: 0, reason: "no-displacement",
             displacement: 0, pos: stuckPoint, simTime: 7,
           },
         };
         player = { ...player, ...stuckPoint };
-        return { ticks: 100, pressuredTicks: 99, stuckDue: true, stuckPoint, stuckRecoveries: 1 };
+        return { ticks: 100, pointerId: 1, pressuredTicks: 99, stuckDue: true, stuckPoint, stuckRecoveries: 1 };
       }
       if (read === pageSteeringReplan) {
         if (!replannedRoute) {
@@ -2262,9 +2245,10 @@ test("the walk monitor replans on exposed damage while steering stays armed", as
       return { dispose: async () => {} };
     },
     evaluate: async (read, payload) => {
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(armed ? 1 : null);
       if (read === pageSteeringInstall) {
         installedRoutes.push(payload.route);
-        return { active: true };
+        return { active: true, captured: armed };
       }
       if (read === pageSteeringStartCoverPause) return false;
       if (read === pageSteeringReplan) {
@@ -2274,7 +2258,7 @@ test("the walk monitor replans on exposed damage while steering stays armed", as
         position = 10;
         return;
       }
-      if (read === pageSteeringStatus) return { ticks: 1, pointerId: 1 };
+      if (read === pageSteeringStatus) return { ticks: armed ? 1 : 0, pointerId: armed ? 1 : null };
       if (read === pageSteeringStop) {
         stopReasons.push(payload);
         return { trace: [] };

@@ -630,10 +630,33 @@ export function pageTraceStalled(previous, current) {
     current.ticks === previous.ticks && current.simTime - previous.simTime >= 2;
 }
 
+export function keyboardKeysForVector(dx, dz, camera) {
+  if (dx === 0 && dz === 0) return [];
+  const a = Math.PI / 4 + (camera * Math.PI) / 2;
+  const x = dx * Math.cos(a) - dz * Math.sin(a);
+  const z = dx * Math.sin(a) + dz * Math.cos(a);
+  const sector = Math.round(Math.atan2(z, x) / (Math.PI / 4));
+  const sx = Math.round(Math.cos((sector * Math.PI) / 4));
+  const sz = Math.round(Math.sin((sector * Math.PI) / 4));
+  return [
+    ...(sx ? [sx > 0 ? "ArrowRight" : "ArrowLeft"] : []),
+    ...(sz ? [sz > 0 ? "ArrowDown" : "ArrowUp"] : []),
+  ];
+}
+
+export function captureReadinessDecision(surface) {
+  if (!surface) return "status-timeout";
+  if (surface.mode !== "playing" && surface.mode !== "town-walk") return "mode";
+  if (!surface.canvasVisible) return "canvas-hidden";
+  if (!surface.padVisible || !surface.point) return "pad-hidden";
+  if (!surface.padHit) return "pad-obstructed";
+  return "ready";
+}
+
 export function capturePrewarmDecision(status) {
-  if (status?.pointerId != null) return "confirmed";
-  if (status && (status.stopReason === "missing" || !Number.isFinite(status.ticks))) return "install";
-  return "fallback";
+  if (!status || status.stopReason === "missing") return "install";
+  if (status.pointerId != null) return "confirmed";
+  return Number.isFinite(status.ticks) ? "press" : "install";
 }
 
 export function captureFailureDue(ackCaptured, pointerId) {
