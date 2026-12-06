@@ -3,7 +3,15 @@ import {
   ONWARD,
   onwardAnswer,
 } from "../../games/dust-redemption/onward-content.js";
-import { action, interact, mode, snapshot, walk, waitForProgress } from "./driver.mjs";
+import {
+  action,
+  interact,
+  mode,
+  snapshot,
+  walk,
+  waitForProgress,
+  releaseSteeringMouse,
+} from "./driver.mjs";
 async function closePanel(p) {
   const d = await snapshot(p);
   if (d.mode === "playing") return;
@@ -114,7 +122,7 @@ export async function completeOnward(
           );
           if (!nearCorner) return false;
           cornerPaused = true;
-          await p.mouse.up();
+          await releaseSteeringMouse(p);
           await p.keyboard.press("Escape");
           await mode(p, "paused");
           const stopped = (await snapshot(p)).field.onward.members;

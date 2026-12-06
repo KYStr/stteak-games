@@ -7,6 +7,7 @@ import { runInNewContext } from "node:vm";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
+  interact,
   interactionMode,
   interactionWaitFrame,
   traversalPassed,
@@ -24,6 +25,7 @@ import {
   pageSteeringStatus,
   pageSteeringStop,
   walk,
+  releaseSteeringMouse,
 } from "./driver.mjs";
 import {
   arrivalBeforeDeath,
@@ -880,9 +882,9 @@ test("page fallback requires three monitor cycles and less than 0.05m of movemen
   );
 });
 
-test("analog walk arms page steering before mouse down and stops it on arrival", async () => {
+test("analog walks reuse captured steering and reinstall once after a page reset", async () => {
   let player = { x: 0, z: 0, hp: 100 };
-  let sim = 0, ticks = 0, polls = 0, route;
+  let sim = 0, ticks = 0, polls = 0, route, installed = false, captured = false;
   const events = [];
   const page = {
     locator: () => ({
@@ -891,8 +893,8 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
     }),
     mouse: {
       move: async () => {},
-      down: async () => events.push("down"),
-      up: async () => events.push("up"),
+      down: async () => { captured = true; events.push("down"); },
+      up: async () => { captured = false; events.push("up"); },
     },
     waitForFunction: async (predicate, { interval }, options) => {
       assert.equal(predicate, pageSteeringMonitorReady);
@@ -902,10 +904,13 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
     },
     evaluate: async (read, payload) => {
       if (read === pageSteeringInstall) {
-        events.push("install");
+        const fresh = !installed;
+        if (fresh) events.push("install");
+        installed = true;
+        events.push("command");
         route = payload.route;
         assert.equal(payload.tickMs, 50);
-        return { active: true, armed: true };
+        return { active: true, installed: fresh, captured, simTime: sim };
       }
       if (read === pageSteeringStatus)
         return { ticks, pressuredTicks: ticks, pointerId: 1 };
@@ -914,8 +919,8 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
         return { arrived: true, trace: [] };
       }
       if (read === movementFieldsOf) {
-        assert.ok(++polls <= 8);
-        if (polls > 1) {
+        assert.ok(++polls <= 24);
+        if (polls % 2 === 0) {
           for (let i = 0; i < 20; i++) {
             const decision = steeringDecision(route, player, 0.48);
             if (decision.arrived) break;
@@ -940,7 +945,17 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
   await walk(page, { x: 10, z: 0 }, 0);
   assert.ok(Math.abs(10 - player.x) <= 0.06);
   assert.equal(polls, 2);
-  assert.deepEqual(events, ["install", "down", "stop", "up"]);
+  assert.deepEqual(events, ["install", "command", "down", "stop"]);
+  await walk(page, { x: 12, z: 0 }, 0);
+  assert.ok(Math.abs(12 - player.x) <= 0.06);
+  assert.deepEqual(route.at(-1), { x: 12, z: 0 });
+  assert.deepEqual(events.slice(4), ["command", "stop"]);
+
+  installed = captured = false;
+  await walk(page, { x: 14, z: 0 }, 0);
+  assert.ok(Math.abs(14 - player.x) <= 0.06);
+  assert.deepEqual(events.slice(6), ["install", "command", "up", "down", "stop"]);
+  await releaseSteeringMouse(page);
   const traces = {};
   attachCampaignWalkTraces(page, traces);
   const expected = {
@@ -953,6 +968,13 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
   };
   assert.deepEqual(traces.campaignPageTrace[0], expected);
   assert.deepEqual(traces.campaignPollTrace[0], expected);
+  assert.deepEqual(
+    traces.campaignPageTrace.filter((row) => row.event === "controllerInstall").map((row) => row.walkId),
+    [1, 3],
+  );
+  const commands = traces.campaignPageTrace.filter((row) => row.event === "walkCommand");
+  assert.deepEqual(commands.map((row) => row.target.x), [10, 12, 14]);
+  assert.ok(commands.every((row) => Number.isFinite(row.simTime)));
 });
 
 for (const arrivedAlive of [false, true]) {
@@ -1009,26 +1031,21 @@ for (const arrivedAlive of [false, true]) {
           return true;
         });
       }
-      assert.deepEqual(events, ["down", "terminal", "up"]);
+      assert.deepEqual(events, arrivedAlive ? ["down", "terminal"] : ["down", "terminal", "up"]);
     },
   );
 }
 
 test("serialized page controller steers the trusted pointer and guards escort recovery arrival", () => {
   const events = [];
-  let capture, tick, cleared = false;
+  const listeners = new Map();
+  let tick, intervalCount = 0, capturedId = null;
   const pad = {
-    addEventListener(type, listener, capturePhase) {
-      assert.equal(type, "pointerdown");
-      assert.equal(capturePhase, true);
-      capture = listener;
+    addEventListener(type, listener) {
+      assert.equal(listeners.has(type), false);
+      listeners.set(type, listener);
     },
-    removeEventListener(type, listener, capturePhase) {
-      assert.equal(type, "pointerdown");
-      assert.equal(listener, capture);
-      assert.equal(capturePhase, true);
-      capture = null;
-    },
+    hasPointerCapture: (id) => id === capturedId,
     getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 50 }),
     dispatchEvent: (event) => events.push(event),
   };
@@ -1049,18 +1066,14 @@ test("serialized page controller steers the trusted pointer and guards escort re
     },
     setInterval(callback, ms) {
       assert.equal(ms, 50);
+      intervalCount++;
       tick = callback;
-      return 42;
-    },
-    clearInterval(timer) {
-      assert.equal(timer, 42);
-      cleared = true;
     },
   };
   const evaluate = (fn, arg) =>
     runInNewContext(`(${fn.toString()})(arg)`, { ...globals, arg });
   const end = { x: 3.3, z: 0 };
-  const installed = evaluate(pageSteeringInstall, {
+  const config = {
     route: [state.player, end],
     target: end,
     arrivalTol: 0.06,
@@ -1072,15 +1085,17 @@ test("serialized page controller steers the trusted pointer and guards escort re
     escortFollowersSource: escortFollowers.toString(),
     escortTraceSource: escortTraceFields.toString(),
     tickMs: 50,
-  });
-  assert.equal(installed.armed, true);
+  };
+  const installed = evaluate(pageSteeringInstall, config);
+  assert.equal(installed.installed, true);
+  const capture = listeners.get("pointerdown");
   capture({ isTrusted: false, pointerId: 8, pointerType: "mouse" });
   tick();
   assert.equal(events.length, 0);
 
-  capture({ isTrusted: true, pointerId: 9, pointerType: "mouse" });
+  capturedId = 9;
   state.challenge.activeSeconds = 0.48;
-  tick();
+  capture({ isTrusted: true, pointerId: 9, pointerType: "mouse" });
   const move = events.at(-1);
   assert.equal(move.type, "pointermove");
   assert.equal(move.pointerId, 9);
@@ -1151,10 +1166,36 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(stopped.trace.at(-1).hp, 100);
   assert.equal(stopped.trace.at(-1).mode, "playing");
   assert.ok(stopped.trace.at(-1).gap <= 0.06);
-  assert.equal(events.at(-1).type, "pointerup");
+  assert.equal(events.at(-1).type, "pointermove");
   assert.equal(events.at(-1).pointerId, 9);
-  assert.equal(capture, null);
-  assert.equal(cleared, true);
+  assert.equal(events.at(-1).clientX, 60);
+  assert.equal(events.at(-1).clientY, 45);
+  const idleEvents = events.length;
+  tick();
+  assert.equal(events.length, idleEvents);
+
+  const next = { x: 3.25, z: 4 };
+  const second = evaluate(pageSteeringInstall, {
+    ...config, route: [state.player, next], target: next,
+  });
+  assert.equal(second.installed, false);
+  assert.equal(second.captured, true);
+  assert.equal(intervalCount, 1);
+  assert.equal(evaluate(pageSteeringStatus).pressuredTicks, 1);
+  assert.ok(events.at(-1).clientX < 60);
+  assert.ok(events.at(-1).clientY > 45);
+
+  evaluate(pageSteeringStop, "released");
+  capturedId = null;
+  listeners.get("lostpointercapture")({ pointerId: 9 });
+  assert.equal(evaluate(pageSteeringInstall, config).captured, false);
+  assert.equal(intervalCount, 1);
+
+  globals.window = {};
+  listeners.clear();
+  assert.equal(evaluate(pageSteeringInstall, config).installed, true);
+  assert.equal(evaluate(pageSteeringInstall, config).installed, false);
+  assert.equal(intervalCount, 2);
 });
 
 test("a 20 HP drop triggers a cover pause", () => {
@@ -1281,6 +1322,8 @@ test("the walk monitor replans on exposed damage while steering stays armed", as
   assert.deepEqual(installedRoutes.map((route) => route[0]), [
     { x: 0, z: 0 }, { x: 2, z: 0 },
   ]);
+  assert.equal(armed, true);
+  await releaseSteeringMouse(page);
   assert.equal(armed, false);
 });
 
@@ -1316,6 +1359,34 @@ test("interaction waits match the panel, detect damage and death, or keep waitin
       dustDiagnostics: () => d,
     });
     assert.equal(frame(config), decision);
+  }
+});
+
+test("interaction retry accepts either switch panel and stops immediately on death", async () => {
+  for (const [reasons, expectedPresses] of [[["hp-drop", "parley"], 2], [["dead"], 1]]) {
+    let presses = 0;
+    const d = { mode: "playing", player: { hp: 80 } };
+    const page = {
+      evaluate: async () => d,
+      keyboard: {
+        async press(key) {
+          assert.equal(key, "KeyE");
+          presses++;
+        },
+      },
+      async waitForFunction(predicate, config, options) {
+        assert.equal(predicate, interactionWaitFrame);
+        assert.deepEqual(config.expected, ["parley", "field"]);
+        assert.equal(options.timeout, 15000);
+        const reason = reasons.shift();
+        if (reason === "hp-drop") d.player.hp -= 10;
+        return { jsonValue: async () => reason, dispose: async () => {} };
+      },
+    };
+    const interaction = interact(page, ["parley", "field"]);
+    if (expectedPresses === 1) await assert.rejects(interaction, /got dead/);
+    else assert.equal(await interaction, "parley");
+    assert.equal(presses, expectedPresses);
   }
 });
 

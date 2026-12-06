@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
-import { action, mode, snapshot, walk, waitForProgress } from "./driver.mjs";
+import {
+  action,
+  mode,
+  snapshot,
+  walk,
+  waitForProgress,
+  releaseSteeringMouse,
+} from "./driver.mjs";
 import { resourceSnapshot, boundedResources } from "./resource-snapshot.mjs";
 export async function activeCombat(
   page,
@@ -46,6 +53,7 @@ export async function activeCombat(
     assert.ok(covers.length, "existing southern cover");
     const cover = covers[Math.min(attempt - 1, covers.length - 1)];
     await walk(page, { x: cover.x, z: cover.max.z + 0.65 }, 0.05);
+    await releaseSteeringMouse(page);
     await page.keyboard.press("KeyE");
     d = await snapshot(page);
     assert.equal(d.mode, "playing");

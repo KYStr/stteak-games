@@ -20,6 +20,7 @@ import {
   start,
   url,
   walk,
+  releaseSteeringMouse,
 } from "./driver.mjs";
 import {
   completeMail,
@@ -495,6 +496,7 @@ try {
     await mode(page, "playing");
     const guard = (await snapshot(page)).enemies.find((e) => e.id === "mail-1");
     await walk(page, { x: guard.x, z: guard.z + 2 }, 0.3);
+    await releaseSteeringMouse(page);
     await page.mouse.move(650, 310);
     await page.mouse.down();
     await page.waitForTimeout(200);

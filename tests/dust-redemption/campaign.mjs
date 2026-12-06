@@ -8,7 +8,7 @@ import {
   mode,
   interact,
   waitForProgress,
-  waitForInteractionMode,
+  releaseSteeringMouse,
   traversalPassed,
   NoReachableRouteError,
 } from "./driver.mjs";
@@ -87,16 +87,18 @@ export async function completeMail(
   await walk(p, { x: 16, z: 4 });
   await p.keyboard.press("KeyE");
   await action(p, "back-playing");
-  await walk(p, { x: 6, z: 5 });
-  await p.keyboard.press("KeyE");
-  const switchPanel = await waitForInteractionMode(p, ["parley", "field"]);
-  const switchMode = await switchPanel.jsonValue();
-  await switchPanel.dispose();
+  const switchTarget = { x: 6, z: 5 };
+  const switchApproach = { x: 7.1, z: 5.4 };
+  await walk(p, switchTarget);
+  const switchMode = await interact(p, ["parley", "field"], {
+    target: switchApproach,
+    radius: 0.05,
+  });
   if (switchMode === "parley") {
     if (!combat && handoff === "mutual-aid") await action(p, "mission-relay");
     await action(p, "mission-close");
-    await walk(p, { x: 7.1, z: 5.4 }, 0.05);
-    await p.keyboard.press("KeyE");
+    await walk(p, switchApproach, 0.05);
+    await interact(p, "field", { target: switchApproach, radius: 0.05 });
   }
   await inspect(p, "inspect-track");
   await action(
@@ -897,6 +899,7 @@ export async function defeatGuards(p) {
 
       let before;
       try {
+        await releaseSteeringMouse(p);
         await p.mouse.move(enemy.screen.x, enemy.screen.y);
         await p.mouse.down({ button: "right" });
         await p.waitForTimeout(80);

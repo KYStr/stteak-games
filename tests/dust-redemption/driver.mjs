@@ -215,11 +215,12 @@ export function interactionWaitFrame({ expected, referenceHp }, d = dustDiagnost
   return referenceHp - d.player?.hp >= 10 ? "hp-drop" : false;
 }
 
-export async function waitForInteractionMode(p, expected) {
-  return p.waitForFunction(interactionMode, expected, {
-    polling: "raf",
-    timeout: 180000,
-  });
+const steeringMouseHeld = new WeakSet();
+
+export async function releaseSteeringMouse(p) {
+  if (!steeringMouseHeld.has(p)) return;
+  await p.mouse.up();
+  steeringMouseHeld.delete(p);
 }
 
 export async function click(p, selector) {
@@ -243,16 +244,30 @@ export async function click(p, selector) {
   });
   assert.ok(width > 0 && height > 0, `visible bounds ${selector}`);
   assert.equal(unobstructed, true, `unobstructed control ${selector}`);
+  await releaseSteeringMouse(p);
   await p.mouse.click(point.x, point.y);
 }
 export async function action(p, a, extra = "") {
   await click(p, `#overlay [data-action="${a}"]:not(:disabled)${extra}`);
 }
 export async function mode(p, expected) {
-  const result = await waitForInteractionMode(p, [expected]);
-  await result.dispose();
+  const result = await p.waitForFunction(
+    interactionWaitFrame,
+    { expected: [expected] },
+    { polling: "raf", timeout: 180000 },
+  );
+  try {
+    assert.equal(await result.jsonValue(), expected);
+  } finally {
+    await result.dispose();
+  }
 }
 export async function interact(p, expected, options = {}) {
+  const modes = Array.isArray(expected) ? expected : [expected];
+  const assertExpected = (actual) => {
+    if (modes.length === 1) assert.equal(actual, modes[0]);
+    else assert.ok(modes.includes(actual), `Expected ${modes.join(" or ")}, got ${actual}`);
+  };
   let referenceHp = (await snapshot(p)).player?.hp;
   for (let attempt = 1; ; attempt++) {
     await p.keyboard.press("KeyE");
@@ -260,7 +275,7 @@ export async function interact(p, expected, options = {}) {
     try {
       result = await p.waitForFunction(
         interactionWaitFrame,
-        { expected: [expected], referenceHp },
+        { expected: modes, referenceHp },
         { polling: "raf", timeout: 15000 },
       );
     } catch (error) {
@@ -274,12 +289,11 @@ export async function interact(p, expected, options = {}) {
         await result.dispose();
       }
     }
-    if (reason === expected) return;
+    if (modes.includes(reason)) return reason;
 
     const d = await snapshot(p);
     if (reason === "dead" || d.mode === "dead" || d.player?.hp <= 0) {
-      assert.equal(d.mode, expected);
-      return;
+      assertExpected("dead");
     }
     const traces = walkTraces.get(p);
     traces?.poll.append(traces.nextId, [{
@@ -290,11 +304,8 @@ export async function interact(p, expected, options = {}) {
       hp: d.player?.hp,
       pos: d.player && { x: d.player.x, z: d.player.z },
     }]);
-    if (!canRetryInteraction(attempt)) {
-      assert.equal(d.mode, expected);
-      return;
-    }
-    if (d.mode === expected) return;
+    if (!canRetryInteraction(attempt)) assertExpected(d.mode);
+    if (modes.includes(d.mode)) return d.mode;
     if (options.target) await walk(p, options.target, options.radius ?? 0.05);
     referenceHp = (await snapshot(p)).player?.hp;
   }
@@ -346,7 +357,11 @@ export function pageSteeringInstall({
       reason: pad ? "missing diagnostics" : "missing move pad",
     };
 
-  window.__dustSteer?.stop("replaced");
+  const command = {
+    route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
+  };
+  if (window.__dustSteer) return window.__dustSteer.setPath(command, false);
+
   const decide = eval(`(${steeringSource})`);
   const isExposed = eval(`(${coverExposureSource})`);
   const canHold = eval(`(${coverPauseSource})`);
@@ -377,23 +392,39 @@ export function pageSteeringInstall({
     state.trace.push({ event: "coverPauseEnd", ...sample });
   }
   const state = {
-    active: true,
-    path: recoveryRoute ?? route,
-    target: recoveryRoute?.at(-1) ?? target,
-    arrivalTol,
-    trace: [],
-    timer: null,
+    active: false,
     pointerId: null,
     pointerType: "mouse",
-    down: false,
-    lastSim: null,
-    ema: null,
-    lastPos: null,
-    stopReason: null,
-    arrived: false,
-    paused: escortDecision?.escortAction === "wait",
-    escortDecision,
-    coverPause: null,
+    setPath(command, installed) {
+      const { player, challenge } = dustDiagnostics();
+      const sample = {
+        simTime: challenge.activeSeconds,
+        hp: player.hp,
+        pos: { x: player.x, z: player.z },
+      };
+      if (state.pointerId !== null && !pad.hasPointerCapture(state.pointerId))
+        state.pointerId = null;
+      Object.assign(state, {
+        active: true,
+        path: command.recoveryRoute ?? command.route,
+        target: command.recoveryRoute?.at(-1) ?? command.target,
+        arrivalTol: command.arrivalTol,
+        pushing: command.pushing,
+        trace: [],
+        lastSim: null,
+        ema: null,
+        stopReason: null,
+        arrived: false,
+        paused: command.escortDecision?.escortAction === "wait",
+        escortDecision: command.escortDecision,
+        coverPause: null,
+        ticks: 0,
+        pressuredTicks: 0,
+        lastGap: null,
+      });
+      if (state.pointerId !== null) tick();
+      return { active: true, installed, captured: state.pointerId !== null, ...sample };
+    },
     startCoverPause() {
       const diagnostics = dustDiagnostics();
       const sample = coverSample(diagnostics);
@@ -409,34 +440,33 @@ export function pageSteeringInstall({
       state.path = path;
       state.target = path.at(-1);
     },
-    ticks: 0,
-    pressuredTicks: 0,
-    lastGap: null,
     stop(reason) {
       if (!state.active) return;
-      clearInterval(state.timer);
-      pad.removeEventListener("pointerdown", capture, true);
       state.active = false;
       state.stopReason = reason;
       try {
         if (state.coverPause) endCoverPause(coverSample(dustDiagnostics()));
       } finally {
         try {
-          dispatch("pointerup");
+          dispatch("pointermove");
         } catch {
           state.stopReason = "error";
-        } finally {
-          state.down = false;
         }
       }
     },
   };
 
   function capture(event) {
-    if (!event.isTrusted || state.pointerId !== null) return;
+    if (!event.isTrusted || !state.active || !pad.hasPointerCapture(event.pointerId))
+      return;
     state.pointerId = event.pointerId;
     state.pointerType = event.pointerType;
-    state.down = true;
+    tick();
+  }
+
+  function release(event) {
+    if (event.pointerId === state.pointerId && !pad.hasPointerCapture(event.pointerId))
+      state.pointerId = null;
   }
 
   function dispatch(type, x = 0, y = 0) {
@@ -457,6 +487,7 @@ export function pageSteeringInstall({
   }
 
   function tick() {
+    if (!state.active) return;
     state.ticks++;
     try {
       const diagnostics = dustDiagnostics();
@@ -467,7 +498,6 @@ export function pageSteeringInstall({
         state.ema = state.ema === null ? delta : 0.5 * (state.ema + delta);
       }
       state.lastSim = simTime;
-      state.lastPos = { x: player.x, z: player.z };
       if (state.coverPause) {
         const sample = coverSample(diagnostics);
         if (!canHold(sample, state.coverPause) || aimClear(enemies))
@@ -498,7 +528,7 @@ export function pageSteeringInstall({
             state.path,
             player,
             Math.max(0.12, state.ema ?? 0.48),
-            pushing || field?.traversal?.type === "push",
+            state.pushing || field?.traversal?.type === "push",
           );
           nearest = decision.nearest;
           const dx = decision.lookahead.x - player.x;
@@ -540,16 +570,11 @@ export function pageSteeringInstall({
   }
 
   window.__dustSteer = state;
-  pad.addEventListener("pointerdown", capture, true);
-  state.timer = setInterval(tick, tickMs);
-  const { challenge, player } = dustDiagnostics();
-  return {
-    active: true,
-    armed: true,
-    simTime: challenge.activeSeconds,
-    hp: player.hp,
-    pos: { x: player.x, z: player.z },
-  };
+  // The game's pad listener runs first and establishes native capture.
+  pad.addEventListener("pointerdown", capture);
+  pad.addEventListener("lostpointercapture", release);
+  setInterval(tick, tickMs);
+  return state.setPath(command, true);
 }
 
 export function pageSteeringStop(reason) {
@@ -571,7 +596,7 @@ export function pageSteeringMonitorReady(wait) {
 export function pageSteeringStatus() {
   const {
     ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap, coverPause,
-  } = window.__dustSteer;
+  } = window.__dustSteer ?? { stopReason: "missing" };
   return {
     ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap,
     coverPaused: Boolean(coverPause),
@@ -983,9 +1008,9 @@ async function walkRoute(
     const runPageSteering = async () => {
       traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
-      let controllerInstalledAtSim, lastInterventionSim;
-      const install = async () => {
-        const installed = await p.evaluate(pageSteeringInstall, {
+      let commandedAtSim, lastInterventionSim;
+      const commandPath = async () => {
+        const command = await p.evaluate(pageSteeringInstall, {
           route,
           target: route.at(-1),
           arrivalTol,
@@ -1000,14 +1025,25 @@ async function walkRoute(
           recoveryRoute,
           tickMs: 50,
         });
-        if (!installed.active) return false;
-        controllerInstalledAtSim = installed.simTime;
+        if (!command.active) return false;
+        commandedAtSim = command.simTime;
         pageInstalled = true;
-        await center();
-        await p.mouse.down();
-        return installed;
+        const { simTime, hp, pos } = command;
+        if (command.installed)
+          traces.page.append(walkId, [{ event: "controllerInstall", simTime, hp, pos }]);
+        traces.page.append(walkId, [{
+          event: "walkCommand", simTime, hp, pos, target: (recoveryRoute ?? route).at(-1),
+        }]);
+        if (!command.captured) {
+          // Panels can clear game capture while CDP still holds the button.
+          await releaseSteeringMouse(p);
+          await center();
+          steeringMouseHeld.add(p);
+          await p.mouse.down();
+        }
+        return command;
       };
-      if (!(await install())) return "fallback";
+      if (!(await commandPath())) return "fallback";
 
       let progress = new WaypointProgress();
       const budgetFor = segmentBudget();
@@ -1046,7 +1082,7 @@ async function walkRoute(
         const simTime = d.challenge.activeSeconds;
         if (
           intervened &&
-          canIntervene(simTime, controllerInstalledAtSim, lastInterventionSim)
+          canIntervene(simTime, commandedAtSim, lastInterventionSim)
         ) {
           lastInterventionSim = simTime;
           await stopPage("onsample");
@@ -1056,15 +1092,8 @@ async function walkRoute(
             hp: d.player.hp,
             pos: { x: d.player.x, z: d.player.z },
           }]);
-          await p.mouse.up();
-          const installed = await install();
-          if (!installed) return "fallback";
-          traces.page.append(walkId, [{
-            event: "interventionReinstall",
-            simTime: installed.simTime,
-            hp: installed.hp,
-            pos: installed.pos,
-          }]);
+          const command = await commandPath();
+          if (!command) return "fallback";
           monitorCycles = 0;
           reading = await readMonitor();
           if (reading.result) return reading.result;
@@ -1149,13 +1178,14 @@ async function walkRoute(
           })
         ) {
           await stopPage("fallback");
-          await p.mouse.up();
+          await releaseSteeringMouse(p);
           return "fallback";
         }
         // Give neutral startup polls enough time to distinguish missing input
         // from a route stall.
         if (stalled && displacement >= 0.05) {
           await stopPage("stall");
+          await releaseSteeringMouse(p);
           await center();
           if (!canReplanWalk(replans)) {
             const full = await snapshot(p);
@@ -1180,6 +1210,7 @@ async function walkRoute(
       if (result === "complete") return;
       if (result === "fallback") {
         pageFallback = true;
+        await releaseSteeringMouse(p);
         // The CDP controller needs its own neutral bootstrap sample.
         lastPollSim = simCycleEMA = undefined;
         if ((await runCdpSteering()) === "complete") return;
@@ -1188,21 +1219,21 @@ async function walkRoute(
     } catch (error) {
       try {
         await stopPage("error");
+        await releaseSteeringMouse(p);
       } catch {
         // Preserve the original failure if the page is no longer reachable.
       }
       throw withTrace(error);
     } finally {
-      // Neutralize the real stick before releasing capture. A slow software
-      // render can otherwise leave the last deflection active past the sampled
-      // arrival position while the pointer-up command is being delivered.
       try {
         await stopPage("released");
       } finally {
-        try {
-          await center();
-        } finally {
-          await p.mouse.up();
+        if (pageFallback || retry) {
+          try {
+            await center();
+          } finally {
+            await p.mouse.up();
+          }
         }
       }
     }
