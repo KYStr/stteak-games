@@ -268,7 +268,7 @@ export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
 }
 
 // Keep the page decision self-contained so Playwright can serialize it.
-export function steeringDecision(path, pos, simCycleWorst, pushing = false) {
+export function steeringDecision(path, pos, tickSimDelta, pushing = false) {
   const arrivalTolerance = 0.06;
   const cornerMargin = 0.3;
 
@@ -354,29 +354,15 @@ export function steeringDecision(path, pos, simCycleWorst, pushing = false) {
     return { x, z };
   }
 
-  function purePursuitPressure(
-    distToArrival,
-    simCycleWorst,
-    pushing = false,
-  ) {
-    if (distToArrival === 0) return 0;
-    const travel =
-      distToArrival > 1 ? distToArrival + 0.5 : 1.5 * distToArrival;
-    return Math.min(pushing ? 0.4 : 1, travel / (5 * simCycleWorst));
-  }
-
   const nearest = nearestPathPoint(path, pos);
-  const length = Math.max(0.75, Math.min(2, 2.5 * simCycleWorst));
+  const length = Math.max(0.75, Math.min(2, 2.5 * tickSimDelta));
   const lookahead = lookaheadPoint(path, pos, length, nearest);
   const end = path.at(-1);
   const distToArrival = Math.hypot(end.x - pos.x, end.z - pos.z);
-  let pressure = purePursuitPressure(distToArrival, simCycleWorst, pushing);
-  const correctingLateralError =
-    nearest.remainingDistance > 0 && nearest.distance > arrivalTolerance;
-  if (Number.isFinite(distanceToPathTurn(path, nearest)) || correctingLateralError) {
-    const steeringGap = Math.hypot(lookahead.x - pos.x, lookahead.z - pos.z);
-    pressure = Math.min(pressure, steeringGap / (5 * simCycleWorst));
-  }
+  const cruisePressure = pushing ? 0.4 : 1;
+  const pressure = distToArrival > 1
+    ? cruisePressure
+    : Math.min(cruisePressure, distToArrival / (5 * tickSimDelta));
   return {
     nearest,
     lookahead,
@@ -384,6 +370,14 @@ export function steeringDecision(path, pos, simCycleWorst, pushing = false) {
     pressure,
     arrived: distToArrival <= arrivalTolerance,
   };
+}
+
+export function arrivalBeforeDeath(trace, arrivalTol) {
+  for (const { gap, hp } of trace) {
+    if (hp <= 0) return false;
+    if (gap <= arrivalTol && hp > 0) return true;
+  }
+  return false;
 }
 
 export function shouldFallbackPageSteering({

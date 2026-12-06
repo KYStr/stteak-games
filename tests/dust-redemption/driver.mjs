@@ -1,6 +1,7 @@
 import {
   ProgressClock,
   WaypointProgress,
+  arrivalBeforeDeath,
   pursuitSteering,
   shouldFallbackPageSteering,
   steeringDecision,
@@ -261,7 +262,6 @@ export function pageSteeringInstall({
     down: false,
     lastSim: null,
     ema: null,
-    worst: 0.5,
     lastPos: null,
     stopReason: null,
     arrived: false,
@@ -313,52 +313,57 @@ export function pageSteeringInstall({
     state.ticks++;
     try {
       const { mode, player, camera, challenge, field } = dustDiagnostics();
-      if (mode === "dead") return state.stop("death");
-      if (mode === "error") return state.stop("error");
-      if (mode !== "playing" && mode !== "town-walk") return state.stop("mode");
-
       const simTime = challenge.activeSeconds;
       if (state.lastSim !== null && simTime > state.lastSim) {
         const delta = simTime - state.lastSim;
         state.ema = state.ema === null ? delta : 0.5 * (state.ema + delta);
-        // Leave headroom for final braking at full speed on a 0.48s tick.
-        state.worst = Math.max(state.ema, delta, 0.55);
       }
       state.lastSim = simTime;
       state.lastPos = { x: player.x, z: player.z };
       const gap = Math.hypot(target.x - player.x, target.z - player.z);
       state.lastGap = gap;
       let pressure = 0;
-      if (!state.paused && gap <= arrivalTol) {
-        state.arrived = true;
-        state.stop("arrived");
-      } else if (state.paused) {
-        dispatch("pointermove");
-      } else {
-        const decision = decide(
-          route,
-          player,
-          state.worst,
-          pushing || field?.traversal?.type === "push",
-        );
-        const dx = decision.lookahead.x - player.x;
-        const dz = decision.lookahead.z - player.z;
-        const length = Math.hypot(dx, dz);
-        if (length > 0 && state.pointerId !== null) {
-          pressure = decision.pressure;
-          const angle = Math.PI / 4 + (camera * Math.PI) / 2;
-          dispatch(
-            "pointermove",
-            ((dx * Math.cos(angle) - dz * Math.sin(angle)) / length) * pressure,
-            ((dx * Math.sin(angle) + dz * Math.cos(angle)) / length) * pressure,
-          );
-          if (pressure > 0) state.pressuredTicks++;
-        } else {
+      let stopReason;
+      try {
+        if (!state.paused && gap <= arrivalTol && player.hp > 0) {
+          state.arrived = true;
+          stopReason = "arrived";
+        } else if (mode === "dead" || player.hp <= 0) {
+          stopReason = "death";
+        } else if (mode === "error") {
+          stopReason = "error";
+        } else if (mode !== "playing" && mode !== "town-walk") {
+          stopReason = "mode";
+        } else if (state.paused) {
           dispatch("pointermove");
+        } else {
+          const decision = decide(
+            route,
+            player,
+            Math.max(0.12, state.ema ?? 0.48),
+            pushing || field?.traversal?.type === "push",
+          );
+          const dx = decision.lookahead.x - player.x;
+          const dz = decision.lookahead.z - player.z;
+          const length = Math.hypot(dx, dz);
+          if (length > 0 && state.pointerId !== null) {
+            pressure = decision.pressure;
+            const angle = Math.PI / 4 + (camera * Math.PI) / 2;
+            dispatch(
+              "pointermove",
+              ((dx * Math.cos(angle) - dz * Math.sin(angle)) / length) * pressure,
+              ((dx * Math.sin(angle) + dz * Math.cos(angle)) / length) * pressure,
+            );
+            if (pressure > 0) state.pressuredTicks++;
+          } else {
+            dispatch("pointermove");
+          }
         }
+      } finally {
+        state.trace.push({ simTime, gap, pressure, hp: player.hp, mode });
+        if (state.trace.length > 200) state.trace.shift();
       }
-      state.trace.push({ simTime, gap, pressure, hp: player.hp });
-      if (state.trace.length > 200) state.trace.shift();
+      if (stopReason) state.stop(stopReason);
     } catch {
       state.stop("error");
     }
@@ -661,10 +666,11 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       }
     };
     const runPageSteering = async () => {
+      const arrivalTol = 0.06;
       const installed = await p.evaluate(pageSteeringInstall, {
         route,
         target: end,
-        arrivalTol: 0.06,
+        arrivalTol,
         pushing: d.field?.traversal?.type === "push",
         steeringSource: steeringDecision.toString(),
         tickMs: 50,
@@ -681,6 +687,15 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       while (route.length > 1) {
         const { state, steering } = await poll();
         d = state;
+        const status = await p.evaluate(pageSteeringStatus);
+        const terminal =
+          d.mode !== "playing" || status.arrived || status.stopReason;
+        if (terminal) {
+          await stopPage("terminal");
+          if (arrivalBeforeDeath(pageTrace ?? [], arrivalTol)) return "arrived";
+          if (d.mode === "playing" && status.stopReason === "death")
+            d = await sample(p);
+        }
         if (completedEscortWaypoint(d, target)) {
           assertPlaying(
             d,
@@ -690,6 +705,8 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         }
         if (reachedSheet(d, target)) return "complete";
         assertPlaying(d);
+        if (terminal)
+          throw Error(`Page steering stopped: ${status.stopReason ?? "arrived"}`);
         if (needsSupply(d)) await p.keyboard.press("KeyF");
 
         const { nearest, lookahead, distToArrival } = steering;
@@ -698,14 +715,13 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           await p.evaluate(pageSteeringSetPaused, waiting);
           paused = waiting;
         }
-        if (!waiting && distToArrival <= 0.06) return "arrived";
+        if (!waiting && distToArrival <= arrivalTol && d.player.hp > 0) return "arrived";
         budgetFor(nearest).observe(d);
         const stalled = progress.observe(
           Math.max(nearest.remainingDistance, distToArrival),
           d.challenge.activeSeconds,
           { suspended: waiting },
         );
-        const status = await p.evaluate(pageSteeringStatus);
         const displacement = Math.hypot(d.player.x - from.x, d.player.z - from.z);
         if (!waiting) monitorCycles++;
         if (
@@ -721,8 +737,6 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           await p.mouse.up();
           return "fallback";
         }
-        if (status.stopReason === "error" && displacement >= 0.05)
-          throw Error("Page steering stopped with an error");
         // Give neutral startup polls enough time to distinguish missing input
         // from a route stall.
         if (stalled && displacement >= 0.05) {

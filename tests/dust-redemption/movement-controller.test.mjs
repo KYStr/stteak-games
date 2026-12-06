@@ -10,6 +10,7 @@ import {
   walk,
 } from "./driver.mjs";
 import {
+  arrivalBeforeDeath,
   lookaheadPoint,
   nearestPathPoint,
   purePursuitPressure,
@@ -583,10 +584,10 @@ function simulatePageSteering(path, deltas) {
   const progress = new WaypointProgress();
   const samples = [];
   const fastTick = 0.05 * 9.6;
-  let player = path[0], sim = 0, ema, worst = 0.5;
+  let player = path[0], sim = 0, ema;
   for (let tick = 0; tick < 200; tick++) {
-    const decision = decide(route, player, worst);
-    samples.push({ player, gap: decision.distToArrival });
+    const decision = decide(route, player, Math.max(0.12, ema ?? 0.48));
+    samples.push({ player, gap: decision.distToArrival, sim });
     assert.equal(
       progress.observe(
         Math.max(decision.nearest.remainingDistance, decision.distToArrival),
@@ -599,7 +600,6 @@ function simulatePageSteering(path, deltas) {
     player = pageStep(player, decision, delta);
     sim += delta;
     ema = updatePollInterval(ema, delta);
-    worst = Math.max(ema, delta, 0.55);
   }
   assert.fail("page steering did not arrive within 200 ticks");
 }
@@ -612,12 +612,33 @@ function assertMonotonicApproach(samples) {
   assert.ok(samples.at(-1).gap <= 0.06);
 }
 
+test("page ticks complete a 26m route in under 8 simulated seconds", () => {
+  const samples = simulatePageSteering(
+    [{ x: 0, z: 0 }, { x: 13, z: 0 }, { x: 13, z: 13 }],
+    [],
+  );
+  assert.ok(samples.at(-1).sim < 8);
+  assert.ok(samples.at(-1).gap <= 0.06);
+});
+
+test("arrival must be recorded alive before any death", () => {
+  const alive = { gap: 1, hp: 100 };
+  const arrival = { gap: 0.06, hp: 1 };
+  const death = { gap: 0.05, hp: 0 };
+  assert.equal(arrivalBeforeDeath([alive, arrival, death], 0.06), true);
+  assert.equal(arrivalBeforeDeath([alive, death, arrival], 0.06), false);
+  assert.equal(arrivalBeforeDeath([alive, death], 0.06), false);
+});
+
 test("page ticks steer a 26m L route through a simulation spike", () => {
   const samples = simulatePageSteering(
     [{ x: 0, z: 0 }, { x: 13, z: 0 }, { x: 13, z: 13 }],
     [0.48, 0.48, 1.5, 0.48],
   );
-  assert.ok(samples.every(({ player }) => player.x - 13 <= 0.3));
+  // Full pressure can carry one tick past the turn after the spike.
+  const outsideCorner = samples.filter(({ player }) => player.x - 13 > 0.3);
+  assert.ok(outsideCorner.length <= 1);
+  assert.ok(outsideCorner.every(({ player }) => player.x - 13 <= 5 * 0.48));
   assertMonotonicApproach(samples);
 });
 
@@ -678,7 +699,7 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
         assert.ok(++polls <= 8);
         if (polls > 1) {
           for (let i = 0; i < 20; i++) {
-            const decision = steeringDecision(route, player, 0.55);
+            const decision = steeringDecision(route, player, 0.48);
             if (decision.arrived) break;
             player = { ...player, ...pageStep(player, decision, 0.48) };
             sim += 0.48;
@@ -703,6 +724,65 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
   assert.equal(polls, 2);
   assert.deepEqual(events, ["install", "down", "stop", "up"]);
 });
+
+for (const arrivedAlive of [false, true]) {
+  test(
+    arrivedAlive
+      ? "page steering accepts a recorded live arrival before the monitor sees death"
+      : "page steering attaches the death tick to the assertion",
+    async () => {
+      const death = { simTime: 2, gap: 0.05, pressure: 0, hp: 0, mode: "dead" };
+      const trace = arrivedAlive
+        ? [{ ...death, simTime: 1.5, hp: 1, mode: "playing" }, death]
+        : [death];
+      const events = [];
+      const page = {
+        locator: () => ({
+          evaluate: async () => true,
+          boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+        }),
+        mouse: {
+          move: async () => {},
+          down: async () => events.push("down"),
+          up: async () => events.push("up"),
+        },
+        evaluate: async (read, reason) => {
+          if (read === pageSteeringInstall) return { active: true };
+          if (read === pageSteeringStatus)
+            return { arrived: arrivedAlive, stopReason: "death" };
+          if (read === pageSteeringStop) {
+            events.push(reason);
+            return { trace };
+          }
+          const dead = events.includes("down");
+          const state = {
+            mode: dead ? "dead" : "playing",
+            player: { x: dead ? 9.95 : 0, z: 0, hp: dead ? 0 : 100 },
+            challenge: { activeSeconds: dead ? 2 : 0 },
+            camera: 0,
+            field: {},
+            stats: { itemsUsed: 0 },
+            colliders: [],
+          };
+          return read === movementFieldsOf ? read(state) : state;
+        },
+      };
+      const walking = walk(page, { x: 10, z: 0 }, 0);
+      if (arrivedAlive) {
+        await walking;
+      } else {
+        await assert.rejects(walking, (error) => {
+          assert.equal(error.code, "ERR_ASSERTION");
+          assert.equal(error.actual, "dead");
+          assert.deepEqual(error.pageTrace, [death]);
+          assert.ok(error.message.includes(JSON.stringify(trace)));
+          return true;
+        });
+      }
+      assert.deepEqual(events, ["down", "terminal", "up"]);
+    },
+  );
+}
 
 test("serialized page controller steers only the trusted pointer and releases it", () => {
   const events = [];
@@ -786,6 +866,9 @@ test("serialized page controller steers only the trusted pointer and releases it
   assert.equal(stopped.arrived, true);
   assert.equal(stopped.stopReason, "arrived");
   assert.equal(stopped.trace.length, 4);
+  assert.equal(stopped.trace.at(-1).hp, 100);
+  assert.equal(stopped.trace.at(-1).mode, "playing");
+  assert.ok(stopped.trace.at(-1).gap <= 0.06);
   assert.equal(events.at(-1).type, "pointerup");
   assert.equal(events.at(-1).pointerId, 9);
   assert.equal(capture, null);
