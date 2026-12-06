@@ -62,6 +62,90 @@ export function stickPressure(gap, pushing = false) {
   return Math.min(pushing ? 0.4 : 1, gap / 1.6);
 }
 
+// Self-contained so page trace ticks can use the same diagnostics projection.
+export function escortFollowers({ player, field, nightFlow }) {
+  const members = field?.onward?.following
+    ? field.onward.members
+    : field?.traversal?.type === "escort"
+      ? nightFlow?.party?.members
+      : null;
+  if (!player || !members) return [];
+  return members.map(({ id, state, position: [x, z] }) => ({
+    ...(id !== undefined && { id }),
+    ...(state !== undefined && { state }),
+    position: [x, z],
+    distance: Math.hypot(x - player.x, z - player.z),
+  }));
+}
+
+export function isTrailingFollower(follower, player, target) {
+  const [x, z] = follower.position;
+  return follower.distance > 4 &&
+    Math.hypot(x - target.x, z - target.z) >
+      Math.hypot(player.x - target.x, player.z - target.z) + 0.1;
+}
+
+export class EscortWait {
+  recoveryCount = 0;
+
+  observe({ sim, player, followers, target }) {
+    const action = (escortAction, waitReason = "none", follower) => ({
+      escortAction, waitReason, recoveryCount: this.recoveryCount, follower,
+    });
+    const backtrack = this.backtrack;
+    if (backtrack) {
+      const index = backtrack.id === undefined
+        ? backtrack.index
+        : followers.findIndex(({ id }) => id === backtrack.id);
+      const follower = followers[index];
+      if (!follower || follower.distance < 2 || sim - backtrack.start >= 5) {
+        this.backtrack = null;
+        return action("resume");
+      }
+      return action("backtrack", backtrack.reason, follower);
+    }
+
+    const trailing = (follower) => isTrailingFollower(follower, player, target);
+    const previous = this.wait;
+    const index = previous?.id !== undefined
+      ? followers.findIndex(({ id }) => id === previous.id)
+      : previous?.index;
+    const nextIndex = followers[index] && trailing(followers[index])
+      ? index
+      : followers.findIndex(trailing);
+    const follower = followers[nextIndex];
+    if (!follower) {
+      this.wait = null;
+      return action("continue");
+    }
+    const wait = this.wait = previous ?? { start: sim };
+    if (wait.released) return action("continue");
+    if (
+      wait.id !== follower.id || wait.index !== nextIndex ||
+      follower.distance < wait.bestDistance
+    ) {
+      Object.assign(wait, {
+        id: follower.id, index: nextIndex,
+        bestDistance: follower.distance, lastImprovement: sim,
+      });
+    }
+    const reason = sim - wait.start >= 15
+      ? "escort-wait-cap"
+      : sim - wait.lastImprovement > 5
+        ? "stuck-follower"
+        : null;
+    if (!reason) return action("wait", "trailing-follower");
+    if (this.recoveryCount >= 2) {
+      wait.released = true;
+      return action("continue", reason);
+    }
+    this.recoveryCount++;
+    this.wait = null;
+    this.backtrack = { id: follower.id, index: nextIndex, start: sim, reason };
+    return action("backtrack", reason, follower);
+  }
+}
+
 export function updatePollInterval(previous, sample) {
   return previous === undefined ? sample : 0.5 * previous + 0.5 * sample;
 }
@@ -395,9 +479,10 @@ export function steeringDecision(path, pos, tickSimDelta, pushing = false) {
 }
 
 export function arrivalBeforeDeath(trace, arrivalTol) {
-  for (const { gap, hp } of trace) {
+  for (const { gap, hp, escortAction } of trace) {
     if (hp <= 0) return false;
-    if (gap <= arrivalTol && hp > 0) return true;
+    if (escortAction !== "backtrack" && escortAction !== "wait" &&
+        gap <= arrivalTol && hp > 0) return true;
   }
   return false;
 }
