@@ -1,9 +1,7 @@
 import {
   ProgressClock,
   WaypointProgress,
-  overshootRecovery,
-  pollAwarePressure,
-  remainingPath,
+  pursuitSteering,
   subdividePath,
   updatePollInterval,
 } from "./progress-clock.mjs";
@@ -292,9 +290,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     await p.mouse.move(cx, cy);
     await p.mouse.down();
     let retry = false,
-      pollInterval,
       simCycleEMA,
-      lastPollWall,
       lastPollSim,
       heldPressure = 0;
     const pollTrace = [];
@@ -304,52 +300,58 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     };
     // The onward corner callback reads colliders, so onSample walks use full polls.
     const sample = onSample ? snapshot : movementSnapshot;
-    const poll = async (waypoint) => {
+    const route = [path[0], ...subdividePath(path)];
+    const end = route.at(-1);
+    const poll = async () => {
       const started = Date.now();
       const state = await sample(p);
       const finished = Date.now(),
         sim = state.challenge?.activeSeconds;
-      // Include the input and wait between snapshots in the hold interval.
-      pollInterval = updatePollInterval(
-        pollInterval,
-        (finished - (lastPollWall ?? started)) / 1000,
-      );
-      const simGapBefore =
+      const lastSimCycle =
         lastPollSim == null || sim == null ? null : sim - lastPollSim;
-      if (simGapBefore !== null)
-        simCycleEMA = updatePollInterval(simCycleEMA, simGapBefore);
+      if (lastSimCycle !== null)
+        simCycleEMA = updatePollInterval(simCycleEMA, lastSimCycle);
+      // The initial neutral sample cannot measure the next input hold.
+      // Bootstrap against the observed ~4.83s long cycle until sim feedback arrives.
+      const simCycleWorst = Math.max(simCycleEMA ?? 5, lastSimCycle ?? 0);
+      const steering =
+        state.player &&
+        pursuitSteering(
+          route,
+          state.player,
+          simCycleWorst,
+          state.field?.traversal?.type === "push",
+        );
       pollTrace.push({
         wallMs: finished - started,
-        simGapBefore,
+        simGapBefore: lastSimCycle,
         simCycleEMA: simCycleEMA ?? null,
-        pollSeconds: null,
-        gap: state.player
-          ? Math.hypot(waypoint.x - state.player.x, waypoint.z - state.player.z)
-          : null,
+        simCycleWorst,
+        lookahead: steering?.lookahead ?? null,
+        remainingDistance: steering?.nearest.remainingDistance ?? null,
+        gap: steering?.distToArrival ?? null,
         pressure: heldPressure,
-        centered: heldPressure === 0,
+        nextPressure: 0,
       });
       if (pollTrace.length > 200) pollTrace.shift();
-      lastPollWall = finished;
       lastPollSim = sim;
-      return state;
+      return { state, steering };
+    };
+    const withTrace = (error) => {
+      error.pollTrace = pollTrace;
+      error.message += `; pollTrace: ${JSON.stringify(pollTrace)}`;
+      return error;
     };
     try {
-      const route = [path[0], ...subdividePath(path)];
       const progress = new WaypointProgress();
-      let index = 1,
-        previousRemaining,
-        recovering = false;
-      const waypointClock = (waypoint) =>
-        new ProgressClock({
-          label: "analog movement",
-          simulationBudget:
-            Math.hypot(waypoint.x - d.player.x, waypoint.z - d.player.z) / 2.4 +
-            30,
-        });
-      let clock = route.length > 1 ? waypointClock(route[index]) : undefined;
-      while (index < route.length) {
-        d = await poll(route[index]);
+      let budgetSegment = -1,
+        clock,
+        bestRemaining = Infinity,
+        overshooting = false,
+        neutralizedForOvershoot = false;
+      while (route.length > 1) {
+        let reading = await poll();
+        d = reading.state;
         if (completedEscortWaypoint(d, target)) {
           assert.equal(
             d.mode,
@@ -364,54 +366,73 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         if (resumed) {
           await center();
           await p.mouse.down();
-          d = await poll(route[index]);
+          reading = await poll();
+          d = reading.state;
+          if (completedEscortWaypoint(d, target)) {
+            assert.equal(
+              d.mode,
+              "playing",
+              "completed waypoint cannot hide a death or interruption",
+            );
+            return;
+          }
+          if (reachedSheet(d, target)) return;
+          assert.equal(d.mode, "playing");
         }
         if (needsSupply(d)) await p.keyboard.press("KeyF");
-        const routeState = remainingPath(route, d.player, index);
-        const { waypoint, gap, remaining, brakeDistance, arrived } = routeState;
-        const traceEntry = pollTrace.at(-1);
-        traceEntry.remaining = remaining;
-        traceEntry.brakeDistance = brakeDistance;
-        if (routeState.index !== index) {
-          index = routeState.index;
-          clock = waypointClock(waypoint);
+        const { nearest, lookahead, distToArrival, pressure } =
+          reading.steering;
+        const remaining = nearest.remainingDistance;
+        // Keep the existing per-segment budget, renewing only on forward progress.
+        if (nearest.segment > budgetSegment) {
+          budgetSegment = nearest.segment;
+          const waypoint = route[budgetSegment + 1];
+          clock = new ProgressClock({
+            label: "analog movement",
+            simulationBudget:
+              Math.hypot(waypoint.x - d.player.x, waypoint.z - d.player.z) /
+                2.4 +
+              30,
+          });
         }
-        const waiting = trailingFollowers(d, waypoint);
-        if (!waiting && arrived) break;
+        const waiting = trailingFollowers(d, route[nearest.segment + 1]);
+        if (!waiting && distToArrival < 0.06) break;
         try {
           clock.observe(d);
         } catch (error) {
-          error.pollTrace = pollTrace;
-          error.message += `; pollTrace: ${JSON.stringify(pollTrace)}`;
-          throw error;
+          throw withTrace(error);
         }
         const stalled = progress.observe(remaining, d.challenge.activeSeconds, {
           suspended: waiting || resumed,
         });
+        bestRemaining = Math.min(bestRemaining, remaining);
+        const regressed = remaining > bestRemaining + 0.5;
         if (waiting) {
-          previousRemaining = undefined;
-          recovering = false;
           await center();
           await p.waitForTimeout(180);
           continue;
         }
-        // Give a neutralized stick one fresh steering update before acting
-        // on a stall. The progress clock still counts the neutral cycle.
+        const recovering = neutralizedForOvershoot;
+        neutralizedForOvershoot = regressed && !overshooting;
+        overshooting = regressed;
+        if (neutralizedForOvershoot) {
+          await center();
+          continue;
+        }
         if (stalled && !recovering) {
+          await center();
           if (replans >= 2) {
-            await center();
             const full = await snapshot(p);
-            assert.ok(
-              replans < 2,
-              `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, waypoint, target, colliders: full.colliders, pollTrace })}`,
+            throw withTrace(
+              Error(
+                `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, lookahead, target, colliders: full.colliders })}`,
+              ),
             );
           }
-          // Release and re-acquire the real stick, briefly retrace the last
-          // certified segment, then plan again from current collision bounds.
-          await center();
+          // Briefly retrace the current segment before replanning.
           await p.mouse.up();
           await p.mouse.down();
-          const previous = route[index - 1];
+          const previous = route[nearest.segment];
           const rx = previous.x - d.player.x,
             rz = previous.z - d.player.z,
             len = Math.hypot(rx, rz),
@@ -428,31 +449,20 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           retry = true;
           break;
         }
-        if (!resumed && overshootRecovery(previousRemaining, remaining)) {
-          // Drop the comparison baseline so the next poll can steer from
-          // its fresh position. WaypointProgress keeps its best remaining distance.
-          previousRemaining = undefined;
-          recovering = true;
-          await center();
-          continue;
-        }
-        previousRemaining = remaining;
-        recovering = false;
-        const dx = waypoint.x - d.player.x,
-          dz = waypoint.z - d.player.z;
+        const dx = lookahead.x - d.player.x,
+          dz = lookahead.z - d.player.z,
+          gap = Math.hypot(dx, dz);
         const a = Math.PI / 4 + (d.camera * Math.PI) / 2;
-        const pollSeconds = simCycleEMA ?? pollInterval;
-        traceEntry.pollSeconds = pollSeconds;
-        const pressure = pollAwarePressure(
-          brakeDistance,
-          d.field.traversal?.type === "push",
-          pollSeconds,
-        );
-        await p.mouse.move(
-          cx + ((dx * Math.cos(a) - dz * Math.sin(a)) / gap) * r * pressure,
-          cy + ((dx * Math.sin(a) + dz * Math.cos(a)) / gap) * r * pressure,
-        );
-        heldPressure = pressure;
+        if (gap > 0) {
+          await p.mouse.move(
+            cx + ((dx * Math.cos(a) - dz * Math.sin(a)) / gap) * r * pressure,
+            cy + ((dx * Math.sin(a) + dz * Math.cos(a)) / gap) * r * pressure,
+          );
+          heldPressure = pressure;
+          pollTrace.at(-1).nextPressure = pressure;
+        } else {
+          await center();
+        }
         await p.waitForTimeout(Math.max(50, Math.min(120, (gap / 5) * 700)));
       }
     } finally {
@@ -463,17 +473,18 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       await p.mouse.up();
     }
     if (retry) return walk(p, target, radius, replans + 1, onSample);
-    const settled = await snapshot(p),
-      end = path.at(-1);
+    const settled = await snapshot(p);
     if (
       settled.mode === "playing" &&
       !completedEscortWaypoint(settled, target) &&
       Math.hypot(settled.player.x - end.x, settled.player.z - end.z) > 0.3
     ) {
-      assert.ok(
-        replans < 2,
-        `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans, pollTrace })}`,
-      );
+      if (replans >= 2)
+        throw withTrace(
+          Error(
+            `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans })}`,
+          ),
+        );
       return walk(p, target, radius, replans + 1, onSample);
     }
     return;

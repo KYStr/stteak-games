@@ -142,6 +142,127 @@ export function remainingPath(points, player, index = 1) {
   };
 }
 
+export function nearestPathPoint(path, pos) {
+  const start = path[0];
+  let nearest = { ...start, segment: 0, along: 0, distance: Infinity };
+  let pathLength = 0;
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1],
+      b = path[i];
+    const dx = b.x - a.x,
+      dz = b.z - a.z;
+    const length = Math.hypot(dx, dz);
+    if (length === 0) continue;
+    const fraction = Math.max(
+      0,
+      Math.min(1, ((pos.x - a.x) * dx + (pos.z - a.z) * dz) / length ** 2),
+    );
+    const x = a.x + fraction * dx,
+      z = a.z + fraction * dz;
+    const distance = Math.hypot(pos.x - x, pos.z - z);
+    if (distance <= nearest.distance)
+      nearest = {
+        x,
+        z,
+        segment: i - 1,
+        along: pathLength + fraction * length,
+        distance,
+      };
+    pathLength += length;
+  }
+  if (nearest.distance === Infinity)
+    nearest.distance = Math.hypot(pos.x - start.x, pos.z - start.z);
+  return { ...nearest, remainingDistance: pathLength - nearest.along };
+}
+
+export function remainingPathDistance(path, pos) {
+  return nearestPathPoint(path, pos).remainingDistance;
+}
+
+export function distanceToPathTurn(path, nearest) {
+  let distance = 0;
+  let from = nearest;
+  for (let i = nearest.segment + 1; i < path.length - 1; i++) {
+    const a = path[i - 1],
+      turn = path[i],
+      b = path[i + 1];
+    const dx = turn.x - a.x,
+      dz = turn.z - a.z;
+    const nextX = b.x - turn.x,
+      nextZ = b.z - turn.z;
+    distance += Math.hypot(turn.x - from.x, turn.z - from.z);
+    if (
+      Math.abs(dx * nextZ - dz * nextX) >
+        1e-10 * Math.hypot(dx, dz) * Math.hypot(nextX, nextZ) ||
+      dx * nextX + dz * nextZ < 0
+    )
+      return distance;
+    from = turn;
+  }
+  return Infinity;
+}
+
+export function lookaheadPoint(
+  path,
+  pos,
+  length,
+  nearest = nearestPathPoint(path, pos),
+) {
+  const turn = distanceToPathTurn(path, nearest);
+  let ahead = turn < length ? Math.min(length, turn + cornerMargin) : length;
+  let from = nearest;
+  for (let i = nearest.segment + 1; i < path.length; i++) {
+    const to = path[i];
+    const dx = to.x - from.x,
+      dz = to.z - from.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance > ahead)
+      return {
+        x: from.x + (dx * ahead) / distance,
+        z: from.z + (dz * ahead) / distance,
+      };
+    ahead -= distance;
+    from = to;
+  }
+  const { x, z } = path.at(-1);
+  return { x, z };
+}
+
+export function purePursuitPressure(
+  distToArrival,
+  simCycleWorst,
+  pushing = false,
+) {
+  if (distToArrival === 0) return 0;
+  return Math.min(pushing ? 0.4 : 1, distToArrival / (5 * simCycleWorst));
+}
+
+export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
+  const nearest = nearestPathPoint(path, pos);
+  const length = Math.max(0.75, Math.min(2, 2.5 * simCycleWorst));
+  const lookahead = lookaheadPoint(path, pos, length, nearest);
+  const end = path.at(-1);
+  const distToArrival = Math.hypot(end.x - pos.x, end.z - pos.z);
+  // Bound held travel on a leg leading into a turn to the steering point.
+  // A full cruise cycle can otherwise cross a bend before the next poll.
+  const turn = distanceToPathTurn(path, nearest);
+  let pressure = purePursuitPressure(distToArrival, simCycleWorst, pushing);
+  if (Number.isFinite(turn) || nearest.distance > arrivalTolerance) {
+    const steeringGap = Math.hypot(lookahead.x - pos.x, lookahead.z - pos.z);
+    // Keep extra headroom while turning or correcting lateral error. Long
+    // feedback cycles can extend an angled input past the outgoing leg.
+    const steeringCycle =
+      turn < length || nearest.distance > arrivalTolerance
+        ? Math.max(simCycleWorst, 5)
+        : simCycleWorst;
+    pressure = Math.min(
+      pressure,
+      purePursuitPressure(steeringGap, steeringCycle),
+    );
+  }
+  return { nearest, lookahead, distToArrival, pressure };
+}
+
 export class WaypointProgress {
   observe(gap, sim, { suspended = false } = {}) {
     if (this.bestGap === undefined || this.bestGap - gap >= 0.015) {
