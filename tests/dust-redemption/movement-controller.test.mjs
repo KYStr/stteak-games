@@ -37,6 +37,7 @@ import {
 import {
   arrivalBeforeDeath,
   arrivalLatchAccepted,
+  walkReplanDecision,
   boundedPromise,
   pageSupplyDue,
   controllerHeartbeatDue,
@@ -1810,6 +1811,44 @@ test("the campaign trace keeps the latest 2000 rows across walks", () => {
   assert.equal(trace.rows.at(-1).simTime, 2099);
 });
 
+test("a pending telegraph replan yields to parley reached after the monitor sample", async () => {
+  const target = { x: 10, z: 0 };
+  const state = {
+    mode: "playing", player: { x: 0, z: 0, hp: 82 }, camera: 0,
+    challenge: { activeSeconds: 52.281 }, stats: { itemsUsed: 0 }, colliders: [],
+  };
+  const latch = { simTime: 55.431, hp: 73, gap: 0.052 };
+  const replans = [];
+  const page = {
+    locator: () => ({ evaluate: async () => true }),
+    evaluate: async (read, payload) => {
+      if (read === pageSteeringInstall) return { active: true, captured: true };
+      if (read === pageSteeringReplan) {
+        replans.push(payload);
+        throw Error("A stale replan reached the page");
+      }
+      if (read === pageSteeringStop) return { trace: [] };
+      if (read === movementFieldsOf) return read(state);
+      if (read === pageSteeringStatus) {
+        // The monitor already sampled movement, but the next planning read
+        // will see the latch and mode produced by the page controller.
+        state.mode = "parley";
+        state.player = { x: 9.948, z: 0, hp: 73 };
+        state.walkArrivalLatch = latch;
+        state.challenge.activeSeconds = latch.simTime;
+        return { ticks: 3, pressuredTicks: 1, telegraphCoverDue: true };
+      }
+      return structuredClone(state);
+    },
+  };
+  await walk(page, target, { radius: 0.3, expectInteraction: negotiation });
+  assert.deepEqual(replans, []);
+  const trace = interactionTrace(page);
+  const cancelled = trace.find((row) => row.event === "walkPlanCancelled");
+  assert.equal(cancelled?.reason, "telegraph");
+  assert.equal(cancelled?.decision, "arrived-latch");
+});
+
 test("the walk monitor replans on exposed damage while steering stays armed", async () => {
   let simTime = 0;
   let position = 0;
@@ -2423,6 +2462,43 @@ test("an arrival latch requires a finite simulation time and live arrival HP", (
   assert.equal(arrivalLatchAccepted(null), false);
   assert.equal(arrivalLatchAccepted({ simTime: Infinity, hp: 10 }), false);
   assert.equal(arrivalLatchAccepted({ simTime: NaN, hp: 10 }), false);
+});
+
+const negotiation = { modes: ["parley"], promptTitles: ["Negotiate handoff"] };
+
+test("live arrival cancels replanning even with a stale telegraph request", () => {
+  const state = {
+    mode: "playing", hp: 73, latch: { simTime: 55.431, hp: 73, gap: 0.052 },
+    expected: negotiation,
+  };
+  assert.equal(walkReplanDecision(state), "arrived-latch");
+  assert.equal(walkReplanDecision({ ...state, latch: null, mode: "parley" }), "arrived-mode");
+  assert.equal(walkReplanDecision({ ...state, hp: 0 }), "dead");
+  assert.equal(walkReplanDecision({ ...state, mode: "dead" }), "dead");
+});
+
+test("an unreachable anchor accepts its matching interaction prompt", () => {
+  assert.equal(walkReplanDecision({
+    mode: "playing", hp: 73, expected: negotiation, prompt: "E　Negotiate handoff",
+    gap: 1, radius: 0.3, unreachable: true,
+  }), "arrived-prompt");
+});
+
+test("an unreachable anchor outside interaction range calls for a cover waypoint", () => {
+  const state = { mode: "playing", hp: 73, expected: negotiation, gap: 1, radius: 0.3 };
+  assert.equal(walkReplanDecision(state), "plan");
+  assert.equal(walkReplanDecision({ ...state, unreachable: true }), "cover");
+  assert.equal(walkReplanDecision({ ...state, gap: 0.3, unreachable: true }), "arrived-radius");
+});
+
+test("final approach suppresses new and pending telegraph cover unless HP drops by 15", () => {
+  const enemy = { state: "telegraph", windup: 0.5, shotLineClear: true };
+  const sample = { gap: 0.99, hp: 73, referenceHp: 87 };
+  assert.equal(telegraphCoverDue([enemy], sample), false);
+  assert.equal(telegraphCoverDue([], { ...sample, pending: true }), false);
+  assert.equal(telegraphCoverDue([enemy], { ...sample, referenceHp: 88 }), true);
+  assert.equal(telegraphCoverDue([], { ...sample, referenceHp: 88, pending: true }), true);
+  assert.equal(telegraphCoverDue([enemy], { ...sample, gap: 1 }), true);
 });
 
 test("open shot lines near the middle of a planned route call for cover", () => {

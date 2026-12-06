@@ -562,6 +562,20 @@ export function arrivalLatchAccepted(latch) {
   return latch != null && Number.isFinite(latch.simTime) && latch.hp > 0;
 }
 
+export function walkReplanDecision({
+  hp, mode, latch, expected, prompt = "", gap, radius, unreachable = false,
+}) {
+  if (mode === "dead" || hp <= 0) return "dead";
+  if (hp > 0) {
+    if (arrivalLatchAccepted(latch)) return "arrived-latch";
+    if (expected?.modes.includes(mode)) return "arrived-mode";
+    if (arrivalInteractDecision(expected, prompt, 0, mode) === "fire")
+      return "arrived-prompt";
+    if (unreachable && expected && gap <= radius) return "arrived-radius";
+  }
+  return unreachable ? "cover" : "plan";
+}
+
 export function arrivalBeforeDeath(trace, arrivalTol) {
   for (const { gap, hp, escortAction } of trace) {
     if (hp <= 0) return false;
@@ -679,10 +693,13 @@ export function shouldPauseForDamage(referenceHp, hp, replans) {
   return canReplanWalk(replans) && referenceHp - hp >= 20;
 }
 
-export function telegraphCoverDue(enemies = [], { guardZone = false, alreadyRouted = false } = {}) {
-  return !guardZone && !alreadyRouted && enemies.some((enemy) =>
+export function telegraphCoverDue(enemies = [], {
+  guardZone = false, alreadyRouted = false, gap, hp, referenceHp, pending = false,
+} = {}) {
+  if (gap < 1 && !(referenceHp - hp >= 15)) return false;
+  return !guardZone && !alreadyRouted && (pending || enemies.some((enemy) =>
     enemy.state === "telegraph" && enemy.windup > 0 &&
-    enemy.shotLineClear === true && (enemy.hp ?? 1) > 0);
+    enemy.shotLineClear === true && (enemy.hp ?? 1) > 0));
 }
 
 export function enemyTelegraphsClear(enemies = []) {
@@ -774,7 +791,7 @@ export function coverWaypoints(route, enemies, colliders) {
   return points;
 }
 
-export function interactionCoverPoint(player, target, enemies, colliders) {
+export function nearbyCoverWaypoints(player, enemies, colliders) {
   const candidates = [player];
   for (const radius of [0.75, 1.5, 2.5, 4]) {
     for (let i = 0; i < 16; i++) {
@@ -785,9 +802,13 @@ export function interactionCoverPoint(player, target, enemies, colliders) {
       });
     }
   }
+  return coverWaypoints(candidates, enemies, colliders);
+}
+
+export function interactionCoverPoint(player, target, enemies, colliders) {
   const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
   const cost = (point) => distance(player, point) + distance(point, target);
-  const covered = coverWaypoints(candidates, enemies, colliders);
+  const covered = nearbyCoverWaypoints(player, enemies, colliders);
   covered.sort((a, b) => cost(a) - cost(b));
   const point = covered.find((to) => tacticalSegmentClear({
     from: player, to, colliders, radius: player.handsOccupied ? 0.8 : 0.45,
