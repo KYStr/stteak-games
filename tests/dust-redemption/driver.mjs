@@ -27,6 +27,7 @@ import {
   arrivalBeforeDeath,
   arrivalLatchAccepted,
   walkReplanDecision,
+  initialPlanRedispatchDecision,
   boundedPromise,
   overlayClickDecision,
   pageSupplyDue,
@@ -1872,10 +1873,13 @@ async function walkRoute(
     cached.player && Array.isArray(cached.colliders);
   const readPlanningState = async () => {
     const state = await p.evaluate(walkPlanningFrame, walkId);
-    fullSnapshots.set(p, state);
+    const { walkArrivalLatch, walkPrompt, ...baseState } = state;
+    fullSnapshots.set(p, baseState);
     return state;
   };
-  let d = useCache ? cached : await (expectInteraction || replans ? readPlanningState() : snapshot(p));
+  let d = useCache
+    ? { ...cached, walkArrivalLatch: null, walkPrompt: "" }
+    : await (expectInteraction || replans ? readPlanningState() : snapshot(p));
   const startRow = { ...walkStartRow(d, target), wallMs };
   traces.poll.append(walkId, [startRow]);
   const anchorGap = (state) => Math.hypot(state.player.x - target.x, state.player.z - target.z);
@@ -1891,14 +1895,22 @@ async function walkRoute(
   const tracePlanning = (event, state, reason, details = {}) => {
     traces.poll.append(walkId, [{
       event, reason, simTime: state.challenge?.activeSeconds, hp: state.player?.hp,
-      pos: state.player, target, ...details,
+      pos: state.player, target,
+      callSite: "planToAnchor",
+      planId: walkId,
+      supersedingPlanId: null,
+      traversalIndex: state.field?.traversal?.index ?? null,
+      traversalType: state.field?.traversal?.type ?? null,
+      latch: state.walkArrivalLatch ?? null,
+      cacheUsed: useCache,
+      ...details,
     }]);
   };
   const planToAnchor = async (state, reason, coverPoints, approachEnd = target, recovery) => {
     const decision = planningDecision(state);
     if (decision !== "plan") {
       tracePlanning("walkPlanCancelled", state, reason, { decision });
-      return { state, outcome: "complete" };
+      return { state, outcome: "complete", decision };
     }
     if (reason === "telegraph" && !telegraphCoverDue([], {
       pending: true, hp: state.player.hp, referenceHp,
@@ -1921,7 +1933,7 @@ async function walkRoute(
       const fallback = planningDecision(state, true);
       if (fallback !== "cover") {
         tracePlanning("unreachableAnchorFallback", state, reason, { decision: fallback });
-        return { state, outcome: "complete" };
+        return { state, outcome: "complete", decision: fallback };
       }
       try {
         const plan = planWalk(state, target, 0, { coverOnly: true, coverPoints, ...planningOptions });
@@ -1946,8 +1958,25 @@ async function walkRoute(
     return;
   }
   referenceHp ??= d.player?.hp;
-  const initialPlan = await planToAnchor(d, replans ? "retry" : "initial", replans ? [] : undefined);
-  if (initialPlan.outcome) return;
+  let initialPlan;
+  for (let attempt = 0;; attempt++) {
+    initialPlan = await planToAnchor(d, replans ? "retry" : "initial", replans ? [] : undefined);
+    if (!initialPlan.outcome) break;
+    const redispatch = initialPlanRedispatchDecision({
+      decision: initialPlan.decision,
+      gap: initialPlan.state.player ? anchorGap(initialPlan.state) : undefined,
+      radius,
+      attempt,
+    });
+    if (redispatch === "complete") return;
+    assert.equal(redispatch, "redispatch", "initial walk plan cancelled before dispatch");
+    tracePlanning("walkPlanRedispatch", initialPlan.state, "initial", {
+      decision: initialPlan.decision,
+      attempt: attempt + 1,
+      gap: anchorGap(initialPlan.state),
+    });
+    d = await readPlanningState();
+  }
   let { path, coverRoute } = initialPlan;
   d = initialPlan.state;
   const from = d.player;

@@ -567,13 +567,34 @@ export function walkReplanDecision({
 }) {
   if (mode === "dead" || hp <= 0) return "dead";
   if (hp > 0) {
-    if (arrivalLatchAccepted(latch)) return "arrived-latch";
+    const latchGapOk =
+      gap === undefined || radius === undefined || gap <= Math.max(radius, 0.06);
+    if (arrivalLatchAccepted(latch) && latchGapOk) return "arrived-latch";
     if (expected?.modes.includes(mode)) return "arrived-mode";
     if (arrivalInteractDecision(expected, prompt, 0, mode) === "fire")
       return "arrived-prompt";
     if (unreachable && expected && gap <= radius) return "arrived-radius";
   }
   return unreachable ? "cover" : "plan";
+}
+
+export function initialPlanRedispatchDecision({
+  decision, gap, radius, attempt = 0, maxAttempts = 3,
+}) {
+  if (decision === "plan") return "plan";
+  if (!decision?.startsWith("arrived")) return "complete";
+  if (gap === undefined || radius === undefined || gap <= Math.max(radius, 0.06))
+    return "complete";
+  return attempt < maxAttempts ? "redispatch" : "fail";
+}
+
+export function traversalCheckpointDecision({
+  passed, gap, radius = 0.2, attempt = 0, maxAttempts = 3, activeWalkPlan = false,
+}) {
+  if (passed) return "passed";
+  if (activeWalkPlan) return "wait";
+  if (gap !== undefined && gap <= Math.max(radius, 0.06)) return "wait";
+  return attempt < maxAttempts ? "redispatch" : "fail";
 }
 
 export function arrivalBeforeDeath(trace, arrivalTol) {

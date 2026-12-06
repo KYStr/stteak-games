@@ -14,6 +14,7 @@ import {
   traversalPassed,
   NoReachableRouteError,
 } from "./driver.mjs";
+import { traversalCheckpointDecision } from "./progress-clock.mjs";
 export async function completeMail(
   p,
   {
@@ -179,18 +180,47 @@ export async function completeMail(
   }
   for (let i = 0; i < traversal.route.length; i++) {
     const [x, z] = traversal.route[i],
-      offset = traversal.offset || { x: 0, z: 0 };
-    await walk(p, { x: x - offset.x, z: z - offset.z }, 0.2);
-    await waitForProgress(
-      p,
-      traversalPassed,
-      {
-        args: i,
-        label: `cargo checkpoint ${i + 1}`,
-        simulationBudget: 30,
-        wallWatchdog: 600000,
-      },
-    );
+      offset = traversal.offset || { x: 0, z: 0 },
+      target = { x: x - offset.x, z: z - offset.z };
+    let passed = false;
+    for (let attempt = 0; attempt <= 3; attempt++) {
+      await walk(p, target, 0.2);
+      const state = await snapshot(p);
+      const gap = Math.hypot(state.player.x - target.x, state.player.z - target.z);
+      const decision = traversalCheckpointDecision({
+        passed: traversalPassed(state, i),
+        gap,
+        radius: 0.2,
+        attempt,
+        activeWalkPlan: false,
+      });
+      if (decision === "passed") {
+        passed = true;
+        break;
+      }
+      if (decision === "wait") {
+        try {
+          await waitForProgress(
+            p,
+            traversalPassed,
+            {
+              args: i,
+              label: `cargo checkpoint ${i + 1}`,
+              simulationBudget: 2,
+              wallWatchdog: 600000,
+            },
+          );
+          passed = true;
+          break;
+        } catch (error) {
+          if (attempt >= 3 || !/simulation budget exceeded/.test(error.message))
+            throw error;
+        }
+      } else if (decision === "fail") {
+        assert.fail(`cargo checkpoint ${i + 1}: walk cancelled before dispatch`);
+      }
+    }
+    assert.ok(passed, `cargo checkpoint ${i + 1} passed`);
   }
   console.log("Mail: same crate carried through the open gate");
   await p.keyboard.press("KeyE");

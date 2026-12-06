@@ -44,6 +44,8 @@ import {
   arrivalBeforeDeath,
   arrivalLatchAccepted,
   walkReplanDecision,
+  initialPlanRedispatchDecision,
+  traversalCheckpointDecision,
   boundedPromise,
   pageSupplyDue,
   controllerHeartbeatDue,
@@ -3251,6 +3253,49 @@ test("live arrival cancels replanning even with a stale telegraph request", () =
   assert.equal(walkReplanDecision({ ...state, latch: null, mode: "parley" }), "arrived-mode");
   assert.equal(walkReplanDecision({ ...state, hp: 0 }), "dead");
   assert.equal(walkReplanDecision({ ...state, mode: "dead" }), "dead");
+});
+
+test("a stale arrival latch does not cancel a new checkpoint walk", () => {
+  const state = {
+    mode: "playing", hp: 68,
+    latch: { simTime: 127.312, hp: 68, gap: 0.041 },
+    gap: 6.022, radius: 0.2,
+  };
+  assert.equal(walkReplanDecision(state), "plan");
+  assert.equal(walkReplanDecision({ ...state, gap: 0.041 }), "arrived-latch");
+});
+
+test("initial arrived cancellations redispatch only while outside the target radius", () => {
+  assert.equal(initialPlanRedispatchDecision({
+    decision: "arrived-latch", gap: 6.022, radius: 0.2, attempt: 0,
+  }), "redispatch");
+  assert.equal(initialPlanRedispatchDecision({
+    decision: "arrived-latch", gap: 6.022, radius: 0.2, attempt: 3,
+  }), "fail");
+  assert.equal(initialPlanRedispatchDecision({
+    decision: "arrived-latch", gap: 0.041, radius: 0.2, attempt: 0,
+  }), "complete");
+  assert.equal(initialPlanRedispatchDecision({
+    decision: "plan", gap: 6.022, radius: 0.2, attempt: 0,
+  }), "plan");
+});
+
+test("cargo checkpoint waits fail fast to redispatch when no walk plan is active", () => {
+  assert.equal(traversalCheckpointDecision({
+    passed: false, gap: 6.022, radius: 0.2, attempt: 0, activeWalkPlan: false,
+  }), "redispatch");
+  assert.equal(traversalCheckpointDecision({
+    passed: false, gap: 6.022, radius: 0.2, attempt: 3, activeWalkPlan: false,
+  }), "fail");
+  assert.equal(traversalCheckpointDecision({
+    passed: false, gap: 0.041, radius: 0.2, attempt: 0, activeWalkPlan: false,
+  }), "wait");
+  assert.equal(traversalCheckpointDecision({
+    passed: false, gap: 6.022, radius: 0.2, attempt: 0, activeWalkPlan: true,
+  }), "wait");
+  assert.equal(traversalCheckpointDecision({
+    passed: true, gap: 6.022, radius: 0.2, attempt: 0, activeWalkPlan: false,
+  }), "passed");
 });
 
 test("an unreachable anchor accepts its matching interaction prompt", () => {
