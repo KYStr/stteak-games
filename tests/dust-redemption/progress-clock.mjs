@@ -617,6 +617,12 @@ export function canRetryInteraction(attempt) {
   return attempt < 3;
 }
 
+export function overlayWaitDecision({ visible, enabled }, d, referenceHp) {
+  if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
+  if (referenceHp - d.player?.hp >= 15) return "watchdog";
+  return visible && enabled ? "ready" : false;
+}
+
 export function shouldPauseForDamage(referenceHp, hp, replans) {
   return canReplanWalk(replans) && referenceHp - hp >= 20;
 }

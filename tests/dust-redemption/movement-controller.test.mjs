@@ -11,6 +11,7 @@ import {
   interactionMode,
   interactionStateFrame,
   interactionWaitFrame,
+  overlayWaitFrame,
   traversalPassed,
   progressWaitFrame,
   waitForProgress,
@@ -18,6 +19,7 @@ import {
   pageSteeringMonitorReady,
   pageSteeringCaptured,
   supplyAppliedFrame,
+  useSupplyIfNeeded,
   attachCampaignWalkTraces,
   escortTraceFields,
   pageSteeringInstall,
@@ -41,6 +43,7 @@ import {
   canIntervene,
   canRetryInteraction,
   interactionWaitDecision,
+  overlayWaitDecision,
   canReplanWalk,
   canHoldCoverPause,
   coverExposure,
@@ -1672,6 +1675,42 @@ test("interaction waits match the panel, detect damage and death, or keep waitin
   }
 });
 
+test("overlay waits require a visible enabled control and guard against damage and death", () => {
+  const selector = "#overlay button";
+  const referenceHp = 60;
+  for (const [control, mode, hp, expected] of [
+    ["enabled", "playing", 60, "ready"],
+    ["missing", "playing", 60, false],
+    ["hidden", "playing", 60, false],
+    ["disabled", "playing", 60, false],
+    ["missing", "playing", 46, false],
+    ["missing", "playing", 45, "watchdog"],
+    ["enabled", "playing", 44, "watchdog"],
+    ["enabled", "playing", 0, "dead"],
+    ["enabled", "dead", 60, "dead"],
+  ]) {
+    const d = { mode, player: { hp } };
+    const visible = control !== "missing" && control !== "hidden";
+    const enabled = control !== "missing" && control !== "disabled";
+    const frame = runInNewContext(`(${overlayWaitFrame})`, {
+      dustDiagnostics: () => d,
+      document: {
+        querySelectorAll(value) {
+          assert.equal(value, selector);
+          return control === "missing" ? [] : [{
+            getBoundingClientRect: () => ({ width: 100, height: 30 }),
+            matches: () => !enabled,
+            closest: () => null,
+          }];
+        },
+      },
+      getComputedStyle: () => ({ visibility: visible ? "visible" : "hidden" }),
+    });
+    assert.equal(overlayWaitDecision({ visible, enabled }, d, referenceHp), expected);
+    assert.equal(frame({ selector, referenceHp }), expected);
+  }
+});
+
 test("interaction retry accepts either switch panel and stops immediately on death", async () => {
   for (const [reasons, expectedPresses] of [[["hp-drop", "parley"], 2], [["dead"], 1]]) {
     let presses = 0;
@@ -1734,11 +1773,13 @@ test("interaction cover chooses the closest reachable covered point and returns 
   assert.equal(interactionCoverPoint(clueAnchor, clueAnchor, [clueGuard], []), null);
 });
 
-function fakeInteractionPage({ pose = clueAnchor, hp = 100, prompt = () => "E　Water contract", onWait }) {
+function fakeInteractionPage({
+  pose = clueAnchor, hp = 100, profile, prompt = () => "E　Water contract", onWait,
+}) {
   const d = {
     mode: "playing", player: { ...pose, hp }, camera: 0,
     stats: { itemsUsed: 0 }, challenge: { activeSeconds: 0 },
-    colliders: [clueCoverBox], enemies: [clueGuard],
+    colliders: [clueCoverBox], enemies: [clueGuard], profile,
   };
   const keys = [];
   const held = new Set();
@@ -1815,6 +1856,48 @@ test("a mismatched clue prompt repositions before pressing E", async () => {
     row.matched, row.interactionId,
   ]), [[false, "contract"], [true, "contract"]]);
   assert.equal(rows[1].event, "walkStart");
+});
+
+test("interaction repositions to fresh anchors on prompt mismatch and retry", async () => {
+  const movedAnchors = [{ x: 0, z: 2.25 }, { x: 0, z: 3 }];
+  let resolved = 0;
+  let presses = 0;
+  const { page, keys } = fakeInteractionPage({
+    prompt: ({ z }) => Math.abs(z - movedAnchors[presses].z) < 0.15
+      ? "E　Water contract" : "",
+    onWait(d) {
+      assert.ok(Math.abs(d.player.z - movedAnchors[presses].z) < 0.15);
+      presses++;
+      if (presses === 1) d.player.hp -= 10;
+      else d.mode = "clue";
+    },
+  });
+  assert.equal(await interact(page, "clue", {
+    target: clueAnchor,
+    resolveTarget: async () => movedAnchors[resolved++],
+    promptTitle: "Water contract",
+  }), "clue");
+  assert.deepEqual(keys, ["KeyE", "KeyE"]);
+  assert.equal(resolved, 2);
+  assert.deepEqual(interactionTrace(page).filter((row) => row.event === "walkStart")
+    .map((row) => row.target), movedAnchors);
+});
+
+test("walk-start supply uses an equipped medkit at 37 HP with no medicine upgrades", async () => {
+  const { page, keys } = fakeInteractionPage({
+    hp: 37,
+    profile: {
+      equipment: { item: "medkit" },
+      inventory: { medkit: 1 },
+      supplies: { medicine: 0 },
+    },
+  });
+  assert.equal(await useSupplyIfNeeded(page), true);
+  assert.deepEqual(keys, ["KeyF"]);
+  const [row] = interactionTrace(page).filter((entry) => entry.event === "supplyUse");
+  assert.equal(row.supplies.medkit, 1);
+  assert.equal(row.supplies.medicine, 0);
+  assert.equal(row.suppliesAfter.itemsUsed, 1);
 });
 
 test("interaction supply presses F once and resumes the same E attempt", async () => {

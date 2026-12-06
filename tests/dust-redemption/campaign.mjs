@@ -79,9 +79,18 @@ export async function completeMail(
     );
     await action(p, "mission-close");
   } else {
-    const guard = (await snapshot(p)).enemies.find((e) => e.id === "mail-1");
-    await walk(p, { x: guard.x, z: guard.z + 1.6 }, 0.3);
-    await p.keyboard.press("KeyE");
+    const resolveTarget = async () => {
+      const guard = (await snapshot(p)).enemies.find((e) => e.id === "mail-1");
+      assert.ok(guard?.hp > 0, "mail-1 is alive for handoff negotiation");
+      return { x: guard.x, z: guard.z + 1.6 };
+    };
+    await interact(p, "parley", {
+      target: await resolveTarget(),
+      resolveTarget,
+      radius: 0.3,
+      promptTitle: "向哨兵出示核證記錄與分藥提案",
+      interactionId: "mail-1-negotiation",
+    });
     await action(p, "mission-accept");
     assert.equal((await snapshot(p)).missionFlow.status.handoffAccepted, true);
     console.log("Mail: handoff negotiated");

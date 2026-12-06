@@ -183,6 +183,7 @@ export function interactionStateFrame(
     supplies: {
       itemsUsed: d.stats?.itemsUsed,
       medicine: d.profile?.supplies?.medicine,
+      medkit: d.profile?.inventory?.medkit,
       item: d.profile?.equipment?.item,
       healCharges: d.fieldEffects?.healCharges,
     },
@@ -224,7 +225,7 @@ async function pressSupply(p) {
 }
 
 // Keep the walk-start threshold and equipment policy.
-export async function useSupplyIfNeeded(p, threshold = 30, known) {
+export async function useSupplyIfNeeded(p, threshold = 50, known) {
   const d = known ?? (await snapshot(p));
   if (!d.player || d.player.hp >= threshold || !needsSupply(d)) return false;
   return (await pressSupply(p)).applied;
@@ -332,16 +333,56 @@ export function interactionWaitFrame(
 
 const steeringMouseHeld = new WeakSet();
 
+// Keep the decision in sync with overlayWaitDecision for Playwright serialization.
+export function overlayWaitFrame({ selector, referenceHp }, d = dustDiagnostics()) {
+  if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
+  if (referenceHp - d.player?.hp >= 15) return "watchdog";
+  for (const el of document.querySelectorAll(selector)) {
+    const { width, height } = el.getBoundingClientRect();
+    if (width <= 0 || height <= 0 || getComputedStyle(el).visibility !== "visible")
+      continue;
+    const enabled = !el.matches(":disabled") &&
+      el.closest("[aria-disabled]")?.getAttribute("aria-disabled") !== "true";
+    return enabled ? "ready" : false;
+  }
+  return false;
+}
+
 export async function releaseSteeringMouse(p) {
   if (!steeringMouseHeld.has(p)) return;
   await p.mouse.up();
   steeringMouseHeld.delete(p);
 }
 
-export async function click(p, selector) {
+export async function click(p, selector, { anchor, retryKey } = {}) {
+  const failed = (reason) => assert.fail(`Overlay control ${selector}: ${reason}`);
+  for (let attempt = 1; ; attempt++) {
+    const before = await p.evaluate(interactionStateFrame);
+    const reason = await waitForInteraction(
+      p, { selector, referenceHp: before.hp }, overlayWaitFrame,
+    );
+    if (reason === "ready") break;
+    if (reason === "dead") failed(reason);
+
+    const state = await p.evaluate(interactionStateFrame);
+    if (state.mode === "dead" || state.hp <= 0) failed("dead");
+    const traces = walkTraces.get(p);
+    traces?.poll.append(traces.nextId, [{
+      ...state, event: "overlayWatchdog", selector, reason, attempt,
+      drop: before.hp - state.hp,
+    }]);
+    if (state.mode === "playing" && state.hp < 50 &&
+        state.supplies.itemsUsed === 0 && state.supplies.item) {
+      const { state: after } = await pressSupply(p);
+      if (after.mode === "dead" || after.hp <= 0) failed("dead");
+    }
+    if (!anchor || !retryKey || !canRetryInteraction(attempt)) failed(reason);
+    await walk(p, anchor);
+    await p.evaluate(blurActiveElement);
+    await p.keyboard.press(retryKey);
+  }
+
   const target = p.locator(selector).filter({ visible: true }).first();
-  await target.waitFor({ state: "visible" });
-  assert.equal(await target.isEnabled(), true, `disabled control ${selector}`);
   // Static inspection scenes deliberately skip WebGL submissions. Under shared
   // SwiftShader Chrome's frame-based stability poll can stall even on an
   // unchanged button. Scroll, validate the actual hit target, then send native
@@ -356,14 +397,14 @@ export async function click(p, selector) {
     const point = { x: left + width / 2, y: top + height / 2 };
     const hit = document.elementFromPoint(point.x, point.y);
     return { width, height, point, unobstructed: hit === el || el.contains(hit) };
-  });
+  }, undefined, { timeout: 15000 });
   assert.ok(width > 0 && height > 0, `visible bounds ${selector}`);
   assert.equal(unobstructed, true, `unobstructed control ${selector}`);
   await releaseSteeringMouse(p);
   await p.mouse.click(point.x, point.y);
 }
-export async function action(p, a, extra = "") {
-  await click(p, `#overlay [data-action="${a}"]:not(:disabled)${extra}`);
+export async function action(p, a, extra = "", options) {
+  await click(p, `#overlay [data-action="${a}"]:not(:disabled)${extra}`, options);
 }
 export async function mode(p, expected) {
   const result = await p.waitForFunction(
@@ -377,10 +418,10 @@ export async function mode(p, expected) {
     await result.dispose();
   }
 }
-async function waitForInteraction(p, config) {
+async function waitForInteraction(p, config, frame = interactionWaitFrame) {
   try {
     const result = await p.waitForFunction(
-      interactionWaitFrame, config, { polling: "raf", timeout: 15000 },
+      frame, config, { polling: "raf", timeout: 15000 },
     );
     try {
       return await result.jsonValue();
@@ -406,7 +447,7 @@ export async function interact(p, expected, options = {}) {
   const trace = (event, state, details = {}) => {
     traces.poll.append(traces.nextId, [{ ...state, event, ...details }]);
   };
-  const { target, radius = 0.05, promptTitle, interactionId } = options;
+  const { target, resolveTarget, radius = 0.05, promptTitle, interactionId } = options;
   const read = (blur = false) =>
     p.evaluate(interactionStateFrame, { promptTitle, interactionId, blur });
 
@@ -422,13 +463,14 @@ export async function interact(p, expected, options = {}) {
       anchor ??= state.pos;
       if (promptTitle !== undefined) trace("interactionPrompt", state, { attempt });
       if (state.matched) break;
-      assert.ok(target && canRetryInteraction(check),
+      assert.ok((target || resolveTarget) && canRetryInteraction(check),
         `Expected interaction prompt ${JSON.stringify(promptTitle)}, got ${JSON.stringify(state.prompt)}`);
       if (allowSupply && state.hp < 50 && state.supplies.itemsUsed === 0) {
         checkAlive((await pressSupply(p)).state);
         allowSupply = false;
       }
-      await walk(p, target, radius);
+      if (resolveTarget) anchor = await resolveTarget();
+      await walk(p, anchor, radius);
     }
 
     let referenceHp = state.hp;
@@ -471,10 +513,11 @@ export async function interact(p, expected, options = {}) {
         checkAlive((await pressSupply(p)).state);
         allowSupply = false;
       }
-      if (coverPoint && !target) await walk(p, anchor, radius);
+      if (coverPoint && !target && !resolveTarget) await walk(p, anchor, radius);
     }
     if (!canRetryInteraction(attempt)) assertExpected(state.mode);
-    if (target) await walk(p, target, radius);
+    if (resolveTarget) anchor = await resolveTarget();
+    if (target || resolveTarget) await walk(p, anchor, radius);
   }
 }
 export function fieldStepReadyFrame(step) {
@@ -990,7 +1033,7 @@ async function walkRoute(
   }
   const from = d.player;
   referenceHp ??= from.hp;
-  await useSupplyIfNeeded(p, 30, d);
+  await useSupplyIfNeeded(p, undefined, d);
   let path = planWalk(d, target, radius);
   if (!useCache && !pad) {
     const touch = await p.locator("body").evaluate((el) => el.classList.contains("touch"));
