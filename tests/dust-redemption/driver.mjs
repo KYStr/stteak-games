@@ -3,6 +3,7 @@ import {
   WaypointProgress,
   pollAwarePressure,
   subdividePath,
+  updatePollInterval,
 } from "./progress-clock.mjs";
 import assert from "node:assert/strict";
 import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
@@ -21,7 +22,6 @@ export const snapshot = (p) => p.evaluate(() => dustDiagnostics());
 export function movementFieldsOf(d = dustDiagnostics()) {
   const {
     mode,
-    mission,
     player,
     camera,
     challenge,
@@ -32,17 +32,13 @@ export function movementFieldsOf(d = dustDiagnostics()) {
   } = d;
   const traversal = field?.traversal,
     onward = field?.onward;
-  const pickMembers = (members) =>
-    members?.map(({ id, state, position }) => ({ id, state, position }));
   return {
     mode,
-    mission,
     player: player
       ? {
           x: player.x,
           z: player.z,
           hp: player.hp,
-          handsOccupied: player.handsOccupied,
         }
       : null,
     camera,
@@ -64,14 +60,27 @@ export function movementFieldsOf(d = dustDiagnostics()) {
           }
         : null,
       onward: onward
-        ? { following: onward.following, members: pickMembers(onward.members) }
+        ? {
+            following: onward.following,
+            members: onward.following
+              ? onward.members?.map(({ position }) => ({ position }))
+              : undefined,
+          }
         : null,
       state: {
         progress: { "night-escort": field?.state?.progress?.["night-escort"] },
       },
     },
     nightFlow: nightFlow?.party
-      ? { party: { members: pickMembers(nightFlow.party.members) ?? [] } }
+      ? {
+          party: {
+            members:
+              nightFlow.party.members?.map(({ state, position }) => ({
+                state,
+                position,
+              })) ?? [],
+          },
+        }
       : null,
   };
 }
@@ -289,14 +298,40 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     await p.mouse.move(cx, cy);
     await p.mouse.down();
     let retry = false,
-      lastPollSeconds = 0;
+      pollInterval,
+      lastPollWall,
+      lastPollSim,
+      heldPressure = 0;
+    const pollTrace = [];
+    const center = async () => {
+      await p.mouse.move(cx, cy);
+      heldPressure = 0;
+    };
     // The onward corner callback reads colliders, so onSample walks use full polls.
     const sample = onSample ? snapshot : movementSnapshot;
-    const poll = async () => {
-      if (lastPollSeconds > 0.25) await p.mouse.move(cx, cy);
+    const poll = async (waypoint) => {
       const started = Date.now();
       const state = await sample(p);
-      lastPollSeconds = (Date.now() - started) / 1000;
+      const finished = Date.now(),
+        sim = state.challenge?.activeSeconds;
+      // Include the input and wait between snapshots in the hold interval.
+      pollInterval = updatePollInterval(
+        pollInterval,
+        (finished - (lastPollWall ?? started)) / 1000,
+      );
+      pollTrace.push({
+        wallMs: finished - started,
+        simGapBefore:
+          lastPollSim == null || sim == null ? null : sim - lastPollSim,
+        gap: state.player
+          ? Math.hypot(waypoint.x - state.player.x, waypoint.z - state.player.z)
+          : null,
+        pressure: heldPressure,
+        centered: heldPressure === 0,
+      });
+      if (pollTrace.length > 200) pollTrace.shift();
+      lastPollWall = finished;
+      lastPollSim = sim;
       return state;
     };
     try {
@@ -311,7 +346,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             30,
         });
         for (;;) {
-          d = await poll();
+          d = await poll(waypoint);
           if (completedEscortWaypoint(d, target)) {
             assert.equal(
               d.mode,
@@ -324,9 +359,9 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           assert.equal(d.mode, "playing");
           const resumed = onSample && (await onSample(d));
           if (resumed) {
-            await p.mouse.move(cx, cy);
+            await center();
             await p.mouse.down();
-            d = await poll();
+            d = await poll(waypoint);
           }
           if (needsSupply(d)) await p.keyboard.press("KeyF");
           const dx = waypoint.x - d.player.x,
@@ -339,22 +374,22 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             suspended: waiting || resumed,
           });
           if (waiting) {
-            await p.mouse.move(cx, cy);
+            await center();
             await p.waitForTimeout(180);
             continue;
           }
           if (stalled) {
             if (replans >= 2) {
-              await p.mouse.move(cx, cy);
+              await center();
               const full = await snapshot(p);
               assert.ok(
                 replans < 2,
-                `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, waypoint, target, colliders: full.colliders })}`,
+                `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, waypoint, target, colliders: full.colliders, pollTrace })}`,
               );
             }
             // Release and re-acquire the real stick, briefly retrace the last
             // certified segment, then plan again from current collision bounds.
-            await p.mouse.move(cx, cy);
+            await center();
             await p.mouse.up();
             await p.mouse.down();
             const rx = previous.x - d.player.x,
@@ -381,12 +416,13 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           const pressure = pollAwarePressure(
             gap,
             d.field.traversal?.type === "push",
-            lastPollSeconds,
+            pollInterval,
           );
           await p.mouse.move(
             cx + ((dx * Math.cos(a) - dz * Math.sin(a)) / gap) * r * pressure,
             cy + ((dx * Math.sin(a) + dz * Math.cos(a)) / gap) * r * pressure,
           );
+          heldPressure = pressure;
           await p.waitForTimeout(Math.max(50, Math.min(120, (gap / 5) * 700)));
         }
         previous = waypoint;
@@ -395,7 +431,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       // Neutralize the real stick before releasing capture. A slow software
       // render can otherwise leave the last deflection active past the sampled
       // arrival position while the pointer-up command is being delivered.
-      await p.mouse.move(cx, cy);
+      await center();
       await p.mouse.up();
     }
     if (retry) return walk(p, target, radius, replans + 1, onSample);
@@ -408,7 +444,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     ) {
       assert.ok(
         replans < 2,
-        `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans })}`,
+        `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans, pollTrace })}`,
       );
       return walk(p, target, radius, replans + 1, onSample);
     }

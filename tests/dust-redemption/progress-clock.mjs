@@ -62,6 +62,10 @@ export function stickPressure(gap, pushing = false) {
   return Math.min(pushing ? 0.4 : 1, gap / 1.6);
 }
 
+export function updatePollInterval(previous, sample) {
+  return previous === undefined ? sample : 0.5 * previous + 0.5 * sample;
+}
+
 export function pollAwarePressure(gap, pushing, pollSeconds) {
   return Math.min(
     stickPressure(gap, pushing),

@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { movementFieldsOf } from "./driver.mjs";
+import { movementFieldsOf, walk } from "./driver.mjs";
 import {
   pollAwarePressure,
   stickPressure,
   subdividePath,
+  updatePollInterval,
   WaypointProgress,
 } from "./progress-clock.mjs";
 
@@ -136,8 +137,7 @@ test("movement diagnostics retain only the fields used by analog polls", () => {
   };
   assert.deepEqual(movementFieldsOf(diagnostics), {
     mode: "playing",
-    mission: "night",
-    player,
+    player: { x: 1, z: 2, hp: 40 },
     camera: 1,
     challenge: { activeSeconds: 4 },
     stats: { itemsUsed: 0 },
@@ -145,10 +145,12 @@ test("movement diagnostics retain only the fields used by analog polls", () => {
     field: {
       active: "night-escort",
       traversal,
-      onward: { following: true, members: [member] },
+      onward: { following: true, members: [{ position: member.position }] },
       state: { progress },
     },
-    nightFlow: { party: { members: [member] } },
+    nightFlow: {
+      party: { members: [{ state: member.state, position: member.position }] },
+    },
   });
   const absent = movementFieldsOf({
     ...diagnostics,
@@ -164,6 +166,90 @@ test("movement diagnostics retain only the fields used by analog polls", () => {
     onward: null,
     state: { progress: { "night-escort": undefined } },
   });
+});
+
+for (const pollSeconds of [0.7, 2.5]) {
+  test(`held EMA-capped pressure converges with ${pollSeconds}s polls`, () => {
+    const route = subdividePath([
+      { x: 0, z: 0 },
+      { x: 7, z: 0 },
+    ]);
+    let x = 0,
+      sim = 0,
+      ema;
+    for (const waypoint of route) {
+      const progress = new WaypointProgress();
+      let gap = Math.abs(waypoint.x - x);
+      for (let poll = 0; gap >= 0.06 && poll < 20; poll++) {
+        assert.equal(progress.observe(gap, sim), false);
+        ema = updatePollInterval(ema, pollSeconds);
+        const pressure = pollAwarePressure(gap, false, ema);
+        assert.ok(pressure <= gap / (5 * Math.max(0.12, ema)));
+        // Use 4m/s so steady capped progress takes multiple observations.
+        x += Math.sign(waypoint.x - x) * pressure * 4 * pollSeconds;
+        sim += pollSeconds;
+        assert.ok(x - waypoint.x <= 0.75);
+        gap = Math.abs(waypoint.x - x);
+      }
+      assert.ok(gap < 0.06);
+      assert.equal(progress.observe(gap, sim), false);
+    }
+    assert.ok(Math.abs(x - route.at(-1).x) < 0.06);
+  });
+}
+
+test("poll interval gives equal weight to the previous EMA and the new sample", () => {
+  const first = updatePollInterval(undefined, 0.5);
+  assert.equal(first, 0.5);
+  assert.equal(updatePollInterval(updatePollInterval(first, 2.5), 0.5), 1);
+});
+
+test("analog driver keeps the stick deflected through slow snapshots", async (t) => {
+  let wall = 0,
+    x = 0,
+    pointerX = 50,
+    movementPolls = 0;
+  t.mock.method(Date, "now", () => wall);
+  const activePolls = [];
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: {
+      move: async (nextX) => {
+        pointerX = nextX;
+      },
+      down: async () => {},
+      up: async () => {},
+    },
+    waitForTimeout: async () => {},
+    evaluate: async (read) => {
+      if (read === movementFieldsOf) {
+        assert.ok(++movementPolls <= 20);
+        const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
+        activePolls.push(pressure);
+        wall += 700;
+        x += pressure * 4 * 0.7;
+      }
+      const state = {
+        mode: "playing",
+        player: { x, z: 0, hp: 100 },
+        challenge: { activeSeconds: wall / 1000 },
+        field: {},
+        stats: { itemsUsed: 0 },
+        camera: 0,
+        colliders: [],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+  await walk(page, { x: 0.75, z: 0 }, 0);
+  assert.equal(activePolls[0], 0);
+  assert.ok(activePolls.length > 2);
+  assert.ok(activePolls.slice(1).every((pressure) => pressure > 0));
+  assert.ok(Math.abs(x - 0.75) < 0.06);
+  assert.equal(pointerX, 50);
 });
 
 test("stationary and circular-orbit gaps stall after two simulated seconds", () => {
