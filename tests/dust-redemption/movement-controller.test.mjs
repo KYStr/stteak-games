@@ -8,6 +8,8 @@ import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
   pageSteeringInstall,
+  pageSteeringReplan,
+  pageSteeringStartCoverPause,
   pageSteeringSetPaused,
   pageSteeringStatus,
   pageSteeringStop,
@@ -17,6 +19,8 @@ import {
   arrivalBeforeDeath,
   WalkTrace,
   canReplanWalk,
+  canHoldCoverPause,
+  coverExposure,
   enemyTelegraphsClear,
   shouldPauseForDamage,
   lookaheadPoint,
@@ -959,6 +963,9 @@ test("serialized page controller steers only the trusted pointer and releases it
     arrivalTol: 0.06,
     pushing: false,
     steeringSource: steeringDecision.toString(),
+    coverExposureSource: coverExposure.toString(),
+    coverPauseSource: canHoldCoverPause.toString(),
+    telegraphsClearSource: enemyTelegraphsClear.toString(),
     tickMs: 50,
   });
   assert.equal(installed.armed, true);
@@ -982,13 +989,37 @@ test("serialized page controller steers only the trusted pointer and releases it
   assert.equal(events.at(-1).clientY, 45);
   assert.equal(evaluate(pageSteeringStatus).pressuredTicks, 1);
   evaluate(pageSteeringSetPaused, false);
-  state.player = { ...state.player, x: 3.25 };
+
+  state.enemies = [{ shotLineClear: true, state: "telegraph", windup: 0.5 }];
+  assert.equal(evaluate(pageSteeringStartCoverPause), false);
+  state.enemies[0].shotLineClear = false;
+  assert.equal(evaluate(pageSteeringStartCoverPause), true);
+  assert.equal(events.at(-1).clientX, 60);
+  assert.equal(evaluate(pageSteeringStatus).coverPaused, true);
+  state.challenge.activeSeconds = 0.5;
+  state.player.hp = 99;
+  tick();
+  assert.equal(evaluate(pageSteeringStatus).coverPaused, false);
+  assert.notEqual(events.at(-1).clientX, 60);
+  evaluate(pageSteeringReplan, [state.player, end]);
+
+  state.player = { ...state.player, x: 3.25, hp: 100 };
   tick();
 
   const stopped = evaluate(pageSteeringStop, "released");
   assert.equal(stopped.arrived, true);
   assert.equal(stopped.stopReason, "arrived");
-  assert.equal(stopped.trace.length, 4);
+  assert.equal(stopped.trace.length, 8);
+  assert.deepEqual(
+    Array.from(stopped.trace).filter((row) => row.event).map(
+      ({ event, simTime, hp, exposed }) => ({ event, simTime, hp, exposed }),
+    ),
+    [
+      { event: "coverPauseStart", simTime: 0.48, hp: 100, exposed: false },
+      { event: "coverPauseEnd", simTime: 0.5, hp: 99, exposed: false },
+      { event: "replan", simTime: 0.5, hp: 99, exposed: false },
+    ],
+  );
   assert.equal(stopped.trace.at(-1).hp, 100);
   assert.equal(stopped.trace.at(-1).mode, "playing");
   assert.ok(stopped.trace.at(-1).gap <= 0.06);
@@ -1015,6 +1046,32 @@ test("cover waits for active enemy aim telegraphs to clear", () => {
   assert.equal(enemyTelegraphsClear([]), true);
 });
 
+test("exposed damage pauses are rejected so steering can continue", () => {
+  for (const enemies of [undefined, [{}], [{ shotLineClear: true }]]) {
+    assert.equal(canHoldCoverPause({ simTime: 10, hp: 80, exposed: coverExposure(enemies) }), false);
+  }
+});
+
+test("a covered position allows a damage pause", () => {
+  for (const enemies of [[], [{ shotLineClear: false, state: "telegraph", windup: 0.5 }]]) {
+    assert.equal(canHoldCoverPause({ simTime: 10, hp: 80, exposed: coverExposure(enemies) }), true);
+  }
+});
+
+test("a damage pause aborts on the first HP drop or loss of cover", () => {
+  const start = { simTime: 10, hp: 80, exposed: false };
+  assert.equal(canHoldCoverPause({ ...start, simTime: 10.01 }, start), true);
+  assert.equal(canHoldCoverPause({ ...start, simTime: 10.01, hp: 79 }, start), false);
+  assert.equal(canHoldCoverPause({ ...start, simTime: 10.01, exposed: true }, start), false);
+});
+
+test("a damage pause ends at five simulation seconds", () => {
+  const start = { simTime: 10, hp: 80, exposed: false };
+  assert.equal(canHoldCoverPause({ ...start, simTime: 14.999 }, start), true);
+  assert.equal(canHoldCoverPause({ ...start, simTime: 15 }, start), false);
+  assert.equal(canHoldCoverPause({ ...start, simTime: 16 }, start), false);
+});
+
 test("a third damage trigger cannot replan the walk", () => {
   assert.equal(shouldPauseForDamage(80, 60, 1), true);
   assert.equal(canReplanWalk(2), false);
@@ -1033,7 +1090,7 @@ test("the campaign trace keeps the latest 2000 rows across walks", () => {
   assert.equal(trace.rows.at(-1).simTime, 2099);
 });
 
-test("the walk monitor neutralizes on damage and replans after aim clears", async () => {
+test("the walk monitor replans on exposed damage while steering stays armed", async () => {
   let simTime = 0;
   let position = 0;
   let hp = 100;
@@ -1051,25 +1108,25 @@ test("the walk monitor neutralizes on damage and replans after aim clears", asyn
       up: async () => { armed = false; },
     },
     waitForTimeout: async (ms) => {
-      if (simTime === 0) {
-        assert.equal(ms, 1000);
-        assert.equal(armed, true);
-        position = 2;
-        hp = 80;
-      } else {
-        assert.equal(ms, 50);
-        assert.equal(armed, false);
-      }
+      assert.equal(ms, 1000);
+      assert.equal(simTime, 0);
+      assert.equal(armed, true);
+      position = 2;
+      hp = 80;
       simTime++;
     },
     evaluate: async (read, payload) => {
       if (read === pageSteeringInstall) {
         installedRoutes.push(payload.route);
-        if (installedRoutes.length === 2) {
-          assert.equal(simTime, 2);
-          position = 10;
-        }
         return { active: true };
+      }
+      if (read === pageSteeringStartCoverPause) return false;
+      if (read === pageSteeringReplan) {
+        assert.equal(simTime, 1);
+        assert.equal(armed, true);
+        installedRoutes.push(payload);
+        position = 10;
+        return;
       }
       if (read === pageSteeringStatus) return { ticks: 1, pointerId: 1 };
       if (read === pageSteeringStop) {
@@ -1081,7 +1138,7 @@ test("the walk monitor neutralizes on damage and replans after aim clears", asyn
         player: { x: position, z: 0, hp },
         camera: 0,
         challenge: { activeSeconds: simTime },
-        enemies: simTime === 1 ? [{ state: "telegraph", windup: 0.5 }] : [],
+        enemies: [{ shotLineClear: true, state: "telegraph", windup: 0.5 }],
         stats: { itemsUsed: 0 },
         colliders: [],
       };
@@ -1090,7 +1147,7 @@ test("the walk monitor neutralizes on damage and replans after aim clears", asyn
   };
 
   await walk(page, { x: 10, z: 0 }, 0);
-  assert.deepEqual(stopReasons, ["damage", "released"]);
+  assert.deepEqual(stopReasons, ["released"]);
   assert.deepEqual(installedRoutes.map((route) => route[0]), [
     { x: 0, z: 0 }, { x: 2, z: 0 },
   ]);

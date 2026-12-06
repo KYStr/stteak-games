@@ -3,6 +3,8 @@ import {
   WaypointProgress,
   WalkTrace,
   canReplanWalk,
+  canHoldCoverPause,
+  coverExposure,
   enemyTelegraphsClear,
   nearestPathPoint,
   shouldPauseForDamage,
@@ -248,7 +250,9 @@ export function pageSteeringInstall({
   pushing,
   steeringSource,
   tickMs,
-  stopAtSim = Infinity,
+  coverExposureSource,
+  coverPauseSource,
+  telegraphsClearSource,
 }) {
   const pad = document.querySelector("#move-pad");
   if (!pad || typeof dustDiagnostics !== "function")
@@ -259,6 +263,24 @@ export function pageSteeringInstall({
 
   window.__dustSteer?.stop("replaced");
   const decide = eval(`(${steeringSource})`);
+  const isExposed = eval(`(${coverExposureSource})`);
+  const canHold = eval(`(${coverPauseSource})`);
+  const aimClear = eval(`(${telegraphsClearSource})`);
+
+  function coverSample({ player, challenge, enemies }) {
+    return {
+      simTime: challenge.activeSeconds,
+      hp: player.hp,
+      exposed: isExposed(enemies),
+      x: player.x,
+      z: player.z,
+    };
+  }
+
+  function endCoverPause(sample) {
+    state.coverPause = null;
+    state.trace.push({ event: "coverPauseEnd", ...sample });
+  }
   const state = {
     active: true,
     path: route,
@@ -275,6 +297,22 @@ export function pageSteeringInstall({
     stopReason: null,
     arrived: false,
     paused: false,
+    coverPause: null,
+    startCoverPause() {
+      const diagnostics = dustDiagnostics();
+      const sample = coverSample(diagnostics);
+      if (!state.active || diagnostics.mode !== "playing" || !canHold(sample))
+        return false;
+      state.coverPause = sample;
+      state.trace.push({ event: "coverPauseStart", ...sample });
+      dispatch("pointermove");
+      return true;
+    },
+    replan(path) {
+      state.trace.push({ event: "replan", ...coverSample(dustDiagnostics()) });
+      state.path = path;
+      state.target = path.at(-1);
+    },
     ticks: 0,
     pressuredTicks: 0,
     lastGap: null,
@@ -285,11 +323,15 @@ export function pageSteeringInstall({
       state.active = false;
       state.stopReason = reason;
       try {
-        dispatch("pointerup");
-      } catch {
-        state.stopReason = "error";
+        if (state.coverPause) endCoverPause(coverSample(dustDiagnostics()));
       } finally {
-        state.down = false;
+        try {
+          dispatch("pointerup");
+        } catch {
+          state.stopReason = "error";
+        } finally {
+          state.down = false;
+        }
       }
     },
   };
@@ -321,7 +363,8 @@ export function pageSteeringInstall({
   function tick() {
     state.ticks++;
     try {
-      const { mode, player, camera, challenge, field } = dustDiagnostics();
+      const diagnostics = dustDiagnostics();
+      const { mode, player, camera, challenge, field, enemies } = diagnostics;
       const simTime = challenge.activeSeconds;
       if (state.lastSim !== null && simTime > state.lastSim) {
         const delta = simTime - state.lastSim;
@@ -329,13 +372,19 @@ export function pageSteeringInstall({
       }
       state.lastSim = simTime;
       state.lastPos = { x: player.x, z: player.z };
-      const gap = Math.hypot(target.x - player.x, target.z - player.z);
+      if (state.coverPause) {
+        const sample = coverSample(diagnostics);
+        if (!canHold(sample, state.coverPause) || aimClear(enemies))
+          endCoverPause(sample);
+        else state.coverPause.hp = sample.hp;
+      }
+      const gap = Math.hypot(state.target.x - player.x, state.target.z - player.z);
       state.lastGap = gap;
       let pressure = 0;
       let stopReason;
       let nearest;
       try {
-        if (!state.paused && gap <= arrivalTol && player.hp > 0) {
+        if (!state.paused && !state.coverPause && gap <= arrivalTol && player.hp > 0) {
           state.arrived = true;
           stopReason = "arrived";
         } else if (mode === "dead" || player.hp <= 0) {
@@ -344,13 +393,11 @@ export function pageSteeringInstall({
           stopReason = "error";
         } else if (mode !== "playing" && mode !== "town-walk") {
           stopReason = "mode";
-        } else if (simTime >= stopAtSim) {
-          stopReason = "cover-timeout";
-        } else if (state.paused) {
+        } else if (state.paused || state.coverPause) {
           dispatch("pointermove");
         } else {
           const decision = decide(
-            route,
+            state.path,
             player,
             Math.max(0.12, state.ema ?? 0.48),
             pushing || field?.traversal?.type === "push",
@@ -384,7 +431,8 @@ export function pageSteeringInstall({
           crossTrack: nearest?.distance ?? null,
           remainingDistance: nearest?.remainingDistance,
         });
-        if (state.trace.length > 2000) state.trace.shift();
+        if (state.trace.length > 2000)
+          state.trace.splice(0, state.trace.length - 2000);
       }
       if (stopReason) state.stop(stopReason);
     } catch {
@@ -407,14 +455,26 @@ export function pageSteeringStop(reason) {
 }
 
 export function pageSteeringStatus() {
-  const { ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap } =
-    window.__dustSteer;
-  return { ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap };
+  const {
+    ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap, coverPause,
+  } = window.__dustSteer;
+  return {
+    ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap,
+    coverPaused: Boolean(coverPause),
+  };
 }
 
 export function pageSteeringSetPaused(paused) {
   const state = window.__dustSteer;
   if (state?.active) state.paused = paused;
+}
+
+export function pageSteeringStartCoverPause() {
+  return window.__dustSteer.startCoverPause();
+}
+
+export function pageSteeringReplan(route) {
+  window.__dustSteer.replan(route);
 }
 
 const walkTraces = new WeakMap();
@@ -498,7 +558,7 @@ async function walkRoute(
   }
   const from = d.player;
   referenceHp ??= from.hp;
-  let path = planWalk(d, target, radius);
+  const path = planWalk(d, target, radius);
   if (
     await p.locator("body").evaluate((el) => el.classList.contains("touch"))
   ) {
@@ -734,14 +794,16 @@ async function walkRoute(
     };
     const runPageSteering = async () => {
       const arrivalTol = 0.06;
-      const install = async (steeringRoute = route, stopAtSim) => {
+      const install = async () => {
         const installed = await p.evaluate(pageSteeringInstall, {
-          route: steeringRoute,
-          target: steeringRoute.at(-1),
-          stopAtSim,
+          route,
+          target: route.at(-1),
           arrivalTol,
           pushing: d.field?.traversal?.type === "push",
           steeringSource: steeringDecision.toString(),
+          coverExposureSource: coverExposure.toString(),
+          coverPauseSource: canHoldCoverPause.toString(),
+          telegraphsClearSource: enemyTelegraphsClear.toString(),
           tickMs: 50,
         });
         if (!installed.active) return false;
@@ -812,63 +874,26 @@ async function walkRoute(
         if (shouldPauseForDamage(referenceHp, d.player.hp, replans)) {
           referenceHp = d.player.hp;
           replans++;
-          const deadline = d.challenge.activeSeconds + 10;
-          await stopPage("damage");
-          await center();
-          await p.mouse.up();
-
-          const full = await snapshot(p);
-          // Interior planner points route around collider corners. Subdivided
-          // steering points and the destination are not cover waypoints.
-          const cover = path.slice(1, -1).reduce((closest, point) => {
-            const gap = Math.hypot(point.x - full.player.x, point.z - full.player.z);
-            return gap <= 2 && (!closest || gap < closest.gap)
-              ? { point, gap }
-              : closest;
-          }, null);
-          let coverRoute;
-          if (full.mode === "playing" && cover?.gap > arrivalTol) {
-            try {
-              coverRoute = planWalk(full, cover.point, 0);
-            } catch (error) {
-              if (!(error instanceof NoReachableRouteError)) throw error;
+          if (await p.evaluate(pageSteeringStartCoverPause)) {
+            // Page ticks release the pause independently of monitor round trips.
+            while (true) {
+              const coverReading = await readMonitor();
+              if (coverReading.result) return coverReading.result;
+              clock.observe(d);
+              if (!coverReading.status.coverPaused) break;
+              await p.waitForTimeout(50);
             }
-          }
-          let movingToCover =
-            coverRoute && full.challenge.activeSeconds < deadline &&
-            (await install(coverRoute, deadline));
-          while (true) {
-            d = (await poll()).state;
-            if (reachedSheet(d, target)) return "complete";
-            assertPlaying(d);
-            clock.observe(d);
-            const sim = d.challenge.activeSeconds;
-            if (movingToCover) {
-              const coverStatus = await p.evaluate(pageSteeringStatus);
-              if (coverStatus.stopReason || sim >= deadline) {
-                await stopPage("cover");
-                await center();
-                await p.mouse.up();
-                movingToCover = false;
-              }
-            }
-            if (
-              sim >= deadline ||
-              (!movingToCover && enemyTelegraphsClear(d.enemies))
-            ) break;
-            await p.waitForTimeout(50);
           }
 
           d = await snapshot(p);
           if (reachedSheet(d, target)) return "complete";
           assertPlaying(d);
           clock.observe(d);
-          path = planWalk(d, target, radius);
-          route = [path[0], ...subdividePath(path)];
+          const replannedPath = planWalk(d, target, radius);
+          route = [replannedPath[0], ...subdividePath(replannedPath)];
           end = route.at(-1);
-          if (!(await install())) return "fallback";
+          await p.evaluate(pageSteeringReplan, route);
           monitorCycles = 0;
-          paused = false;
           progress = new WaypointProgress();
           steeringFrom = d.player;
           continue;

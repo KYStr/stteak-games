@@ -442,6 +442,16 @@ export function enemyTelegraphsClear(enemies = []) {
   return !enemies.some((enemy) => enemy.state === "telegraph" && enemy.windup > 0);
 }
 
+export function coverExposure(enemies) {
+  return !Array.isArray(enemies) ||
+    enemies.some((enemy) => enemy?.shotLineClear !== false);
+}
+
+export function canHoldCoverPause({ simTime, hp, exposed }, start) {
+  return !exposed && hp > 0 &&
+    (!start || (hp >= start.hp && simTime < start.simTime + 5));
+}
+
 export class WalkTrace {
   rows = [];
 
