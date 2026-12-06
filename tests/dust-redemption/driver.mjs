@@ -370,7 +370,7 @@ export function pageSteeringInstall({
           mode,
           x: player.x,
           z: player.z,
-          crossTrack: nearest?.distance,
+          crossTrack: nearest?.distance ?? null,
           remainingDistance: nearest?.remainingDistance,
         });
         if (state.trace.length > 200) state.trace.shift();
@@ -505,8 +505,10 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         simCycleEMA: simCycleEMA ?? null,
         simCycleWorst,
         lookahead: steering?.lookahead ?? null,
+        crossTrack: steering?.nearest.distance ?? null,
         remainingDistance: steering?.nearest.remainingDistance ?? null,
         gap: steering?.distToArrival ?? null,
+        hp: state.player?.hp ?? null,
         pressure: heldPressure,
         nextPressure: 0,
       });
@@ -575,7 +577,8 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       if (!pageInstalled) return;
       const stopped = await p.evaluate(pageSteeringStop, reason);
       pageInstalled = false;
-      pageTrace = stopped?.trace;
+      if (stopped?.trace)
+        pageTrace = [...(pageTrace ?? []), ...stopped.trace].slice(-200);
     };
     const runCdpSteering = async () => {
       await center();
@@ -679,24 +682,28 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     };
     const runPageSteering = async () => {
       const arrivalTol = 0.06;
-      const installed = await p.evaluate(pageSteeringInstall, {
-        route,
-        target: end,
-        arrivalTol,
-        pushing: d.field?.traversal?.type === "push",
-        steeringSource: steeringDecision.toString(),
-        tickMs: 50,
-      });
-      if (!installed.active) return "fallback";
-      pageInstalled = true;
-      await center();
-      await p.mouse.down();
+      const install = async () => {
+        const installed = await p.evaluate(pageSteeringInstall, {
+          route,
+          target: end,
+          arrivalTol,
+          pushing: d.field?.traversal?.type === "push",
+          steeringSource: steeringDecision.toString(),
+          tickMs: 50,
+        });
+        if (!installed.active) return false;
+        pageInstalled = true;
+        await center();
+        await p.mouse.down();
+        return true;
+      };
+      if (!(await install())) return "fallback";
 
       const progress = new WaypointProgress();
       const budgetFor = segmentBudget();
       let monitorCycles = 0,
         paused = false;
-      while (route.length > 1) {
+      const readMonitor = async () => {
         const { state, steering } = await poll();
         d = state;
         const status = await p.evaluate(pageSteeringStatus);
@@ -704,7 +711,8 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           d.mode !== "playing" || status.arrived || status.stopReason;
         if (terminal) {
           await stopPage("terminal");
-          if (arrivalBeforeDeath(pageTrace ?? [], arrivalTol)) return "arrived";
+          if (arrivalBeforeDeath(pageTrace ?? [], arrivalTol))
+            return { result: "arrived" };
           if (d.mode === "playing" && status.stopReason === "death")
             d = await sample(p);
         }
@@ -713,14 +721,29 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             d,
             "completed waypoint cannot hide a death or interruption",
           );
-          return "complete";
+          return { result: "complete" };
         }
-        if (reachedSheet(d, target)) return "complete";
+        if (reachedSheet(d, target)) return { result: "complete" };
         assertPlaying(d);
         if (terminal)
           throw Error(`Page steering stopped: ${status.stopReason ?? "arrived"}`);
+        return { steering, status };
+      };
+      while (route.length > 1) {
+        let reading = await readMonitor();
+        if (reading.result) return reading.result;
+        const intervened = onSample && (await onSample(d));
+        if (intervened) {
+          await stopPage("onsample");
+          if (!(await install())) return "fallback";
+          monitorCycles = 0;
+          paused = false;
+          reading = await readMonitor();
+          if (reading.result) return reading.result;
+        }
         if (needsSupply(d)) await p.keyboard.press("KeyF");
 
+        const { steering, status } = reading;
         const { nearest, lookahead, distToArrival } = steering;
         const waiting = trailingFollowers(d, route[nearest.segment + 1]);
         if (waiting !== paused) {
@@ -732,7 +755,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         const stalled = progress.observe(
           Math.max(nearest.remainingDistance, distToArrival),
           d.challenge.activeSeconds,
-          { suspended: waiting },
+          { suspended: waiting || intervened },
         );
         const displacement = Math.hypot(d.player.x - from.x, d.player.z - from.z);
         if (!waiting) monitorCycles++;
@@ -768,10 +791,10 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       return "arrived";
     };
     try {
-      const result = onSample ? "cdp" : await runPageSteering();
+      const result = await runPageSteering();
       if (result === "complete") return;
-      if (result === "fallback" || result === "cdp") {
-        pageFallback = result === "fallback";
+      if (result === "fallback") {
+        pageFallback = true;
         // The CDP controller needs its own neutral bootstrap sample.
         lastPollSim = simCycleEMA = undefined;
         if ((await runCdpSteering()) === "complete") return;

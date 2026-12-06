@@ -583,7 +583,12 @@ function pageStep(player, decision, delta) {
   };
 }
 
-function simulatePageSteering(path, deltas, start = path[0]) {
+function simulatePageSteering(
+  path,
+  deltas,
+  start = path[0],
+  isPaused = () => false,
+) {
   const decide = runInNewContext(`(${steeringDecision.toString()})`);
   const route = [path[0], ...subdividePath(path)];
   const progress = new WaypointProgress();
@@ -593,17 +598,19 @@ function simulatePageSteering(path, deltas, start = path[0]) {
   for (let tick = 0; tick < 200; tick++) {
     const cycle = Math.max(0.12, ema ?? 0.48);
     const decision = decide(route, player, cycle);
+    const paused = isPaused(tick);
     samples.push({ player, gap: decision.distToArrival, sim, decision, cycle });
     assert.equal(
       progress.observe(
         Math.max(decision.nearest.remainingDistance, decision.distToArrival),
         sim,
+        { suspended: paused },
       ),
       false,
     );
-    if (decision.arrived) return samples;
+    if (!paused && decision.arrived) return samples;
     const delta = deltas[tick] ?? fastTick;
-    player = pageStep(player, decision, delta);
+    if (!paused) player = pageStep(player, decision, delta);
     sim += delta;
     ema = updatePollInterval(ema, delta);
   }
@@ -625,6 +632,39 @@ test("page ticks complete a 26m route in under 8 simulated seconds", () => {
   );
   assert.ok(samples.at(-1).sim < 8);
   assert.ok(samples.at(-1).gap <= 0.06);
+});
+
+test("page ticks hold position for trailing followers and arrive after resuming", () => {
+  const path = [{ x: 0, z: 0 }, { x: 13, z: 0 }, { x: 13, z: 13 }];
+  const pauseStart = 2;
+  const resumeTick = 8;
+  const samples = simulatePageSteering(
+    path,
+    [],
+    path[0],
+    (tick) => tick >= pauseStart && tick < resumeTick,
+  );
+  assert.ok(samples[pauseStart].player.x > path[0].x);
+  for (let tick = pauseStart; tick < resumeTick; tick++) {
+    assert.deepEqual(samples[tick + 1].player, samples[tick].player);
+  }
+  assert.ok(samples.at(-1).sim < 11);
+  assert.ok(samples.at(-1).gap <= 0.06);
+});
+
+test("page steering uses the target gap after passing the route end", () => {
+  const target = { x: 1, z: 0 };
+  const route = [{ x: 0, z: 0 }, target];
+  const overshot = steeringDecision(route, { x: 4.7, z: 0 }, 0.48);
+  assert.equal(overshot.nearest.remainingDistance, 0);
+  assert.equal(overshot.distToArrival, 3.7);
+  assert.equal(overshot.arrived, false);
+  assert.ok(overshot.pressure > 0);
+  assert.deepEqual(overshot.lookahead, target);
+
+  const close = steeringDecision(route, { x: 1, z: 0.06 }, 0.48);
+  assert.equal(close.distToArrival, 0.06);
+  assert.equal(close.arrived, true);
 });
 
 test("arrival must be recorded alive before any death", () => {
