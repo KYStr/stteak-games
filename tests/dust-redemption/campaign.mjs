@@ -219,9 +219,10 @@ export async function clues(p, order) {
   for (const c of ordered) {
     if ((await snapshot(p)).clues.includes(c.id)) continue;
     const target = { x: c.position[0], z: c.position[1] };
-    await walk(p, target);
+    const expectInteraction = { id: c.id, modes: ["clue"], promptTitles: [c.title] };
+    await walk(p, target, { expectInteraction });
     await interact(p, "clue", {
-      target, radius: 0.05, promptTitle: c.title, interactionId: c.id,
+      target, radius: 0.05, promptTitle: c.title, interactionId: c.id, expectInteraction,
     });
     console.log("Evidence", c.id);
     await action(p, "back-playing");

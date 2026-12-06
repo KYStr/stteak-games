@@ -11,6 +11,7 @@ import {
   interactionMode,
   interactionStateFrame,
   interactionWaitFrame,
+  cluePromptWaitFrame,
   overlayWaitFrame,
   overlayDomSummaryFrame,
   overlayClickFrame,
@@ -22,6 +23,7 @@ import {
   walkStartRow,
   pageSteeringMonitorReady,
   supplyAppliedFrame,
+  supplyModeReadyFrame,
   useSupplyIfNeeded,
   needsSupply,
   attachCampaignWalkTraces,
@@ -47,6 +49,7 @@ import {
   telegraphCoverDue,
   pressureWatchdogDue,
   captureFailureDue,
+  ackLatencyFailureDue,
   pressureWatchdogSuppressed,
   stuckDecision,
   slideDirection,
@@ -59,8 +62,10 @@ import {
   canRetryInteraction,
   interactionWaitDecision,
   coverRouteDecision,
+  preferCoverRoute,
   supplyThresholdMet,
   arrivalInteractDecision,
+  cluePromptWaitDecision,
   overlayWaitDecision,
   overlayClickDecision,
   canReplanWalk,
@@ -675,15 +680,24 @@ test("poll interval gives equal weight to the previous EMA and the new sample", 
   assert.equal(updatePollInterval(updatePollInterval(first, 2.5), 0.5), 1);
 });
 
-test("the pressure watchdog requires two simulation seconds without pressure", () => {
+test("the pressure watchdog requires 1.5 simulation seconds without pressure", () => {
+  assert.equal(pressureWatchdogDue(0, 1.5, 0), true);
   assert.equal(pressureWatchdogDue(0, 2, 0), true);
   assert.equal(pressureWatchdogDue(3, 6, 0), true);
-  assert.equal(pressureWatchdogDue(0, 1.99, 0), false);
+  assert.equal(pressureWatchdogDue(0, 1.49, 0), false);
   assert.equal(pressureWatchdogDue(0, 2, 1), false);
   for (const invalid of [undefined, NaN, Infinity]) {
     assert.equal(pressureWatchdogDue(invalid, 2, 0), false);
     assert.equal(pressureWatchdogDue(0, invalid, 0), false);
   }
+});
+
+test("a missing install acknowledgement fails after two simulation seconds", () => {
+  assert.equal(ackLatencyFailureDue(10, 11.99, false), false);
+  assert.equal(ackLatencyFailureDue(10, 12, false), true);
+  assert.equal(ackLatencyFailureDue(10, 13, true), false);
+  assert.equal(ackLatencyFailureDue(10, undefined, false), false);
+  assert.equal(ackLatencyFailureDue(Infinity, 12, false), false);
 });
 
 test("bounded promises return settled values and time out pending work", async () => {
@@ -709,9 +723,13 @@ test("page supply requires low HP, an unused item, and an available compatible m
   ]) assert.equal(pageSupplyDue({ ...ready, ...overrides }), false);
 });
 
-for (const stalledPoll of [false, true]) {
+for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
+  const stalledPoll = scenario !== "pressure";
+  const lateAck = scenario === "late-ack";
+  const deadline = lateAck ? 2 : 1.5;
+  const stopReason = lateAck ? "fallback" : "watchdog";
   test(
-    stalledPoll
+    lateAck ? "a late acknowledgement falls back over CDP with a stalled movement poll" : stalledPoll
       ? "the page watchdog completes the walk over CDP with a stalled poll"
       : "the pressure watchdog releases page steering and completes the walk over CDP",
     async () => {
@@ -734,10 +752,10 @@ for (const stalledPoll of [false, true]) {
         evaluate: async (read, payload) => {
           if (read === pageSteeringInstall) return install;
           if (read === pageSteeringStatus)
-            return stalledPoll ? { watchdogDue: true, simTime: 2 } : { stopReason: "missing" };
+            return stalledPoll ? { watchdogDue: !lateAck, simTime: deadline } : { stopReason: "missing" };
           if (read === pageSteeringStop) {
-            assert.equal(payload, "watchdog");
-            assert.equal(sim, 2);
+            assert.equal(payload, stopReason);
+            assert.equal(sim, deadline);
             input.push(payload);
             fallback = true;
             resolveInstall({ active: true, captured: false, simTime: sim, hp: 100, pos: { x, z: 0 } });
@@ -746,7 +764,7 @@ for (const stalledPoll of [false, true]) {
           if (read === movementFieldsOf) {
             assert.ok(++polls <= 24);
             if (stalledPoll && !fallback) {
-              sim = 2;
+              sim = deadline;
               return new Promise(() => {});
             }
             if (fallback) {
@@ -754,7 +772,7 @@ for (const stalledPoll of [false, true]) {
               sim += 0.7;
               x += pressure * 4 * 0.7;
             } else {
-              sim++;
+              sim += 0.75;
             }
           }
           const state = {
@@ -771,16 +789,18 @@ for (const stalledPoll of [false, true]) {
       };
       await walk(page, { x: 0.75, z: 0 }, 0);
       assert.ok(Math.abs(x - 0.75) < 0.06);
-      assert.deepEqual(input, ["watchdog", "down", "up"]);
+      assert.deepEqual(input, [stopReason, "down", "up"]);
       const traces = {};
       attachCampaignWalkTraces(page, traces);
       const watchdogs = traces.campaignPageTrace.filter((row) => row.event === "pressureWatchdog");
-      assert.deepEqual(watchdogs.map((row) => row.simTime), [2]);
+      assert.deepEqual(watchdogs.map((row) => row.simTime), lateAck ? [] : [deadline]);
+      if (lateAck) assert.ok(traces.campaignPageTrace.some((row) =>
+        row.event === "captureFailure" && row.reason === "ack-latency" && row.simTime === deadline));
       const command = traces.campaignPageTrace.find((row) => row.event === "walkCommand");
       const ack = traces.campaignPageTrace.find((row) => row.event === "walkCommandAck");
       assert.equal(command.simTime, 0);
       assert.equal(command.commandAckWallMs, null);
-      assert.equal(ack.simTime, 2);
+      assert.equal(ack.simTime, deadline);
       assert.equal(ack.commandSentWallMs, command.commandSentWallMs);
       assert.ok(Number.isFinite(ack.commandAckWallMs));
     },
@@ -901,7 +921,7 @@ for (const { initialCycle, noTrustedPointer } of [
         if (pageSteering) return pageSteering;
         if (monitoring && read === movementFieldsOf) {
           assert.ok(++monitorPolls <= 3);
-          wall += 500;
+          wall += 400;
         } else if (read === movementFieldsOf) {
           assert.ok(++movementPolls <= 20);
           const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
@@ -1652,7 +1672,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
   state.profile = { inventory: { medkit: 1 }, equipment: { item: "medkit" } };
   const supplyWalk = { ...config, walkId: 1 };
   evaluate(pageSteeringInstall, supplyWalk);
-  state.challenge.activeSeconds = 1.99;
+  state.challenge.activeSeconds = 1.49;
   tick();
   assert.equal(evaluate(pageSteeringStatus).watchdogDue, false);
   assert.deepEqual(keys, []);
@@ -1893,6 +1913,8 @@ test("the monitor wakes early on watchdog due or HP drop", () => {
     runInNewContext(`(${pageSteeringMonitorReady.toString()})(arg)`, { ...globals, arg: wait });
   const wait = { interval: 1000, commandedAtSim: 0, referenceHp: 100 };
   assert.equal(ready(wait), false);
+  state.challenge.activeSeconds = 1.5;
+  assert.equal(ready(wait), true);
   state.challenge.activeSeconds = 2;
   assert.equal(ready(wait), true);
   state.challenge.activeSeconds = 1;
@@ -1902,6 +1924,7 @@ test("the monitor wakes early on watchdog due or HP drop", () => {
   globals.window.__dustSteer.pressuredTicks = 1;
   state.challenge.activeSeconds = 5;
   assert.equal(ready(wait), false);
+  assert.equal(ready({ ...wait, ackPending: true }), true);
 });
 
 test("supply application is detected by HP gain or item use", () => {
@@ -2507,10 +2530,11 @@ test("interaction cover chooses the closest reachable covered point and returns 
 });
 
 function fakeInteractionPage({
-  pose = clueAnchor, hp = 100, profile, prompt = () => "E　Water contract", onWait,
+  pose = clueAnchor, hp = 100, mode = "playing", profile, prompt = () => "E　Water contract",
+  onWait, onPromptWait, onSupplyMode,
 }) {
   const d = {
-    mode: "playing", player: { ...pose, hp }, camera: 0,
+    mode, player: { ...pose, hp }, camera: 0,
     stats: { itemsUsed: 0 }, challenge: { activeSeconds: 0 },
     colliders: [clueCoverBox], enemies: [clueGuard], profile,
   };
@@ -2557,6 +2581,12 @@ function fakeInteractionPage({
       if (fn === interactionWaitFrame) {
         onWait(d, config);
         focused = true;
+      } else if (fn === cluePromptWaitFrame) {
+        assert.equal(evaluate(fn, config), false);
+        onPromptWait(d);
+      } else if (fn === supplyModeReadyFrame) {
+        assert.equal(evaluate(fn, config), false);
+        onSupplyMode(d);
       } else {
         assert.equal(fn, supplyAppliedFrame);
       }
@@ -2631,6 +2661,44 @@ test("walk-start supply uses an equipped medkit before a guard-zone walk at 37 H
   assert.equal(row.supplies.medkit, 1);
   assert.equal(row.supplies.medicine, 0);
   assert.equal(row.suppliesAfter.itemsUsed, 1);
+});
+
+test("walk-start supply waits for playing before pressing F at critical HP", async () => {
+  const { page, keys } = fakeInteractionPage({
+    hp: 10, mode: "clue",
+    profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
+    onSupplyMode(d) { d.mode = "playing"; },
+  });
+  assert.equal(await useSupplyIfNeeded(page), true);
+  assert.deepEqual(keys, ["KeyF"]);
+  const row = interactionTrace(page).find((entry) => entry.event === "supplyDecision");
+  assert.equal(row.mode, "clue");
+  assert.equal(row.pressFinalMode, "playing");
+  assert.equal(row.pressOutcome, "applied");
+});
+
+test("a stalled clue prompt retreats to verified cover before the next approach", async () => {
+  let waits = 0;
+  const { page, keys } = fakeInteractionPage({
+    prompt: ({ x, z }) => waits && Math.hypot(x - clueAnchor.x, z - clueAnchor.z) < 0.26
+      ? "E　Water contract" : "E　進入掩體",
+    onPromptWait(d) {
+      waits++;
+      d.player.hp -= 20;
+    },
+    onWait(d) { d.mode = "clue"; },
+  });
+  assert.equal(await interact(page, "clue", {
+    target: clueAnchor, promptTitle: "Water contract",
+  }), "clue");
+  assert.equal(waits, 1);
+  assert.deepEqual(keys, ["KeyE"]);
+  const rows = interactionTrace(page);
+  const watchdog = rows.find((row) => row.event === "interactionWatchdog");
+  assert.equal(watchdog.phase, "prompt");
+  assert.equal(watchdog.drop, 20);
+  assert.deepEqual(rows.filter((row) => row.event === "walkStart").map((row) => row.target),
+    [watchdog.coverPoint, clueAnchor]);
 });
 
 test("interaction supply presses F once and resumes the same E attempt", async () => {
@@ -2782,7 +2850,31 @@ test("walk-start supply tracing records unavailable supplies only below threshol
   assert.deepEqual(traces.campaignPollTrace.filter((row) => row.event === "supplyUnavailable"), [{
     event: "supplyUnavailable", simTime: 3, hp: 46, supplies,
     walkId: 0, pos: { x: 0, z: 0 },
+    due: true, available: false, statsItemsUsed: 1, mode: null, pressOutcome: "unavailable",
   }]);
+});
+
+test("an unmatched clue prompt aborts at two simulation seconds or a 20 HP drop", () => {
+  const start = { simTime: 10, hp: 70 };
+  const expected = ["clue"];
+  const state = { simTime: 11.99, hp: 51, mode: "playing", matched: false };
+  assert.equal(cluePromptWaitDecision(state, start, expected), false);
+  assert.equal(cluePromptWaitDecision({ ...state, simTime: 12 }, start, expected), "watchdog");
+  assert.equal(cluePromptWaitDecision({ ...state, hp: 50, matched: true }, start, expected), "watchdog");
+  assert.equal(cluePromptWaitDecision({ ...state, matched: true }, start, expected), "matched");
+  assert.equal(cluePromptWaitDecision({ ...state, mode: "clue" }, start, expected), "arrived");
+  assert.equal(cluePromptWaitDecision({ ...state, hp: 0 }, start, expected), "dead");
+});
+
+test("critical HP without supply accepts a longer detour for even a small exposure reduction", () => {
+  const critical = { hp: 24, supplyAvailable: false };
+  // The candidate's added distance is in cover. Only exposed distance counts.
+  assert.equal(preferCoverRoute(4.9, 5, critical), true);
+  assert.equal(preferCoverRoute(5, 5, critical), false);
+  assert.equal(preferCoverRoute(5.1, 5, critical), false);
+  assert.equal(preferCoverRoute(4.9, 5, { ...critical, hp: 25 }), false);
+  assert.equal(preferCoverRoute(4.9, 5, { ...critical, supplyAvailable: true }), false);
+  assert.equal(preferCoverRoute(4, 5, { ...critical, hp: 25 }), true);
 });
 
 test("an arrival latch requires a finite simulation time and live arrival HP", () => {

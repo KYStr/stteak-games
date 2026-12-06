@@ -606,6 +606,13 @@ export function arrivalInteractDecision(expected, prompt, elapsed, mode = "playi
   return expected.promptTitles.includes(prompt.trim().replace(/^E\s+/, "")) ? "fire" : "wait";
 }
 
+export function cluePromptWaitDecision({ simTime, hp, mode, matched }, start, expected) {
+  if (mode === "dead" || hp <= 0) return "dead";
+  if (expected.includes(mode)) return "arrived";
+  if (start.hp - hp >= 20 || simTime - start.simTime >= 2) return "watchdog";
+  return matched && mode === "playing" ? "matched" : false;
+}
+
 export function pageSupplyDue({ mode, player, stats, profile }) {
   const item = profile?.equipment?.item;
   return mode === "playing" && player?.hp < 35 && stats?.itemsUsed === 0 &&
@@ -625,6 +632,11 @@ export function pageTraceStalled(previous, current) {
 
 export function captureFailureDue(ackCaptured, pointerId) {
   return ackCaptured === false && pointerId == null;
+}
+
+export function ackLatencyFailureDue(commandedAtSim, simTime, ackArrived) {
+  return !ackArrived && Number.isFinite(commandedAtSim) && Number.isFinite(simTime) &&
+    simTime - commandedAtSim >= 2;
 }
 
 export function pressureWatchdogSuppressed(ackCaptured, pointerId, pressuredTicks) {
@@ -648,7 +660,7 @@ export function slideDirection(path, segment) {
 
 export function pressureWatchdogDue(commandedAtSim, simTime, pressuredTicks) {
   return Number.isFinite(commandedAtSim) && Number.isFinite(simTime) &&
-    pressuredTicks === 0 && simTime - commandedAtSim >= 2;
+    pressuredTicks === 0 && simTime - commandedAtSim >= 1.5;
 }
 
 export function shouldFallbackPageSteering({
@@ -800,6 +812,11 @@ export function coverRouteDecision(path, enemies = [], colliders) {
   };
 }
 
+export function preferCoverRoute(exposure, bestExposure, { hp, supplyAvailable }) {
+  const critical = hp > 0 && hp < 25 && !supplyAvailable;
+  return critical ? exposure < bestExposure : exposure + 0.25 < bestExposure;
+}
+
 // Route points whose shot line from every enemy is blocked by a collider.
 // The page controller steers to the nearest one on a damage trigger instead
 // of waiting for a monitor round trip to replan.
@@ -830,9 +847,9 @@ export function nearbyCoverWaypoints(player, enemies, colliders) {
   return coverWaypoints(candidates, enemies, colliders);
 }
 
-export function interactionCoverPoint(player, target, enemies, colliders) {
+export function interactionCoverPoint(player, target, enemies, colliders, nearest = false) {
   const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
-  const cost = (point) => distance(player, point) + distance(point, target);
+  const cost = (point) => distance(player, point) + (nearest ? 0 : distance(point, target));
   const covered = nearbyCoverWaypoints(player, enemies, colliders);
   covered.sort((a, b) => cost(a) - cost(b));
   const point = covered.find((to) => tacticalSegmentClear({

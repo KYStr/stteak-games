@@ -13,7 +13,9 @@ import {
   canHoldCoverPause,
   coverExposure,
   coverRouteDecision,
+  preferCoverRoute,
   arrivalInteractDecision,
+  cluePromptWaitDecision,
   supplyThresholdMet,
   coverWaypoints,
   nearbyCoverWaypoints,
@@ -32,6 +34,7 @@ import {
   telegraphCoverDue,
   pressureWatchdogDue,
   captureFailureDue,
+  ackLatencyFailureDue,
   pressureWatchdogSuppressed,
   stuckDecision,
   slideDirection,
@@ -98,6 +101,7 @@ export function movementFieldsOf(d = dustDiagnostics()) {
       ? {
           equipment: { item: profile.equipment?.item },
           supplies: { medicine: profile.supplies?.medicine },
+          ...(profile.inventory && { inventory: { medkit: profile.inventory.medkit } }),
         }
       : null,
     field: {
@@ -172,6 +176,11 @@ export function needsSupply(d, guardZone = false) {
     supplyThresholdMet(d.player.hp, d.profile?.equipment?.item === "medkit", guardZone);
 }
 
+function supplyAvailable(d) {
+  const { medkit, item, itemsUsed } = supplyTraceFields(d);
+  return itemsUsed === 0 && (item !== "medkit" || medkit > 0);
+}
+
 function supplyTraceFields(d) {
   return {
     itemsUsed: d.stats?.itemsUsed ?? null,
@@ -217,10 +226,33 @@ function blurActiveElement() {
   document.activeElement?.blur?.();
 }
 
+export function supplyModeReadyFrame(startSim) {
+  const d = dustDiagnostics();
+  return d.mode === "playing" || d.mode === "dead" || d.player?.hp <= 0 ||
+    d.challenge?.activeSeconds - startSim >= 2;
+}
+
 async function pressSupply(p) {
-  const before = await p.evaluate(interactionStateFrame, { blur: true });
-  if (before.mode !== "playing" || before.hp <= 0 || before.supplies.itemsUsed !== 0)
-    return { applied: false, state: before };
+  let before = await p.evaluate(interactionStateFrame, { blur: true });
+  const initialMode = before.mode;
+  const skipped = (pressOutcome) => ({ applied: false, state: before, initialMode, pressOutcome });
+  if (before.mode !== "playing" && before.mode !== "dead" &&
+      before.hp > 0 && before.hp < 35 && before.supplies.itemsUsed === 0 &&
+      before.supplies.item === "medkit" && before.supplies.medkit > 0) {
+    try {
+      const ready = await p.waitForFunction(supplyModeReadyFrame, before.simTime,
+        { polling: "raf", timeout: 1500 });
+      await ready.dispose();
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+    }
+    before = await p.evaluate(interactionStateFrame, { blur: true });
+  }
+  if (before.mode === "dead" || before.hp <= 0) return skipped("dead-before-press");
+  if (before.supplies.itemsUsed !== 0) return skipped("already-used-before-press");
+  if (before.mode !== "playing") return skipped("mode-not-playing");
+  if (before.supplies.item === "medkit" && !(before.supplies.medkit > 0))
+    return skipped("medkit-missing-before-press");
   await p.keyboard.press("KeyF");
   let applied = false;
   try {
@@ -244,24 +276,28 @@ async function pressSupply(p) {
     applied,
     suppliesAfter: state.supplies,
   }]);
-  return { applied, state };
+  return { applied, state, initialMode, pressOutcome: applied ? "applied" : "pressed-unconfirmed" };
 }
 
-export async function useSupplyIfNeeded(p, guardZone = false, known) {
+export async function useSupplyIfNeeded(p, guardZone = false, known, movingFirst = false) {
   const d = known ?? (await snapshot(p));
   const hp = d.player?.hp;
   const { medkit, item } = supplyTraceFields(d);
   const due = supplyThresholdMet(hp, item === "medkit", guardZone);
-  const available = d.stats?.itemsUsed === 0 && (item !== "medkit" || medkit > 0);
+  const available = supplyAvailable(d);
   const traces = campaignTraces(p);
+  const press = due && available && !movingFirst ? await pressSupply(p) : undefined;
   const row = {
     simTime: d.challenge?.activeSeconds,
     hp,
     pos: d.player && { x: d.player.x, z: d.player.z },
+    due, available, statsItemsUsed: d.stats?.itemsUsed ?? null, mode: d.mode ?? null,
+    pressOutcome: press?.pressOutcome ?? (!due ? "not-due" : !available ? "unavailable" : "deferred-to-movement"),
+    ...(press && { pressInitialMode: press.initialMode, pressFinalMode: press.state.mode,
+      pressFinalStatsItemsUsed: press.state.supplies.itemsUsed }),
   };
-  let applied = false;
-  if (due && available) applied = (await pressSupply(p)).applied;
-  if (due && !applied)
+  const applied = press?.applied ?? false;
+  if (due && (!available || (press && !applied)))
     traces.poll.append(traces.nextId, [{
       ...row, event: "supplyUnavailable", supplies: supplyTraceFields(d),
     }]);
@@ -637,6 +673,16 @@ async function waitForInteraction(p, config, frame = interactionWaitFrame, timeo
   }
 }
 
+export function cluePromptWaitFrame({ start, expected, promptTitle, interactionId, readSource, decisionSource }) {
+  const read = eval(`(${readSource})`);
+  const decide = eval(`(${decisionSource})`);
+  const state = read({ promptTitle, interactionId });
+  const reason = decide(state, start, expected);
+  if (!reason) return false;
+  if (reason === "matched") document.activeElement?.blur?.();
+  return { reason, state };
+}
+
 export async function interact(p, expected, options = {}) {
   const modes = Array.isArray(expected) ? expected : [expected];
   const assertExpected = (actual) => {
@@ -665,38 +711,50 @@ export async function interact(p, expected, options = {}) {
   let allowSupply = true;
   let anchor = target;
   for (let attempt = 1; ; attempt++) {
-    let state;
-    for (let check = 1; ; check++) {
+    let state = await read(true);
+    checkAlive(state);
+    if (modes.includes(state.mode)) return state.mode;
+    anchor ??= state.pos;
+    if (promptTitle !== undefined) trace("interactionPrompt", state, { attempt });
+    if (!state.matched && (resolveTarget || (target &&
+        Math.hypot(state.pos.x - anchor.x, state.pos.z - anchor.z) > Math.max(radius, 0.06)))) {
+      if (resolveTarget) anchor = await resolveTarget();
+      await approach(anchor);
       state = await read(true);
       checkAlive(state);
       if (modes.includes(state.mode)) return state.mode;
-      anchor ??= state.pos;
-      if (promptTitle !== undefined) trace("interactionPrompt", state, { attempt });
-      if (state.matched) break;
-      assert.ok((target || resolveTarget) && canRetryInteraction(check),
-        `Expected interaction prompt ${JSON.stringify(promptTitle)}, got ${JSON.stringify(state.prompt)}`);
-      if (allowSupply && state.hp < 35 && state.supplies.itemsUsed === 0) {
-        checkAlive((await pressSupply(p)).state);
-        allowSupply = false;
-      }
-      if (resolveTarget) anchor = await resolveTarget();
-      await approach(anchor);
+      trace("interactionPrompt", state, { attempt });
     }
 
+    let reason;
     let referenceHp = state.hp;
-    await p.keyboard.press("KeyE");
-    let reason = await waitForInteraction(p, { expected: modes, referenceHp, allowSupply });
-    if (reason === "supply") {
-      state = (await pressSupply(p)).state;
-      checkAlive(state);
-      allowSupply = false;
+    const waitingForPrompt = !state.matched;
+    if (waitingForPrompt) {
+      const ready = await waitForInteraction(p, {
+        start: { hp: state.hp, simTime: state.simTime }, expected: modes, promptTitle, interactionId,
+        readSource: interactionStateFrame.toString(), decisionSource: cluePromptWaitDecision.toString(),
+      }, cluePromptWaitFrame, 2500);
+      reason = ready === "timeout" ? "watchdog" : ready.reason;
+      state = ready.state ?? await read();
+      if (reason === "matched") trace("interactionPrompt", state, { attempt });
+    }
+    const promptAborted = waitingForPrompt && reason === "watchdog";
+    if (!waitingForPrompt || reason === "matched") {
       referenceHp = state.hp;
+      await p.keyboard.press("KeyE");
       reason = await waitForInteraction(p, { expected: modes, referenceHp, allowSupply });
+      if (reason === "supply") {
+        state = (await pressSupply(p)).state;
+        checkAlive(state);
+        allowSupply = false;
+        referenceHp = state.hp;
+        reason = await waitForInteraction(p, { expected: modes, referenceHp, allowSupply });
+      }
     }
     if (reason === "dead") assertExpected("dead");
     if (modes.includes(reason)) return reason;
 
-    state = await read();
+    if (!promptAborted) state = await read();
     checkAlive(state);
     if (modes.includes(state.mode)) return state.mode;
     trace("interactionRetry", state, { attempt, reason });
@@ -707,12 +765,13 @@ export async function interact(p, expected, options = {}) {
         checkAlive({ mode: d.mode, hp: d.player?.hp });
         if (modes.includes(d.mode)) return d.mode;
         coverPoint = interactionCoverPoint(
-          d.player, anchor, d.enemies?.filter((enemy) => enemy.hp > 0), d.colliders,
+          d.player, anchor, d.enemies?.filter((enemy) => enemy.hp > 0), d.colliders, promptAborted,
         );
         if (coverPoint) retreatCount++;
       }
       trace("interactionWatchdog", state, {
         drop: referenceHp - state.hp, coverPoint, retreatCount,
+        ...(promptAborted && { phase: "prompt" }),
       });
       if (coverPoint) {
         await walk(p, coverPoint, radius);
@@ -725,7 +784,11 @@ export async function interact(p, expected, options = {}) {
       }
       if (coverPoint && !target && !resolveTarget) await approach(anchor);
     }
-    if (!canRetryInteraction(attempt)) assertExpected(state.mode);
+    if (!canRetryInteraction(attempt)) {
+      assert.ok(!promptAborted,
+        `Expected interaction prompt ${JSON.stringify(promptTitle)}, got ${JSON.stringify(state.prompt)}`);
+      assertExpected(state.mode);
+    }
     if (resolveTarget) anchor = await resolveTarget();
     if (target || resolveTarget) await approach(anchor);
   }
@@ -795,6 +858,7 @@ export function pageSteeringInstall({
   recoveryRoute,
   coverPoints,
   checkTouch,
+  commandedAtSim,
   expectInteraction,
   arrivalInteractSource,
   guardZone,
@@ -810,7 +874,7 @@ export function pageSteeringInstall({
 
   const command = {
     walkId, route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
-    coverPoints, expectInteraction, guardZone, reinstall,
+    coverPoints, expectInteraction, guardZone, reinstall, commandedAtSim,
   };
   if (window.__dustSteer) return window.__dustSteer.setPath(command, false);
 
@@ -907,7 +971,7 @@ export function pageSteeringInstall({
         pushing: command.pushing,
         trace: reusePath ? state.trace : [],
         lastTickWallMs: Date.now(),
-        commandedAtSim: sample.simTime,
+        commandedAtSim: command.commandedAtSim ?? sample.simTime,
         watchdogDue: false,
         walkId: command.walkId,
         supplyUsed: command.walkId != null && command.walkId === state.walkId && state.supplyUsed,
@@ -1106,10 +1170,15 @@ export function pageSteeringInstall({
         state.supplyUsed = true;
         pressKey("KeyF", "f");
         const after = dustDiagnostics();
+        const applied = after.player.hp > supply.hp || after.stats.itemsUsed > supply.itemsUsed;
+        const decision = {
+          ...supply, due: true, available: true, statsItemsUsed: supply.itemsUsed, mode,
+          pressOutcome: applied ? "applied" : "pressed-unconfirmed",
+        };
         state.trace.push(supply, {
-          ...supply, event: "supplyDecision", guardZone: state.guardZone,
-          applied: after.player.hp > supply.hp || after.stats.itemsUsed > supply.itemsUsed,
+          ...decision, event: "supplyDecision", guardZone: state.guardZone, applied,
         });
+        if (!applied) state.trace.push({ ...decision, event: "supplyUnavailable" });
       }
       if (state.lastSim !== null && simTime > state.lastSim) {
         const delta = simTime - state.lastSim;
@@ -1293,19 +1362,21 @@ export function pageSteeringMonitorReady(wait) {
   wait.started ??= performance.now();
   const state = window.__dustSteer;
   if (!state?.active) return true;
+  if (!state.arrivalLatch && (state.watchdogDue || state.stuckPoint || state.damageCoverDue)) return true;
+  if (!state.arrivalLatch && performance.now() - wait.started >= wait.interval) return true;
+  if (state.arrivalLatch && !wait.ackPending) return false;
+  const d = typeof dustDiagnostics === "function" ? dustDiagnostics() : undefined;
+  const simTime = d?.challenge?.activeSeconds;
+  const elapsed = Number.isFinite(simTime) && Number.isFinite(wait.commandedAtSim)
+    ? simTime - wait.commandedAtSim : 0;
+  if (wait.ackPending && elapsed >= 2) return true;
   if (state.arrivalLatch) return false;
-  if (state.watchdogDue || state.stuckPoint || state.damageCoverDue) return true;
-  if (performance.now() - wait.started >= wait.interval) return true;
   // Wake the monitor as soon as the pressure watchdog is due or the player
   // takes meaningful damage, instead of waiting out the fixed interval.
-  if (typeof dustDiagnostics !== "function") return false;
-  const d = dustDiagnostics();
-  const simTime = d.challenge?.activeSeconds;
-  if (state.pressuredTicks === 0 && Number.isFinite(wait.commandedAtSim) &&
-      simTime - wait.commandedAtSim >= 2)
+  if (state.pressuredTicks === 0 && elapsed >= 1.5)
     return true;
   return Number.isFinite(wait.referenceHp) &&
-    wait.referenceHp - d.player?.hp >= 10;
+    wait.referenceHp - d?.player?.hp >= 10;
 }
 
 export function pageSteeringStatus() {
@@ -1487,6 +1558,8 @@ function planWalk(d, target, radius, { coverOnly = false, coverPoints = [], infl
   const coverRoute = { routed: false, reason: decision.reason };
   if (!decision.useCover) return { path, coverRoute };
 
+  const coverSafety = { hp: from.hp, supplyAvailable: supplyAvailable(d) };
+  const critical = from.hp > 0 && from.hp < 25 && !coverSafety.supplyAvailable;
   const end = path.at(-1);
   const clearance = pathRadius + 0.22;
   const corners = planningColliders.flatMap((box) => {
@@ -1500,17 +1573,18 @@ function planWalk(d, target, radius, { coverOnly = false, coverPoints = [], infl
       (distance(from, b) + distance(b, end)));
   let bestExposure = decision.exposedDistance;
   coverRoute.reason = "no-lower-exposure-route";
-  for (const { x, z } of covered.slice(0, 8)) {
+  for (const { x, z } of critical ? covered : covered.slice(0, 8)) {
     const waypoint = { x, z };
     const approach = plan(from, waypoint, pathRadius);
     const onward = approach && plan(waypoint, end, pathRadius);
     if (!onward) continue;
     const candidate = [...approach, ...onward.slice(1)];
     const exposure = decision.exposure(candidate);
-    if (exposure + 0.25 >= bestExposure) continue;
+    if (!preferCoverRoute(exposure, bestExposure, coverSafety)) continue;
     path = candidate;
     bestExposure = exposure;
     Object.assign(coverRoute, { routed: true, reason: decision.reason, waypoint });
+    if (bestExposure === 0) break;
   }
   return { path, coverRoute };
 }
@@ -1640,7 +1714,8 @@ async function walkRoute(
   traces.poll.append(walkId, [{
     event: "coverRoute", simTime: d.challenge?.activeSeconds, hp: from.hp, ...coverRoute,
   }]);
-  await useSupplyIfNeeded(p, coverRoute.routed, d);
+  const moveBeforeSupply = () => coverRoute.reason === "no-lower-exposure-route" && d.player.hp < 25;
+  await useSupplyIfNeeded(p, coverRoute.routed, d, moveBeforeSupply());
   if (!useCache && !pad) {
     const touch = await p.locator("body").evaluate((el) => el.classList.contains("touch"));
     touchPads.set(p, pad = { touch });
@@ -1822,7 +1897,7 @@ async function walkRoute(
       let bestRemaining = Infinity,
         overshooting = false,
         neutralizedForOvershoot = false;
-      const steer = async (point, pressure) => {
+      const steer = async (point, pressure, record = true) => {
         const dx = point.x - d.player.x,
           dz = point.z - d.player.z,
           gap = Math.hypot(dx, dz);
@@ -1833,13 +1908,20 @@ async function walkRoute(
             cy + ((dx * Math.sin(a) + dz * Math.cos(a)) / gap) * r * pressure,
           );
           heldPressure = pressure;
-          pollTrace.at(-1).nextPressure = pressure;
-          traces.poll.rows.at(-1).nextPressure = pressure;
+          if (record) {
+            pollTrace.at(-1).nextPressure = pressure;
+            traces.poll.rows.at(-1).nextPressure = pressure;
+          }
         } else {
           await center();
         }
         return gap;
       };
+      if (route.length > 1 && d.mode === "playing" && moveBeforeSupply() &&
+          !trailingFollowers(d, route[1])) {
+        const { lookahead, pressure } = steerFor(d, 5);
+        await steer(lookahead, pressure, false);
+      }
       while (route.length > 1) {
         let reading = await poll();
         d = reading.state;
@@ -1870,7 +1952,7 @@ async function walkRoute(
           if (reachedSheet(d, target)) return "complete";
           assertPlaying(d);
         }
-        if (needsSupply(d)) await useSupplyIfNeeded(p);
+        if (!moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
         const { nearest, lookahead, distToArrival, pressure } =
           reading.steering;
         const remaining = nearest.remainingDistance;
@@ -1941,6 +2023,7 @@ async function walkRoute(
           break;
         }
         const gap = await steer(lookahead, pressure * (decision?.paceScale ?? 1));
+        if (moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
         await p.waitForTimeout(Math.max(50, Math.min(120, (gap / 5) * 700)));
       }
     };
@@ -1961,8 +2044,10 @@ async function walkRoute(
       const commandPath = (reinstall = false, captureReinstall = false) => {
         stallBaseline = undefined;
         if (!reinstall) reinstalledForStall = false;
+        commandedAtSim = d.challenge.activeSeconds;
         const config = {
           walkId,
+          commandedAtSim,
           route,
           target: route.at(-1),
           arrivalTol,
@@ -1993,7 +2078,6 @@ async function walkRoute(
         };
         const generation = ++commandGeneration;
         const commandSentWallMs = Date.now();
-        commandedAtSim = d.challenge.activeSeconds;
         recordedPressure = false;
         ack = null;
         captureInput = undefined;
@@ -2085,11 +2169,9 @@ async function walkRoute(
       const budgetFor = segmentBudget();
       let monitorCycles = 0,
         steeringFrom = from;
-      const fallbackForPressure = async (simTime) => {
-        const fresh = await boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs);
+      const fallbackForPressure = async (simTime, status) => {
+        const fresh = await boundedPromise(p.evaluate(pageSteeringStatus), 50) ?? status;
         if (captureFailure) return handleAck();
-        if (!fresh) return null;
-        if (capturePending) return null;
         const recovered = pressureWatchdogSuppressed(ack?.captured, fresh.pointerId, fresh.pressuredTicks);
         traces.page.append(walkId, [{
           event: recovered ? "pressureWatchdogSuppressed" : "pressureWatchdog",
@@ -2107,14 +2189,29 @@ async function walkRoute(
         await Promise.resolve();
         // If the retry already started, take the first sample after its input.
         // A later ack can retry independently while a sample is outstanding.
-        await captureInput?.catch(() => {});
+        if (captureInput)
+          await Promise.race([boundedPromise(captureInput.catch(() => {}), 50), captureFailed]);
         const ackResult = await handleAck();
         if (ackResult) return { result: ackResult };
         const generation = commandGeneration;
+        const checkAckLatency = (simTime) => {
+          if (generation !== commandGeneration || captureFailure ||
+              !ackLatencyFailureDue(commandedAtSim, simTime, Boolean(ack))) return;
+          traces.page.append(walkId, [{
+            event: "captureFailure", reason: "ack-latency", commandedAtSim, simTime,
+          }]);
+          markCaptureFailure();
+        };
         const monitored = await Promise.race([
           Promise.all([
-            poll(monitorTimeoutMs, () => generation === commandGeneration),
-            boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs),
+            poll(monitorTimeoutMs, () => generation === commandGeneration).then((reading) => {
+              checkAckLatency(reading?.state.challenge?.activeSeconds);
+              return reading;
+            }),
+            boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs).then((status) => {
+              checkAckLatency(status?.simTime);
+              return status;
+            }),
           ]),
           captureFailed,
         ]);
@@ -2127,7 +2224,8 @@ async function walkRoute(
         if (lateAckResult) return { result: lateAckResult };
         if (status?.arrivalPending) {
           const ready = p.waitForFunction(
-            pageSteeringMonitorReady, { interval: 150 }, { polling: "raf", timeout: monitorTimeoutMs },
+            pageSteeringMonitorReady, { interval: 150, commandedAtSim, ackPending: !ack },
+            { polling: "raf", timeout: monitorTimeoutMs },
           ).then((handle) => handle.dispose(), (error) => {
             if (error.name !== "TimeoutError") throw error;
           });
@@ -2189,7 +2287,7 @@ async function walkRoute(
         if (!reading) {
           if (status?.watchdogDue && !status.stopReason && !status.coverPaused &&
               !["wait", "backtrack", "circle"].includes(escortDecision?.escortAction))
-            return { result: await fallbackForPressure(status.simTime ?? d.challenge.activeSeconds) };
+            return { result: await fallbackForPressure(status.simTime ?? d.challenge.activeSeconds, status) };
           return {};
         }
         if (!status) return reading;
@@ -2386,6 +2484,7 @@ async function walkRoute(
         ) {
           const fallback = await fallbackForPressure(
             (status.watchdogDue ? status.simTime : null) ?? d.challenge.activeSeconds,
+            status,
           );
           if (fallback) return fallback;
           continue;
@@ -2430,7 +2529,7 @@ async function walkRoute(
         }
         const ready = p.waitForFunction(
           pageSteeringMonitorReady,
-          { interval: suspended ? 180 : 1000, commandedAtSim, referenceHp },
+          { interval: suspended ? 180 : 1000, commandedAtSim, referenceHp, ackPending: !ack },
           { polling: "raf", timeout: monitorTimeoutMs },
         ).then((handle) => handle.dispose(), (error) => {
           if (error.name !== "TimeoutError") throw error;
@@ -2558,7 +2657,7 @@ async function walkRoute(
       if (reachedSheet(d, target)) return;
       assert.equal(d.mode, "playing", `Walking interrupted: ${d.mode}`);
       if (onSample && (await onSample(d))) d = await snapshot(p);
-      if (needsSupply(d)) await useSupplyIfNeeded(p, false, d);
+      if (!moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
       if (trailingFollowers(d, waypoint)) {
         clock.observe(d);
         await p.waitForTimeout(500);
@@ -2582,8 +2681,12 @@ async function walkRoute(
         ...(sz ? [sz > 0 ? "KeyS" : "KeyW"] : []),
       ];
       for (const k of held) await p.keyboard.down(k);
-      await p.waitForTimeout(Math.max(35, Math.min(130, (gap / 5) * 1000)));
-      for (const k of held) await p.keyboard.up(k);
+      try {
+        if (moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
+        await p.waitForTimeout(Math.max(35, Math.min(130, (gap / 5) * 1000)));
+      } finally {
+        for (const k of held) await p.keyboard.up(k);
+      }
     }
   }
 }
