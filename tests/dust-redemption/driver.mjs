@@ -5,6 +5,8 @@ import {
   isTrailingFollower,
   WaypointProgress,
   WalkTrace,
+  canIntervene,
+  canRetryInteraction,
   canReplanWalk,
   canHoldCoverPause,
   coverExposure,
@@ -206,6 +208,13 @@ export function interactionMode(expected, d = dustDiagnostics()) {
   return expected.includes(d.mode) && d.mode;
 }
 
+// Keep this in sync with interactionWaitDecision for Playwright serialization.
+export function interactionWaitFrame({ expected, referenceHp }, d = dustDiagnostics()) {
+  if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
+  if (expected.includes(d.mode)) return d.mode;
+  return referenceHp - d.player?.hp >= 10 ? "hp-drop" : false;
+}
+
 export async function waitForInteractionMode(p, expected) {
   return p.waitForFunction(interactionMode, expected, {
     polling: "raf",
@@ -243,9 +252,52 @@ export async function mode(p, expected) {
   const result = await waitForInteractionMode(p, [expected]);
   await result.dispose();
 }
-export async function interact(p, expected) {
-  await p.keyboard.press("KeyE");
-  await mode(p, expected);
+export async function interact(p, expected, options = {}) {
+  let referenceHp = (await snapshot(p)).player?.hp;
+  for (let attempt = 1; ; attempt++) {
+    await p.keyboard.press("KeyE");
+    let result;
+    try {
+      result = await p.waitForFunction(
+        interactionWaitFrame,
+        { expected: [expected], referenceHp },
+        { polling: "raf", timeout: 15000 },
+      );
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+    }
+    let reason = "timeout";
+    if (result) {
+      try {
+        reason = await result.jsonValue();
+      } finally {
+        await result.dispose();
+      }
+    }
+    if (reason === expected) return;
+
+    const d = await snapshot(p);
+    if (reason === "dead" || d.mode === "dead" || d.player?.hp <= 0) {
+      assert.equal(d.mode, expected);
+      return;
+    }
+    const traces = walkTraces.get(p);
+    traces?.poll.append(traces.nextId, [{
+      event: "interactionRetry",
+      attempt,
+      reason,
+      simTime: d.challenge?.activeSeconds,
+      hp: d.player?.hp,
+      pos: d.player && { x: d.player.x, z: d.player.z },
+    }]);
+    if (!canRetryInteraction(attempt)) {
+      assert.equal(d.mode, expected);
+      return;
+    }
+    if (d.mode === expected) return;
+    if (options.target) await walk(p, options.target, options.radius ?? 0.05);
+    referenceHp = (await snapshot(p)).player?.hp;
+  }
 }
 export async function start(p) {
   await p.goto(url);
@@ -490,7 +542,14 @@ export function pageSteeringInstall({
   window.__dustSteer = state;
   pad.addEventListener("pointerdown", capture, true);
   state.timer = setInterval(tick, tickMs);
-  return { active: true, armed: true };
+  const { challenge, player } = dustDiagnostics();
+  return {
+    active: true,
+    armed: true,
+    simTime: challenge.activeSeconds,
+    hp: player.hp,
+    pos: { x: player.x, z: player.z },
+  };
 }
 
 export function pageSteeringStop(reason) {
@@ -924,6 +983,7 @@ async function walkRoute(
     const runPageSteering = async () => {
       traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
+      let controllerInstalledAtSim, lastInterventionSim;
       const install = async () => {
         const installed = await p.evaluate(pageSteeringInstall, {
           route,
@@ -941,10 +1001,11 @@ async function walkRoute(
           tickMs: 50,
         });
         if (!installed.active) return false;
+        controllerInstalledAtSim = installed.simTime;
         pageInstalled = true;
         await center();
         await p.mouse.down();
-        return true;
+        return installed;
       };
       if (!(await install())) return "fallback";
 
@@ -982,9 +1043,28 @@ async function walkRoute(
         let reading = await readMonitor();
         if (reading.result) return reading.result;
         const intervened = onSample && (await onSample(d));
-        if (intervened) {
+        const simTime = d.challenge.activeSeconds;
+        if (
+          intervened &&
+          canIntervene(simTime, controllerInstalledAtSim, lastInterventionSim)
+        ) {
+          lastInterventionSim = simTime;
           await stopPage("onsample");
-          if (!(await install())) return "fallback";
+          traces.page.append(walkId, [{
+            event: "interventionStop",
+            simTime,
+            hp: d.player.hp,
+            pos: { x: d.player.x, z: d.player.z },
+          }]);
+          await p.mouse.up();
+          const installed = await install();
+          if (!installed) return "fallback";
+          traces.page.append(walkId, [{
+            event: "interventionReinstall",
+            simTime: installed.simTime,
+            hp: installed.hp,
+            pos: installed.pos,
+          }]);
           monitorCycles = 0;
           reading = await readMonitor();
           if (reading.result) return reading.result;

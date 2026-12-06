@@ -8,6 +8,7 @@ import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
   interactionMode,
+  interactionWaitFrame,
   traversalPassed,
   progressWaitFrame,
   waitForProgress,
@@ -29,6 +30,9 @@ import {
   EscortWait,
   escortFollowers,
   WalkTrace,
+  canIntervene,
+  canRetryInteraction,
+  interactionWaitDecision,
   canReplanWalk,
   canHoldCoverPause,
   coverExposure,
@@ -1286,6 +1290,40 @@ test("interaction waits match only the requested panels and completed checkpoint
   assert.equal(traversalPassed({ field: { traversal: { index: 2 } } }, 2), false);
   assert.equal(traversalPassed({ field: { traversal: { index: 3 } } }, 2), true);
   assert.equal(traversalPassed({ field: { traversal: null } }, 2), true);
+});
+
+test("page interventions require two simulation seconds of runtime and cooldown", () => {
+  assert.equal(canIntervene(11.999, 10), false);
+  assert.equal(canIntervene(12, 10), true);
+  assert.equal(canIntervene(12, 11, 9), false);
+  assert.equal(canIntervene(12, 9, 10.001), false);
+  assert.equal(canIntervene(12, 10, 10), true);
+});
+
+test("interaction waits match the panel, detect damage and death, or keep waiting", () => {
+  const config = { expected: ["field", "clue"], referenceHp: 80 };
+  for (const [mode, hp, decision] of [
+    ["field", 70, "field"],
+    ["clue", 80, "clue"],
+    ["playing", 70, "hp-drop"],
+    ["playing", 71, false],
+    ["dead", 80, "dead"],
+    ["playing", 0, "dead"],
+  ]) {
+    const d = { mode, player: { hp } };
+    assert.equal(interactionWaitDecision(config.expected, d, config.referenceHp), decision);
+    const frame = runInNewContext(`(${interactionWaitFrame})`, {
+      dustDiagnostics: () => d,
+    });
+    assert.equal(frame(config), decision);
+  }
+});
+
+test("interactions stop retrying after the third attempt", () => {
+  assert.equal(canRetryInteraction(1), true);
+  assert.equal(canRetryInteraction(2), true);
+  assert.equal(canRetryInteraction(3), false);
+  assert.equal(canRetryInteraction(4), false);
 });
 
 test("page progress wait checks the simulation budget before accepting completion", async () => {

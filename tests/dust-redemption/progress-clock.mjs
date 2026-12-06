@@ -518,6 +518,20 @@ export function canReplanWalk(replans) {
   return replans < 2;
 }
 
+export function canIntervene(simTime, installedAtSim, lastInterventionSim = -Infinity) {
+  return simTime - installedAtSim >= 2 && simTime - lastInterventionSim >= 2;
+}
+
+export function interactionWaitDecision(expected, d, referenceHp) {
+  if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
+  if (expected.includes(d.mode)) return d.mode;
+  return referenceHp - d.player?.hp >= 10 ? "hp-drop" : false;
+}
+
+export function canRetryInteraction(attempt) {
+  return attempt < 3;
+}
+
 export function shouldPauseForDamage(referenceHp, hp, replans) {
   return canReplanWalk(replans) && referenceHp - hp >= 20;
 }

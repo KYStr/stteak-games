@@ -32,7 +32,7 @@ export async function completeMail(
   const boardApproach = { x: receivingBoard.x, z: receivingBoard.min.z - 0.5 };
   await action(p, "back-playing");
   await walk(p, boardApproach, 0.05);
-  await interact(p, "field");
+  await interact(p, "field", { target: boardApproach, radius: 0.05 });
   await action(p, "field-adjust", '[data-step="show-back"][data-delta="1"]');
   await action(p, "field-adjust", '[data-step="show-back"][data-delta="1"]');
   await inspect(p, "inspect-seal");
