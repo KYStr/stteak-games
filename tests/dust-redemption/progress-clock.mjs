@@ -630,6 +630,54 @@ export function canHoldCoverPause({ simTime, hp, exposed }, start) {
     (!start || (hp >= start.hp && simTime < start.simTime + 5));
 }
 
+function shotSegmentBlocked(from, to, colliders) {
+  for (const box of colliders ?? []) {
+    if (!box?.min || !box?.max) continue;
+    // Enemy shots travel at chest height; only colliders spanning it block.
+    if (box.min.y > 1.35 || box.max.y < 1.35) continue;
+    let lo = 0,
+      hi = 1,
+      intersects = true;
+    for (const k of ["x", "z"]) {
+      const delta = to[k] - from[k];
+      if (Math.abs(delta) < 1e-9) {
+        if (from[k] <= box.min[k] || from[k] >= box.max[k]) {
+          intersects = false;
+          break;
+        }
+      } else {
+        let near = (box.min[k] - from[k]) / delta,
+          far = (box.max[k] - from[k]) / delta;
+        if (near > far) [near, far] = [far, near];
+        lo = Math.max(lo, near);
+        hi = Math.min(hi, far);
+        if (lo >= hi) {
+          intersects = false;
+          break;
+        }
+      }
+    }
+    if (intersects && lo < hi && hi > 0 && lo < 1) return true;
+  }
+  return false;
+}
+
+// Route points whose shot line from every enemy is blocked by a collider.
+// The page controller steers to the nearest one on a damage trigger instead
+// of waiting for a monitor round trip to replan.
+export function coverWaypoints(route, enemies, colliders) {
+  if (!Array.isArray(route) || !Array.isArray(enemies) || !enemies.length)
+    return [];
+  const points = [];
+  route.forEach((point, routeIndex) => {
+    const covered = enemies.every((enemy) =>
+      Number.isFinite(enemy?.x) && Number.isFinite(enemy?.z) &&
+      shotSegmentBlocked(enemy, point, colliders));
+    if (covered) points.push({ x: point.x, z: point.z, routeIndex });
+  });
+  return points;
+}
+
 export class WalkTrace {
   rows = [];
 

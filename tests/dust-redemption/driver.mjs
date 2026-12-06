@@ -12,6 +12,7 @@ import {
   canReplanWalk,
   canHoldCoverPause,
   coverExposure,
+  coverWaypoints,
   enemyTelegraphsClear,
   nearestPathPoint,
   shouldPauseForDamage,
@@ -155,6 +156,31 @@ export function needsSupply(d) {
       ? Math.min(45, 65 - 10 * (d.profile.supplies?.medicine || 0))
       : 45;
   return d.stats.itemsUsed === 0 && d.player.hp < threshold;
+}
+
+export function supplyAppliedFrame({ hp, itemsUsed }, d = dustDiagnostics()) {
+  return d.player?.hp > hp || d.stats?.itemsUsed > itemsUsed;
+}
+
+// Use the native supply (KeyF) before an exposed walk or interaction when
+// HP is low. This is the same mechanism the walk monitor already uses.
+export async function useSupplyIfNeeded(p, threshold = 30, known) {
+  const d = known ?? (await snapshot(p));
+  if (!d.player || d.player.hp >= threshold || !needsSupply(d)) return false;
+  const before = { hp: d.player.hp, itemsUsed: d.stats.itemsUsed };
+  await p.keyboard.press("KeyF");
+  const applied = await p.waitForFunction(
+    supplyAppliedFrame, before, { polling: "raf", timeout: 5000 },
+  ).then(() => true, () => false);
+  const traces = walkTraces.get(p);
+  traces?.poll.append(traces.nextId, [{
+    event: "supplyUse",
+    simTime: d.challenge?.activeSeconds,
+    hp: before.hp,
+    pos: { x: d.player.x, z: d.player.z },
+    applied,
+  }]);
+  return applied;
 }
 export function trailingFollowers(d, target) {
   return escortFollowers(d).some((follower) =>
@@ -346,6 +372,20 @@ export async function interact(p, expected, options = {}) {
     referenceHp = (await snapshot(p)).player?.hp;
   }
 }
+export function fieldStepReadyFrame(step) {
+  const d = dustDiagnostics();
+  if (d.field?.state?.progress?.[d.field.active]?.includes(step)) return true;
+  const el = document.querySelector(`#overlay [data-step="${step}"]`);
+  return Boolean(el && !el.disabled);
+}
+
+export async function waitForFieldStep(p, step) {
+  const result = await p.waitForFunction(
+    fieldStepReadyFrame, step, { polling: "raf", timeout: 15000 },
+  );
+  await result.dispose();
+}
+
 export async function start(p) {
   await p.goto(url);
   await mode(p, "title");
@@ -387,6 +427,7 @@ export function pageSteeringInstall({
   escortTraceSource,
   escortDecision,
   recoveryRoute,
+  coverPoints,
   checkTouch,
 }) {
   if (checkTouch && !document.body.classList.contains("touch"))
@@ -400,6 +441,7 @@ export function pageSteeringInstall({
 
   const command = {
     route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
+    coverPoints,
   };
   if (window.__dustSteer) return window.__dustSteer.setPath(command, false);
 
@@ -461,6 +503,10 @@ export function pageSteeringInstall({
         paused: command.escortDecision?.escortAction === "wait",
         escortDecision: command.escortDecision,
         coverPause: null,
+        routeFull: command.route,
+        coverPoints: command.coverPoints ?? [],
+        referenceHp: player.hp,
+        damageReplans: 0,
         paceCapped: false,
         ticks: 0,
         pressuredTicks: 0,
@@ -547,6 +593,36 @@ export function pageSteeringInstall({
         if (!canHold(sample, state.coverPause) || aimClear(enemies))
           endCoverPause(sample);
         else state.coverPause.hp = sample.hp;
+      }
+      // Damage handling runs page-side so a slow monitor poll cannot leave
+      // the player exposed while the driver is still fetching a snapshot.
+      if (!state.coverPause && state.damageReplans < 2 &&
+          state.referenceHp - player.hp >= 20 && mode === "playing") {
+        const sample = coverSample(diagnostics);
+        state.referenceHp = player.hp;
+        state.damageReplans++;
+        if (canHold(sample)) {
+          state.coverPause = sample;
+          state.trace.push({ event: "coverPauseStart", ...sample });
+          state.trace.push({ event: "damageCover", action: "pause", ...sample });
+          dispatch("pointermove");
+        } else if (state.coverPoints.length) {
+          let point = state.coverPoints[0];
+          for (const candidate of state.coverPoints)
+            if (Math.hypot(candidate.x - player.x, candidate.z - player.z) <
+                Math.hypot(point.x - player.x, point.z - player.z))
+              point = candidate;
+          state.path = [
+            { x: player.x, z: player.z },
+            ...state.routeFull.slice(point.routeIndex),
+          ];
+          state.trace.push({
+            event: "damageCover", action: "cover-route", ...sample,
+            coverPoint: point,
+          });
+        } else {
+          state.trace.push({ event: "damageCover", action: "continue", ...sample });
+        }
       }
       const gap = Math.hypot(state.target.x - player.x, state.target.z - player.z);
       const followers = followersOf?.(diagnostics) ?? [];
@@ -648,19 +724,35 @@ export function pageSteeringStop(reason) {
 
 export function pageSteeringMonitorReady(wait) {
   wait.started ??= performance.now();
-  return (
-    !window.__dustSteer?.active ||
-    performance.now() - wait.started >= wait.interval
-  );
+  const state = window.__dustSteer;
+  if (!state?.active) return true;
+  if (performance.now() - wait.started >= wait.interval) return true;
+  // Wake the monitor as soon as the pressure watchdog is due or the player
+  // takes meaningful damage, instead of waiting out the fixed interval.
+  if (typeof dustDiagnostics !== "function") return false;
+  const d = dustDiagnostics();
+  const simTime = d.challenge?.activeSeconds;
+  if (state.pressuredTicks === 0 && Number.isFinite(wait.commandedAtSim) &&
+      simTime - wait.commandedAtSim >= 2)
+    return true;
+  return Number.isFinite(wait.referenceHp) &&
+    wait.referenceHp - d.player?.hp >= 10;
+}
+
+export function pageSteeringCaptured() {
+  return window.__dustSteer?.pointerId != null;
 }
 
 export function pageSteeringStatus() {
   const {
     ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap, coverPause,
+    damageReplans, referenceHp,
   } = window.__dustSteer ?? { stopReason: "missing" };
   return {
     ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap,
     coverPaused: Boolean(coverPause),
+    damageReplans: damageReplans ?? 0,
+    damageReferenceHp: referenceHp ?? null,
   };
 }
 
@@ -788,6 +880,7 @@ async function walkRoute(
   }
   const from = d.player;
   referenceHp ??= from.hp;
+  await useSupplyIfNeeded(p, 30, d);
   let path = planWalk(d, target, radius);
   if (!useCache && !pad) {
     const touch = await p.locator("body").evaluate((el) => el.classList.contains("touch"));
@@ -813,6 +906,7 @@ async function walkRoute(
     // The onward corner callback reads colliders, so onSample walks use full polls.
     const sample = onSample ? snapshot : movementSnapshot;
     let route = [path[0], ...subdividePath(path)];
+    const walkCoverPoints = coverWaypoints(route, d.enemies, d.colliders);
     let end = route.at(-1);
     let budgetRoute = route;
     let escortDecision;
@@ -1077,7 +1171,7 @@ async function walkRoute(
       traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
       let commandedAtSim, lastInterventionSim, recordedPressure;
-      let firstMonitor = true;
+      let firstMonitor = true, pageDamageSeen = 0;
       const commandPath = async () => {
         const config = {
           route,
@@ -1094,6 +1188,7 @@ async function walkRoute(
           escortTraceSource: escortTraceFields.toString(),
           escortDecision,
           recoveryRoute,
+          coverPoints: walkCoverPoints,
           checkTouch: !pad,
           tickMs: 50,
         };
@@ -1113,11 +1208,25 @@ async function walkRoute(
         }]);
         if (!command.captured) {
           // Panels can clear game capture while CDP still holds the button.
-          await refreshPad();
+          // Reuse cached pad geometry; a bounding-box round trip under load
+          // leaves the player stationary in the open.
+          if (cx === undefined) await refreshPad();
           await releaseSteeringMouse(p);
           await center();
           steeringMouseHeld.add(p);
           await p.mouse.down();
+          const captured = typeof p.waitForFunction !== "function" ||
+            await p.waitForFunction(
+              pageSteeringCaptured, null, { polling: "raf", timeout: 3000 },
+            ).then(() => true, () => false);
+          if (!captured) {
+            traces.page.append(walkId, [{
+              event: "captureRetry", simTime, hp, pos,
+            }]);
+            await p.mouse.up();
+            await center();
+            await p.mouse.down();
+          }
         }
         return command;
       };
@@ -1208,6 +1317,13 @@ async function walkRoute(
         if (needsSupply(d)) await p.keyboard.press("KeyF");
 
         const { steering, status } = reading;
+        // Page-side damage handling already replanned; sync the monitor's
+        // reference so it does not override the cover route with a replan.
+        if (status.damageReplans > pageDamageSeen) {
+          replans += status.damageReplans - pageDamageSeen;
+          pageDamageSeen = status.damageReplans;
+          referenceHp = status.damageReferenceHp;
+        }
         const { nearest, lookahead, distToArrival } = steering;
         const previous = escortDecision;
         const decision = observeEscort(reading);
@@ -1332,7 +1448,7 @@ async function walkRoute(
         }
         const ready = await p.waitForFunction(
           pageSteeringMonitorReady,
-          { interval: suspended ? 180 : 1000 },
+          { interval: suspended ? 180 : 1000, commandedAtSim, referenceHp },
           { polling: "raf", timeout: 180000 },
         );
         await ready.dispose();

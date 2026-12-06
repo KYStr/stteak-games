@@ -15,6 +15,8 @@ import {
   waitForProgress,
   walkStartRow,
   pageSteeringMonitorReady,
+  pageSteeringCaptured,
+  supplyAppliedFrame,
   attachCampaignWalkTraces,
   escortTraceFields,
   pageSteeringInstall,
@@ -41,6 +43,7 @@ import {
   canReplanWalk,
   canHoldCoverPause,
   coverExposure,
+  coverWaypoints,
   enemyTelegraphsClear,
   shouldPauseForDamage,
   lookaheadPoint,
@@ -1049,9 +1052,13 @@ test("analog walks reuse captured steering and reinstall once after a page reset
       down: async () => { captured = true; events.push("down"); },
       up: async () => { captured = false; events.push("up"); },
     },
-    waitForFunction: async (predicate, { interval }, options) => {
+    waitForFunction: async (predicate, arg, options) => {
+      if (predicate === pageSteeringCaptured) {
+        assert.equal(captured, true);
+        return { dispose: async () => {} };
+      }
       assert.equal(predicate, pageSteeringMonitorReady);
-      assert.equal(interval, 1000);
+      assert.equal(arg.interval, 1000);
       assert.equal(options.polling, "raf");
       return { dispose: async () => {} };
     },
@@ -1429,6 +1436,115 @@ test("a third damage trigger cannot replan the walk", () => {
   assert.equal(shouldPauseForDamage(80, 60, 1), true);
   assert.equal(canReplanWalk(2), false);
   assert.equal(shouldPauseForDamage(60, 20, 2), false);
+});
+
+test("cover waypoints require every enemy shot line blocked at chest height", () => {
+  const route = [{ x: 0, z: 0 }, { x: 5, z: 0 }, { x: 5, z: 5 }];
+  const enemies = [{ x: 0, z: 0 }, { x: 0, z: 5 }];
+  const tall = [{ min: { x: 2, y: 0, z: -1 }, max: { x: 3, y: 2, z: 1 } }];
+  // (5,0) is blocked from (0,0) but clear from (0,5); (5,5) is clear.
+  assert.deepEqual(coverWaypoints(route, enemies, tall), []);
+  assert.deepEqual(coverWaypoints(route, [enemies[0]], tall), [
+    { x: 5, z: 0, routeIndex: 1 },
+  ]);
+  const low = [{ min: { x: 2, y: 0, z: -1 }, max: { x: 3, y: 1, z: 1 } }];
+  assert.deepEqual(coverWaypoints(route, [enemies[0]], low), []);
+  assert.deepEqual(coverWaypoints(route, [], tall), []);
+});
+
+test("the page controller replans to a cover waypoint on a 20 HP drop", () => {
+  const listeners = new Map();
+  const events = [];
+  let capturedId = null, tick;
+  const pad = {
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    hasPointerCapture: (id) => id === capturedId,
+    getBoundingClientRect: () => ({ left: 22, top: 26, width: 100, height: 50 }),
+    dispatchEvent: (event) => events.push(event),
+  };
+  const state = {
+    mode: "playing",
+    player: { x: 0, z: 0, hp: 100 },
+    camera: 0,
+    challenge: { activeSeconds: 0 },
+    field: {},
+    enemies: [{ shotLineClear: true, state: "telegraph", windup: 0.5 }],
+  };
+  const globals = {
+    window: {},
+    document: { querySelector: () => pad },
+    dustDiagnostics: () => state,
+    PointerEvent: class {
+      constructor(type, options) { Object.assign(this, { type, ...options }); }
+    },
+    setInterval: (callback) => { tick = callback; },
+  };
+  const evaluate = (fn, arg) =>
+    runInNewContext(`(${fn.toString()})(arg)`, { ...globals, arg });
+  const end = { x: 6, z: 0 };
+  evaluate(pageSteeringInstall, {
+    route: [state.player, { x: 3, z: 0 }, end],
+    target: end,
+    arrivalTol: 0.06,
+    pushing: false,
+    steeringSource: steeringDecision.toString(),
+    coverExposureSource: coverExposure.toString(),
+    coverPauseSource: canHoldCoverPause.toString(),
+    telegraphsClearSource: enemyTelegraphsClear.toString(),
+    escortFollowersSource: escortFollowers.toString(),
+    escortPaceSource: escortPace.toString(),
+    escortPaceScaleSource: escortPaceScale.toString(),
+    escortTraceSource: escortTraceFields.toString(),
+    coverPoints: [{ x: 3, z: 0, routeIndex: 1 }],
+    tickMs: 50,
+  });
+  capturedId = 7;
+  listeners.get("pointerdown")({ isTrusted: true, pointerId: 7, pointerType: "mouse" });
+  assert.equal(evaluate(pageSteeringStatus).damageReplans, 0);
+  state.player.hp = 80;
+  state.challenge.activeSeconds = 0.1;
+  tick();
+  const status = evaluate(pageSteeringStatus);
+  assert.equal(status.damageReplans, 1);
+  assert.equal(status.damageReferenceHp, 80);
+  assert.equal(status.coverPaused, false);
+  const stopped = evaluate(pageSteeringStop, "released");
+  const damage = Array.from(stopped.trace).filter((row) => row.event === "damageCover");
+  assert.equal(damage.length, 1);
+  assert.equal(damage[0].action, "cover-route");
+  assert.equal(damage[0].coverPoint.routeIndex, 1);
+});
+
+test("the monitor wakes early on watchdog due or HP drop", () => {
+  const state = {
+    player: { hp: 100 },
+    challenge: { activeSeconds: 1 },
+  };
+  const globals = {
+    window: { __dustSteer: { active: true, pressuredTicks: 0 } },
+    dustDiagnostics: () => state,
+    performance: { now: () => 0 },
+  };
+  const ready = (wait) =>
+    runInNewContext(`(${pageSteeringMonitorReady.toString()})(arg)`, { ...globals, arg: wait });
+  const wait = { interval: 1000, commandedAtSim: 0, referenceHp: 100 };
+  assert.equal(ready(wait), false);
+  state.challenge.activeSeconds = 2;
+  assert.equal(ready(wait), true);
+  state.challenge.activeSeconds = 1;
+  state.player.hp = 90;
+  assert.equal(ready(wait), true);
+  state.player.hp = 100;
+  globals.window.__dustSteer.pressuredTicks = 1;
+  state.challenge.activeSeconds = 5;
+  assert.equal(ready(wait), false);
+});
+
+test("supply application is detected by HP gain or item use", () => {
+  const before = { hp: 19, itemsUsed: 0 };
+  assert.equal(supplyAppliedFrame(before, { player: { hp: 49 }, stats: { itemsUsed: 1 } }), true);
+  assert.equal(supplyAppliedFrame(before, { player: { hp: 19 }, stats: { itemsUsed: 1 } }), true);
+  assert.equal(supplyAppliedFrame(before, { player: { hp: 19 }, stats: { itemsUsed: 0 } }), false);
 });
 
 test("the campaign trace keeps the latest 2000 rows across walks", () => {

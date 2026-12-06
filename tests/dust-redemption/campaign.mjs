@@ -7,6 +7,8 @@ import {
   action,
   mode,
   interact,
+  useSupplyIfNeeded,
+  waitForFieldStep,
   waitForProgress,
   releaseSteeringMouse,
   traversalPassed,
@@ -199,6 +201,7 @@ export async function clues(p, order) {
   for (const c of ordered) {
     if ((await snapshot(p)).clues.includes(c.id)) continue;
     await walk(p, { x: c.position[0], z: c.position[1] });
+    await useSupplyIfNeeded(p);
     await interact(p, "clue");
     console.log("Evidence", c.id);
     await action(p, "back-playing");
@@ -216,6 +219,7 @@ async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
   let d = await snapshot(p);
   const task = d.field.tasks.find((t) => t.id === id);
   await go(p, position || task.position, approachRadius);
+  await useSupplyIfNeeded(p);
   await interact(p, "field");
   assert.equal((await snapshot(p)).field.active, id);
   await captureWork(p, id);
@@ -226,14 +230,14 @@ async function inspect(p, step) {
     return d.field.state.progress[d.field.active]?.includes(step);
   };
   await action(p, "field-focus", `[data-step="${step}"]`);
-  await p.waitForTimeout(300);
+  await waitForFieldStep(p, step);
   await action(p, "field-inspect", `[data-step="${step}"]`);
   if (await acquired()) return;
   const refusal = await p.locator("#overlay").innerText();
   if (/背面/.test(refusal)) {
     for (let i = 0; i < 4; i++)
       await action(p, "field-view", '[data-delta="1"]');
-    await p.waitForTimeout(300);
+    await waitForFieldStep(p, step);
     await action(p, "field-inspect", `[data-step="${step}"]`);
   } else if (/距離太遠/.test(refusal)) {
     const d = await snapshot(p),
@@ -242,7 +246,7 @@ async function inspect(p, step) {
     await walk(p, { x: task.position.x, z: task.position.z }, 1.2);
     await p.keyboard.press("KeyE");
     await action(p, "field-focus", `[data-step="${step}"]`);
-    await p.waitForTimeout(300);
+    await waitForFieldStep(p, step);
     await action(p, "field-inspect", `[data-step="${step}"]`);
   }
   assert.ok(
