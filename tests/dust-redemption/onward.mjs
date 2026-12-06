@@ -3,7 +3,7 @@ import {
   ONWARD,
   onwardAnswer,
 } from "../../games/dust-redemption/onward-content.js";
-import { action, mode, snapshot, walk, waitForProgress } from "./driver.mjs";
+import { action, interact, mode, snapshot, walk, waitForProgress } from "./driver.mjs";
 async function closePanel(p) {
   const d = await snapshot(p);
   if (d.mode === "playing") return;
@@ -65,8 +65,7 @@ export async function completeOnward(
       );
       const center = members[Math.floor(members.length / 2)].position;
       await walk(p, { x: center[0], z: center[1] }, 0.1);
-      await p.keyboard.press("KeyE");
-      await mode(p, "field");
+      await interact(p, "field");
       if (!d.field.onward.choice)
         await action(
           p,
@@ -123,8 +122,7 @@ export async function completeOnward(
           assert.deepEqual((await snapshot(p)).field.onward.members, stopped);
           await action(p, "resume");
           await mode(p, "playing");
-          await p.keyboard.press("KeyE");
-          await mode(p, "field");
+          await interact(p, "field");
           await action(p, "field-onward-wait");
           assert.equal((await snapshot(p)).field.onward.following, false);
           const waiting = (await snapshot(p)).field.onward.members;
@@ -142,28 +140,30 @@ export async function completeOnward(
       );
       await waitForProgress(
         p,
-        (state) =>
+        (state, { destination, radius }) =>
           state.field.onward.members.every(
-            (m) =>
-              Math.hypot(
-                m.position[0] - destination[0],
-                m.position[1] - destination[1],
-              ) <
-              (f.party === "worker"
-                ? 1.4
-                : s.at === "arrival"
-                  ? f.arrivalRadius - 0.1
-                  : 2.4),
+            (m) => Math.hypot(
+              m.position[0] - destination[0],
+              m.position[1] - destination[1],
+            ) < radius,
           ),
         {
           label: `onward ${s.id}`,
           simulationBudget: 30,
-          valid: (state) =>
-            assert.deepEqual(
-              state.field.onward.members.map((m) => m.id).sort(),
-              members.map((m) => m.id).sort(),
-              "same onward member identities",
-            ),
+          args: {
+            destination,
+            radius: f.party === "worker"
+              ? 1.4
+              : s.at === "arrival"
+                ? f.arrivalRadius - 0.1
+                : 2.4,
+            ids: members.map((m) => m.id).sort(),
+          },
+          valid: (state, { ids }) => {
+            const actual = state.field.onward.members.map((m) => m.id).sort();
+            if (actual.length !== ids.length || actual.some((id, i) => id !== ids[i]))
+              throw Error("same onward member identities");
+          },
           stallEligible: (state) =>
             state.field.onward.members.every(
               (m) =>
@@ -172,7 +172,7 @@ export async function completeOnward(
                   m.position[1] - state.player.z,
                 ) <= 6,
             ),
-          progress: (state) =>
+          progress: (state, { destination }) =>
             state.field.onward.members.reduce(
               (n, m) =>
                 n +
@@ -197,8 +197,7 @@ export async function completeOnward(
         : { x: target[0], z: target[1] + 0.8 };
       await walk(p, approach, 0.05);
     }
-    await p.keyboard.press("KeyE");
-    await mode(p, "field");
+    await interact(p, "field");
     d = await snapshot(p);
     assert.equal(d.field.active, f.id, `onward target ${s.id}`);
     if (!d.field.onward.choice) {
@@ -238,17 +237,16 @@ export async function completeOnward(
       await action(p, "field-close");
       await waitForProgress(
         p,
-        (state) => {
-          const cargo = state.field.tasks.find((t) => t.id === f.id).cargo,
+        (state, taskId) => {
+          const cargo = state.field.tasks.find((t) => t.id === taskId).cargo,
             target = state.field.onward.target;
           return (
             cargo && Math.hypot(cargo.x - target[0], cargo.z - target[1]) < 2.4
           );
         },
-        { label: `same-object handoff ${s.id}`, simulationBudget: 15 },
+        { label: `same-object handoff ${s.id}`, simulationBudget: 15, args: f.id },
       );
-      await p.keyboard.press("KeyE");
-      await mode(p, "field");
+      await interact(p, "field");
     }
     let value = "";
     if (s.kind === "set") {
@@ -265,8 +263,7 @@ export async function completeOnward(
       await action(p, "field-close");
       const target = after.field.onward.target;
       await walk(p, { x: target[0], z: target[1] - 0.8 }, 0.05);
-      await p.keyboard.press("KeyE");
-      await mode(p, "field");
+      await interact(p, "field");
       await action(p, "field-onward-act", value);
       after = await snapshot(p);
     }

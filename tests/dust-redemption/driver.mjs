@@ -127,58 +127,89 @@ export function trailingFollowers(d, target) {
         remaining + 0.1,
   );
 }
-export async function waitForProgress(page, predicate, options = {}) {
-  const initial = await snapshot(page),
-    mission = initial.mission;
-  const clock = new ProgressClock({
-    ...options,
-    stallEligible:
-      options.stallEligible ||
-      (options.escort
-        ? (d) =>
-            d.nightFlow.party.members.every(
-              (m) =>
-                Math.hypot(
-                  m.position[0] - d.player.x,
-                  m.position[1] - d.player.z,
-                ) <= 6,
+export function progressWaitFrame(config) {
+  // Playwright passes the same argument object on each poll in this page.
+  const d = dustDiagnostics();
+  if (!config.runtime) {
+    const { sources, options, args } = config;
+    const compile = (source) => source && eval(`(${source})`);
+    const Clock = compile(sources.clock);
+    const predicate = compile(sources.predicate);
+    const progress = compile(sources.progress);
+    const stallEligible = compile(sources.stallEligible);
+    const validate = compile(sources.validate);
+    const mission = d.mission;
+    const familyIds = options.escort
+      ? JSON.stringify(d.nightFlow.party.members.map((m) => m.id).sort())
+      : null;
+    const clock = new Clock({
+      ...options,
+      progress: progress && ((state) => progress(state, args)),
+      stallEligible: stallEligible
+        ? (state) => stallEligible(state, args)
+        : options.escort
+          ? (state) => state.nightFlow.party.members.every((m) =>
+              Math.hypot(
+                m.position[0] - state.player.x,
+                m.position[1] - state.player.z,
+              ) <= 6,
             )
-        : undefined),
-    valid(d) {
-      assert.equal(d.mission, mission, `${options.label}: wrong mission`);
-      assert.ok(
-        ["playing", "field"].includes(d.mode),
-        `${options.label}: unexpected modal ${d.mode}`,
-      );
-      if (options.escort) {
-        const members = d.nightFlow?.party.members;
-        assert.equal(
-          members?.length,
-          3,
-          `${options.label}: missing family member`,
-        );
-        assert.deepEqual(
-          members.map((m) => m.id).sort(),
-          initial.nightFlow.party.members.map((m) => m.id).sort(),
-        );
-      }
-      options.valid?.(d);
-    },
-  });
-  let lastLog = Date.now();
-  while (true) {
-    const d = await snapshot(page);
-    clock.observe(d);
-    if (predicate(d)) return d;
-    if (Date.now() - lastLog >= 30000) {
-      console.log(
-        `${options.label}: ${Math.round(clock.lastSim - clock.startSim)} simulated seconds progressed`,
-      );
-      lastLog = Date.now();
-    }
-    await page.waitForTimeout(500);
+          : undefined,
+      valid(state) {
+        if (state.mission !== mission)
+          throw Error(`${options.label}: wrong mission`);
+        if (!["playing", "field"].includes(state.mode))
+          throw Error(`${options.label}: unexpected modal ${state.mode}`);
+        if (options.escort) {
+          const members = state.nightFlow?.party.members;
+          if (members?.length !== 3)
+            throw Error(`${options.label}: missing family member`);
+          if (JSON.stringify(members.map((m) => m.id).sort()) !== familyIds)
+            throw Error(`${options.label}: family member identities changed`);
+        }
+        validate?.(state, args);
+      },
+    });
+    config.runtime = { clock, predicate };
   }
+  const { clock, predicate } = config.runtime;
+  clock.observe(d);
+  return predicate(d, config.args);
 }
+
+// Callbacks run in the page and receive captured values through args.
+export async function waitForProgress(page, predicate, options = {}) {
+  const { args, progress, stallEligible, valid, ...clockOptions } = options;
+  const { wallWatchdog } = new ProgressClock(clockOptions);
+  const result = await page.waitForFunction(progressWaitFrame, {
+    args,
+    options: clockOptions,
+    sources: {
+      clock: ProgressClock.toString(),
+      predicate: predicate.toString(),
+      progress: progress?.toString(),
+      stallEligible: stallEligible?.toString(),
+      validate: valid?.toString(),
+    },
+  }, { polling: "raf", timeout: wallWatchdog + 1000 });
+  await result.dispose();
+}
+
+export function traversalPassed(d, index) {
+  return !d.field.traversal || d.field.traversal.index > index;
+}
+
+export function interactionMode(expected, d = dustDiagnostics()) {
+  return expected.includes(d.mode) && d.mode;
+}
+
+export async function waitForInteractionMode(p, expected) {
+  return p.waitForFunction(interactionMode, expected, {
+    polling: "raf",
+    timeout: 180000,
+  });
+}
+
 export async function click(p, selector) {
   const target = p.locator(selector).filter({ visible: true }).first();
   await target.waitFor({ state: "visible" });
@@ -187,36 +218,31 @@ export async function click(p, selector) {
   // SwiftShader Chrome's frame-based stability poll can stall even on an
   // unchanged button. Scroll, validate the actual hit target, then send native
   // pointer input; never force a click or invoke the DOM/event handler.
-  await target.evaluate((el) =>
+  const { width, height, point, unobstructed } = await target.evaluate((el) => {
     el.scrollIntoView({
       block: "nearest",
       inline: "nearest",
       behavior: "instant",
-    }),
-  );
-  const rect = await target.boundingBox();
-  assert.ok(
-    rect && rect.width > 0 && rect.height > 0,
-    `visible bounds ${selector}`,
-  );
-  const point = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-  assert.equal(
-    await target.evaluate((el, point) => {
-      const hit = document.elementFromPoint(point.x, point.y);
-      return hit === el || el.contains(hit);
-    }, point),
-    true,
-    `unobstructed control ${selector}`,
-  );
+    });
+    const { left, top, width, height } = el.getBoundingClientRect();
+    const point = { x: left + width / 2, y: top + height / 2 };
+    const hit = document.elementFromPoint(point.x, point.y);
+    return { width, height, point, unobstructed: hit === el || el.contains(hit) };
+  });
+  assert.ok(width > 0 && height > 0, `visible bounds ${selector}`);
+  assert.equal(unobstructed, true, `unobstructed control ${selector}`);
   await p.mouse.click(point.x, point.y);
 }
 export async function action(p, a, extra = "") {
   await click(p, `#overlay [data-action="${a}"]:not(:disabled)${extra}`);
 }
 export async function mode(p, expected) {
-  await p.waitForFunction((m) => dustDiagnostics().mode === m, expected, {
-    timeout: 180000,
-  });
+  const result = await waitForInteractionMode(p, [expected]);
+  await result.dispose();
+}
+export async function interact(p, expected) {
+  await p.keyboard.press("KeyE");
+  await mode(p, expected);
 }
 export async function start(p) {
   await p.goto(url);
@@ -454,6 +480,14 @@ export function pageSteeringStop(reason) {
   return { stopReason, arrived, trace, pointerId, ticks };
 }
 
+export function pageSteeringMonitorReady(wait) {
+  wait.started ??= performance.now();
+  return (
+    !window.__dustSteer?.active ||
+    performance.now() - wait.started >= wait.interval
+  );
+}
+
 export function pageSteeringStatus() {
   const {
     ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap, coverPause,
@@ -544,10 +578,22 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
   }
 }
 
+export function walkStartRow(d, target) {
+  return {
+    event: "walkStart",
+    simTime: d.challenge?.activeSeconds,
+    hp: d.player?.hp ?? null,
+    pos: d.player ? { x: d.player.x, z: d.player.z } : null,
+    target: { x: target.x, z: target.z },
+  };
+}
+
 async function walkRoute(
   p, target, radius, replans, onSample, traces, walkId, referenceHp,
 ) {
   let d = await snapshot(p);
+  const startRow = walkStartRow(d, target);
+  traces.poll.append(walkId, [startRow]);
   if (completedEscortWaypoint(d, target)) {
     assert.equal(
       d.mode,
@@ -793,6 +839,7 @@ async function walkRoute(
       }
     };
     const runPageSteering = async () => {
+      traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
       const install = async () => {
         const installed = await p.evaluate(pageSteeringInstall, {
@@ -935,7 +982,12 @@ async function walkRoute(
           await retrace(nearest);
           return "retry";
         }
-        await p.waitForTimeout(waiting ? 180 : 1000);
+        const ready = await p.waitForFunction(
+          pageSteeringMonitorReady,
+          { interval: waiting ? 180 : 1000 },
+          { polling: "raf", timeout: 180000 },
+        );
+        await ready.dispose();
       }
       return "arrived";
     };

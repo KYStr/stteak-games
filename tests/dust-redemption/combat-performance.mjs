@@ -61,7 +61,8 @@ export async function activeCombat(
         const count = warmState.stats.shots;
         await page.mouse.down();
         try {
-          await waitForProgress(page, (state) => state.stats.shots > count, {
+          await waitForProgress(page, (state, count) => state.stats.shots > count, {
+            args: count,
             label: "accepted warmup shot",
             simulationBudget: 2,
             wallWatchdog: 120000,
@@ -160,9 +161,10 @@ export async function activeCombat(
                 try {
                   await waitForProgress(
                     page,
-                    (state) => state.stats.shots > peek.stats.shots,
+                    (state, count) => state.stats.shots > count,
                     {
                       label: "accepted aimed combat shot",
+                      args: peek.stats.shots,
                       simulationBudget: 2,
                       wallWatchdog: 120000,
                     },

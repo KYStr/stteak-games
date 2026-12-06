@@ -7,6 +7,13 @@ import { runInNewContext } from "node:vm";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
+  interactionMode,
+  traversalPassed,
+  progressWaitFrame,
+  waitForProgress,
+  walkStartRow,
+  pageSteeringMonitorReady,
+  attachCampaignWalkTraces,
   pageSteeringInstall,
   pageSteeringReplan,
   pageSteeringStartCoverPause,
@@ -446,6 +453,7 @@ for (const { initialCycle, noTrustedPointer } of [
         down: async () => {},
         up: async () => {},
       },
+      waitForFunction: async () => ({ dispose: async () => {} }),
       waitForTimeout: async () => {},
       evaluate: async (read, payload) => {
         if (noTrustedPointer && read === pageSteeringInstall) {
@@ -808,7 +816,12 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
       down: async () => events.push("down"),
       up: async () => events.push("up"),
     },
-    waitForTimeout: async (ms) => assert.equal(ms, 1000),
+    waitForFunction: async (predicate, { interval }, options) => {
+      assert.equal(predicate, pageSteeringMonitorReady);
+      assert.equal(interval, 1000);
+      assert.equal(options.polling, "raf");
+      return { dispose: async () => {} };
+    },
     evaluate: async (read, payload) => {
       if (read === pageSteeringInstall) {
         events.push("install");
@@ -850,6 +863,18 @@ test("analog walk arms page steering before mouse down and stops it on arrival",
   assert.ok(Math.abs(10 - player.x) <= 0.06);
   assert.equal(polls, 2);
   assert.deepEqual(events, ["install", "down", "stop", "up"]);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  const expected = {
+    event: "walkStart",
+    simTime: 0,
+    hp: 100,
+    pos: { x: 0, z: 0 },
+    target: { x: 10, z: 0 },
+    walkId: 1,
+  };
+  assert.deepEqual(traces.campaignPageTrace[0], expected);
+  assert.deepEqual(traces.campaignPollTrace[0], expected);
 });
 
 for (const arrivedAlive of [false, true]) {
@@ -1107,13 +1132,15 @@ test("the walk monitor replans on exposed damage while steering stays armed", as
       down: async () => { armed = true; },
       up: async () => { armed = false; },
     },
-    waitForTimeout: async (ms) => {
-      assert.equal(ms, 1000);
+    waitForFunction: async (predicate, { interval }) => {
+      assert.equal(predicate, pageSteeringMonitorReady);
+      assert.equal(interval, 1000);
       assert.equal(simTime, 0);
       assert.equal(armed, true);
       position = 2;
       hp = 80;
       simTime++;
+      return { dispose: async () => {} };
     },
     evaluate: async (read, payload) => {
       if (read === pageSteeringInstall) {
@@ -1152,4 +1179,80 @@ test("the walk monitor replans on exposed damage while steering stays armed", as
     { x: 0, z: 0 }, { x: 2, z: 0 },
   ]);
   assert.equal(armed, false);
+});
+
+test("interaction waits match only the requested panels and completed checkpoints", () => {
+  assert.equal(interactionMode(["field", "parley"], { mode: "field" }), "field");
+  assert.equal(interactionMode(["field", "parley"], { mode: "playing" }), false);
+  assert.equal(traversalPassed({ field: { traversal: { index: 2 } } }, 2), false);
+  assert.equal(traversalPassed({ field: { traversal: { index: 3 } } }, 2), true);
+  assert.equal(traversalPassed({ field: { traversal: null } }, 2), true);
+});
+
+test("page progress wait checks the simulation budget before accepting completion", async () => {
+  const samples = [12, 12.25, 13].map((activeSeconds, index) => ({
+    mode: "playing",
+    mission: "mail",
+    challenge: { activeSeconds },
+    field: { traversal: { index } },
+  }));
+  const page = {
+    async waitForFunction(predicate, config, options) {
+      assert.equal(predicate, progressWaitFrame);
+      assert.equal(options.polling, "raf");
+      assert.ok(options.timeout >= 600000);
+      const poll = runInNewContext(`(${predicate})`, {
+        dustDiagnostics: () => samples.shift(),
+      });
+      assert.equal(poll(config), false);
+      assert.equal(poll(config), false);
+      return poll(config);
+    },
+  };
+  await assert.rejects(
+    waitForProgress(page, traversalPassed, {
+      args: 1,
+      label: "cargo checkpoint",
+      simulationBudget: 0.5,
+      wallWatchdog: 600000,
+    }),
+    /simulation budget exceeded/,
+  );
+});
+
+test("walk start captures position, target, and health before steering samples", () => {
+  const trace = new WalkTrace();
+  const d = {
+    player: { x: -16, z: 8, hp: 82 },
+    challenge: { activeSeconds: 29.5 },
+  };
+  const target = { x: -12, z: 11 };
+  trace.append(2, [walkStartRow(d, target)]);
+  d.player.hp = 0;
+  target.x = 0;
+  assert.deepEqual(trace.rows[0], {
+    event: "walkStart",
+    simTime: 29.5,
+    hp: 82,
+    pos: { x: -16, z: 8 },
+    target: { x: -12, z: 11 },
+    walkId: 2,
+  });
+});
+
+test("page movement monitor wakes early when steering stops", () => {
+  let now = 0;
+  const window = { __dustSteer: { active: true } };
+  const ready = runInNewContext(`(${pageSteeringMonitorReady})`, {
+    window,
+    performance: { now: () => now },
+  });
+  const wait = { interval: 1000 };
+  assert.equal(ready(wait), false);
+  now = 20;
+  window.__dustSteer.active = false;
+  assert.equal(ready(wait), true);
+  window.__dustSteer.active = true;
+  now = 1000;
+  assert.equal(ready(wait), true);
 });

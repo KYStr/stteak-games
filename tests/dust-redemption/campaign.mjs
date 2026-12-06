@@ -6,7 +6,10 @@ import {
   snapshot,
   action,
   mode,
+  interact,
   waitForProgress,
+  waitForInteractionMode,
+  traversalPassed,
   NoReachableRouteError,
 } from "./driver.mjs";
 export async function completeMail(
@@ -21,17 +24,15 @@ export async function completeMail(
   } = {},
 ) {
   await walk(p, { x: -16, z: 8 });
-  await p.keyboard.press("KeyE");
-  await mode(p, "clue");
-  await action(p, "back-playing");
+  await interact(p, "clue");
   const receivingBoard = (await snapshot(p)).colliders.find(
     (b) => b.id === "clinic-receiving-board",
   );
   assert.ok(receivingBoard);
   const boardApproach = { x: receivingBoard.x, z: receivingBoard.min.z - 0.5 };
+  await action(p, "back-playing");
   await walk(p, boardApproach, 0.05);
-  await p.keyboard.press("KeyE");
-  await mode(p, "field");
+  await interact(p, "field");
   await action(p, "field-adjust", '[data-step="show-back"][data-delta="1"]');
   await action(p, "field-adjust", '[data-step="show-back"][data-delta="1"]');
   await inspect(p, "inspect-seal");
@@ -88,7 +89,10 @@ export async function completeMail(
   await action(p, "back-playing");
   await walk(p, { x: 6, z: 5 });
   await p.keyboard.press("KeyE");
-  if ((await snapshot(p)).mode === "parley") {
+  const switchPanel = await waitForInteractionMode(p, ["parley", "field"]);
+  const switchMode = await switchPanel.jsonValue();
+  await switchPanel.dispose();
+  if (switchMode === "parley") {
     if (!combat && handoff === "mutual-aid") await action(p, "mission-relay");
     await action(p, "mission-close");
     await walk(p, { x: 7.1, z: 5.4 }, 0.05);
@@ -156,8 +160,9 @@ export async function completeMail(
     await walk(p, { x: x - offset.x, z: z - offset.z }, 0.2);
     await waitForProgress(
       p,
-      (d) => !d.field.traversal || d.field.traversal.index > i,
+      traversalPassed,
       {
+        args: i,
         label: `cargo checkpoint ${i + 1}`,
         simulationBudget: 30,
         wallWatchdog: 600000,
@@ -175,8 +180,7 @@ export async function completeMail(
   assert.equal((await snapshot(p)).secured, true);
   console.log("Mail: receipt secured");
   await walk(p, { x: -12, z: 17 });
-  await p.keyboard.press("KeyE");
-  await mode(p, "result");
+  await interact(p, "result");
 }
 import { MISSIONS } from "../../games/dust-redemption/content.js";
 import { WATER_FLOW } from "../../games/dust-redemption/water-flow.js";
@@ -193,8 +197,7 @@ export async function clues(p, order) {
   for (const c of ordered) {
     if ((await snapshot(p)).clues.includes(c.id)) continue;
     await walk(p, { x: c.position[0], z: c.position[1] });
-    await p.keyboard.press("KeyE");
-    await mode(p, "clue");
+    await interact(p, "clue");
     console.log("Evidence", c.id);
     await action(p, "back-playing");
   }
@@ -211,8 +214,7 @@ async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
   let d = await snapshot(p);
   const task = d.field.tasks.find((t) => t.id === id);
   await go(p, position || task.position, approachRadius);
-  await p.keyboard.press("KeyE");
-  await mode(p, "field");
+  await interact(p, "field");
   assert.equal((await snapshot(p)).field.active, id);
   await captureWork(p, id);
 }
@@ -576,14 +578,15 @@ export async function completeNight(
       : point;
     await waitForProgress(
       p,
-      (d) => !d.field.traversal || d.field.traversal.index > i,
+      (d, { index }) => !d.field.traversal || d.field.traversal.index > index,
       {
+        args: { index: i, point },
         label: `escort ${route} leg ${i + 1}`,
         escort: true,
         simulationBudget:
           Math.hypot(point[0] - legStart[0], point[1] - legStart[1]) / 2.4 + 20,
         wallWatchdog: 600000,
-        progress: (d) =>
+        progress: (d, { point }) =>
           d.nightFlow.party.members.reduce(
             (n, m) =>
               n +
@@ -635,8 +638,7 @@ export async function completeNight(
   const arrived = (await snapshot(p)).nightFlow.party.members[1].position;
   await action(p, "field-close");
   await go(p, { x: arrived[0], z: arrived[1] - 0.6 }, 0.05);
-  await p.keyboard.press("KeyE");
-  await mode(p, "field");
+  await interact(p, "field");
   assert.equal((await snapshot(p)).field.active, "night-escort");
   await action(p, "field-step", "[data-step=group-safe]");
   if ((await snapshot(p)).mode === "playing") {
@@ -728,8 +730,9 @@ export async function completePact(p, siding = "negotiation-siding") {
     await go(p, { x: route[i][0] - offset.x, z: route[i][1] - offset.z }, 0.1);
     await waitForProgress(
       p,
-      (d) => !d.field.traversal || d.field.traversal.index > i,
+      traversalPassed,
       {
+        args: i,
         label: `cargo checkpoint ${i + 1}`,
         simulationBudget: 30,
         wallWatchdog: 600000,
