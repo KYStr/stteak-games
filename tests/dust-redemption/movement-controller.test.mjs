@@ -2165,7 +2165,7 @@ for (const [name, activate, unobstructed, reason] of [
   test(`overlay click frame handles ${name}`, () => {
     const selector = "#overlay button";
     const child = {};
-    let clicks = 0;
+    const activationCalls = [];
     let scrolled = false;
     const button = {
       getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 30 }),
@@ -2176,7 +2176,11 @@ for (const [name, activate, unobstructed, reason] of [
         scrolled = true;
       },
       contains: (hit) => hit === child,
-      click: () => clicks++,
+      focus(options) {
+        assert.equal(options.preventScroll, true);
+        activationCalls.push("focus");
+      },
+      click: () => activationCalls.push("click"),
       outerHTML: "<button>" + "x".repeat(600) + "</button>",
     };
     const frame = runInNewContext(`(${overlayClickFrame})`, {
@@ -2184,7 +2188,12 @@ for (const [name, activate, unobstructed, reason] of [
         querySelectorAll(value) {
           assert.equal(value, selector);
           return [
-            { ...button, matches: () => true, click: () => assert.fail("disabled control") },
+            {
+              ...button,
+              matches: () => true,
+              focus: () => assert.fail("focused disabled control"),
+              click: () => assert.fail("disabled control"),
+            },
             button,
           ];
         },
@@ -2199,7 +2208,7 @@ for (const [name, activate, unobstructed, reason] of [
     });
     const result = frame({ selector, activate });
     assert.equal(result.clicked, reason === "clicked");
-    assert.equal(clicks, Number(result.clicked));
+    assert.deepEqual(activationCalls, result.clicked ? ["focus", "click"] : []);
     assert.equal(result.reason, reason);
     assert.equal(result.unobstructed, unobstructed);
     assert.equal(result.width, 100);

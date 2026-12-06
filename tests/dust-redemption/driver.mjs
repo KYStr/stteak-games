@@ -413,6 +413,7 @@ export function overlayClickFrame({ selector, activate = true }) {
     state.unobstructed = hit === el || el.contains(hit);
     state.reason = state.unobstructed ? "ready" : "obstructed";
     if (activate && state.unobstructed) {
+      el.focus({ preventScroll: true });
       el.click();
       state.clicked = true;
       state.reason = "clicked";
