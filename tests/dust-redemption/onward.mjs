@@ -5,6 +5,7 @@ import {
 } from "../../games/dust-redemption/onward-content.js";
 import {
   action,
+  currentPage,
   interact,
   mode,
   snapshot,
@@ -13,6 +14,7 @@ import {
   releaseSteeringMouse,
 } from "./driver.mjs";
 async function closePanel(p) {
+  p = currentPage(p);
   const d = await snapshot(p);
   if (d.mode === "playing") return;
   for (const name of [
@@ -24,13 +26,13 @@ async function closePanel(p) {
     "night-close",
     "pact-close",
   ]) {
-    if (await p.locator(`#overlay [data-action="${name}"]:visible`).count()) {
+    if (await currentPage(p).locator(`#overlay [data-action="${name}"]:visible`).count()) {
       await action(p, name);
       return;
     }
   }
   throw Error(
-    `No close control in ${d.mode}: ${await p.locator("#overlay").innerText()}`,
+    `No close control in ${d.mode}: ${await currentPage(p).locator("#overlay").innerText()}`,
   );
 }
 export async function completeOnward(
@@ -83,7 +85,7 @@ export async function completeOnward(
       await action(p, "field-onward-act");
       await mode(p, "playing");
       if (onEscort) {
-        await onEscort(p);
+        await onEscort(currentPage(p));
         if (stopAfterProbe) return;
       }
       const destination = (await snapshot(p)).field.onward.target;
@@ -123,10 +125,10 @@ export async function completeOnward(
           if (!nearCorner) return false;
           cornerPaused = true;
           await releaseSteeringMouse(p);
-          await p.keyboard.press("Escape");
+          await currentPage(p).keyboard.press("Escape");
           await mode(p, "paused");
           const stopped = (await snapshot(p)).field.onward.members;
-          await p.waitForTimeout(250);
+          await currentPage(p).waitForTimeout(250);
           assert.deepEqual((await snapshot(p)).field.onward.members, stopped);
           await action(p, "resume");
           await mode(p, "playing");
@@ -134,7 +136,7 @@ export async function completeOnward(
           await action(p, "field-onward-wait");
           assert.equal((await snapshot(p)).field.onward.following, false);
           const waiting = (await snapshot(p)).field.onward.members;
-          await p.waitForTimeout(250);
+          await currentPage(p).waitForTimeout(250);
           assert.deepEqual((await snapshot(p)).field.onward.members, waiting);
           await action(p, "field-onward-act");
           await mode(p, "playing");
@@ -220,13 +222,14 @@ export async function completeOnward(
       process.env.DUST_EVIDENCE_DIR &&
       (index === 0 || index === f.steps.length - 1)
     ) {
-      const old = p.viewportSize();
+      const evidencePage = currentPage(p);
+      const old = evidencePage.viewportSize();
       for (const viewport of [
         { width: 1280, height: 720 },
         { width: 1920, height: 1080 },
       ]) {
-        await p.setViewportSize(viewport);
-        const panel = await p.locator("#overlay .panel").boundingBox();
+        await evidencePage.setViewportSize(viewport);
+        const panel = await evidencePage.locator("#overlay .panel").boundingBox();
         assert.ok(
           panel &&
             panel.x >= 0 &&
@@ -234,11 +237,11 @@ export async function completeOnward(
             panel.x + panel.width <= viewport.width + 1 &&
             panel.y + panel.height <= viewport.height + 1,
         );
-        await p.screenshot({
+        await evidencePage.screenshot({
           path: `${process.env.DUST_EVIDENCE_DIR}/onward-${d.mission}-${index}-${viewport.width}.png`,
         });
       }
-      await p.setViewportSize(old);
+      await evidencePage.setViewportSize(old);
     }
     if (s.kind === "give") {
       // Let the actual carried object settle inside the marked handoff zone.
@@ -266,7 +269,7 @@ export async function completeOnward(
     if (
       after.field.onward.index === index &&
       after.mode === "field" &&
-      /實體障礙/.test(await p.locator("#overlay").innerText())
+      /實體障礙/.test(await currentPage(p).locator("#overlay").innerText())
     ) {
       await action(p, "field-close");
       const target = after.field.onward.target;
@@ -278,7 +281,7 @@ export async function completeOnward(
     assert.equal(
       after.field.onward.index,
       index + 1,
-      `${s.id}: ${await p.locator("#overlay").innerText()}`,
+      `${s.id}: ${await currentPage(p).locator("#overlay").innerText()}`,
     );
     assert.deepEqual(
       after.field.onward.members.map((m) => m.id).sort(),

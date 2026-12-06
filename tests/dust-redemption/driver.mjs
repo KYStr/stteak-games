@@ -30,6 +30,9 @@ import {
   walkReplanDecision,
   initialPlanRedispatchDecision,
   boundedPromise,
+  isTargetClosedError,
+  gamePageCandidates,
+  interactReconnectDecision,
   overlayClickDecision,
   pageSupplyDue,
   controllerHeartbeatDue,
@@ -63,6 +66,8 @@ import {
   updatePollInterval,
 } from "./progress-clock.mjs";
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
 export const port = Number(process.env.DUST_PORT ?? 8102);
 assert.ok(
@@ -75,8 +80,23 @@ export const url =
     : `http://127.0.0.1:${port}/games/dust-redemption/`;
 const fullSnapshots = new WeakMap();
 const touchPads = new WeakMap();
+const pageReplacements = new WeakMap();
+const reconnectBrowsers = new WeakMap();
+
+export function currentPage(page) {
+  while (pageReplacements.has(page)) page = pageReplacements.get(page);
+  return page;
+}
+
+export async function disconnectReplacementBrowsers(page) {
+  for (let next = pageReplacements.get(page); next; next = pageReplacements.get(next)) {
+    const browser = reconnectBrowsers.get(next);
+    if (browser?.isConnected()) await browser.close();
+  }
+}
 
 export async function snapshot(p) {
+  p = currentPage(p);
   const state = await p.evaluate(() => dustDiagnostics());
   fullSnapshots.set(p, state);
   return state;
@@ -209,6 +229,7 @@ export function movementFieldsOf(d = dustDiagnostics()) {
   };
 }
 export async function movementSnapshot(p) {
+  p = currentPage(p);
   const state = await p.evaluate(movementFieldsOf);
   const full = fullSnapshots.get(p);
   if (full) {
@@ -270,12 +291,15 @@ export function interactionStateFrame(
   const prompt = document.querySelector("#context")?.textContent?.trim() ?? "";
   return {
     mode: d.mode,
+    mission: d.mission,
+    onward: d.field?.onward?.index,
     hp: d.player?.hp,
     simTime: d.challenge?.activeSeconds,
     pos: d.player && { x: d.player.x, z: d.player.z },
     focus,
     prompt,
-    matched: promptTitle === undefined || prompt.replace(/^E\s+/, "") === promptTitle,
+    matched: promptTitle === undefined ||
+      (promptTitle === null ? prompt.length > 0 : prompt.replace(/^E\s+/, "") === promptTitle),
     interactionId,
     supplies: {
       itemsUsed: d.stats?.itemsUsed,
@@ -298,6 +322,7 @@ export function supplyModeReadyFrame(startSim) {
 }
 
 async function pressSupply(p) {
+  p = currentPage(p);
   let before = await p.evaluate(interactionStateFrame, { blur: true });
   const initialMode = before.mode;
   const skipped = (pressOutcome) => ({ applied: false, state: before, initialMode, pressOutcome });
@@ -345,6 +370,7 @@ async function pressSupply(p) {
 }
 
 export async function useSupplyIfNeeded(p, guardZone = false, known, movingFirst = false) {
+  p = currentPage(p);
   const d = known ?? (await snapshot(p));
   const hp = d.player?.hp;
   const { medkit, item } = supplyTraceFields(d);
@@ -435,6 +461,7 @@ export function progressWaitFrame(config) {
 
 // Callbacks run in the page and receive captured values through args.
 export async function waitForProgress(page, predicate, options = {}) {
+  page = currentPage(page);
   const { args, progress, stallEligible, valid, ...clockOptions } = options;
   const { wallWatchdog } = new ProgressClock(clockOptions);
   const result = await page.waitForFunction(progressWaitFrame, {
@@ -620,6 +647,7 @@ async function pressSteeringMouse(p, point) {
 }
 
 export async function releaseSteeringMouse(p) {
+  p = currentPage(p);
   const held = steeringMouseHeld.get(p);
   if (!held) return;
   if (held.session) {
@@ -671,6 +699,7 @@ export async function click(p, selector, {
   anchor, retryKey, expectedMode, readyTimeout = 30000, attemptTimeout = 10000,
   evaluateTimeout = 10000,
 } = {}) {
+  p = currentPage(p);
   const failed = (reason) => failOverlay(selector, reason, expectedMode);
   let referenceHp;
   for (let attempt = 1; ; attempt++) {
@@ -753,6 +782,7 @@ export async function action(p, a, extra = "", options) {
   await click(p, `#overlay [data-action="${a}"]:not(:disabled)${extra}`, options);
 }
 export async function mode(p, expected) {
+  p = currentPage(p);
   const result = await p.waitForFunction(
     interactionWaitFrame,
     { expected: [expected], allowSupply: false },
@@ -821,7 +851,121 @@ export function interactionRetreatFrame(config) {
   return { reason, state };
 }
 
+const pageIsClosed = (page) => page.isClosed?.() === true;
+
+function normalizedInteractionState(state) {
+  return {
+    mode: state?.mode ?? null,
+    mission: state?.mission ?? null,
+    onward: state?.field?.onward?.index ?? state?.onward ?? null,
+    hp: state?.player?.hp ?? state?.hp ?? null,
+  };
+}
+
+async function cdpTargetSummary(endpoint) {
+  if (!endpoint) return null;
+  try {
+    const address = new URL(endpoint);
+    if (address.protocol === "ws:") address.protocol = "http:";
+    if (address.protocol === "wss:") address.protocol = "https:";
+    const response = await fetch(new URL("/json/list", address), {
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!response.ok) return null;
+    const targets = await response.json();
+    return targets.slice(0, 8).map(({ id, type, url }) => ({
+      id: String(id).slice(0, 80),
+      type: String(type).slice(0, 40),
+      url: String(url).slice(0, 240),
+    }));
+  } catch {
+    return null;
+  }
+}
+
+async function reacquireInteractionPage(page, before, modes, trace, evidence, read) {
+  const context = page.context?.();
+  const browser = context?.browser?.();
+  const descriptors = new Map();
+  const collect = (contexts) => {
+    for (const candidate of contexts.flatMap((context) => context.pages?.() ?? [])) {
+      const resolved = currentPage(candidate);
+      if (descriptors.has(resolved)) continue;
+      descriptors.set(resolved, { page: resolved, url: resolved.url?.(), closed: pageIsClosed(resolved) });
+    }
+    evidence.candidates = [...descriptors.values()].slice(0, 8).map(({ url, closed }) => ({
+      url: url?.slice(0, 240) ?? null, closed,
+    }));
+    return gamePageCandidates([...descriptors.values()], url);
+  };
+
+  let connected;
+  let candidates = collect(browser?.isConnected?.() === false
+    ? []
+    : [...new Set([...(context ? [context] : []), ...(browser?.contexts?.() ?? [])])]);
+  const endpoint = process.env.DUST_CDP_URL;
+  if (!candidates.length && endpoint) {
+    try {
+      const override = process.env.DUST_PLAYWRIGHT_MODULE;
+      const { chromium } = await import(override
+        ? pathToFileURL(resolve(override)).href
+        : new URL("../../games/dust-redemption/node_modules/playwright/index.mjs", import.meta.url).href);
+      for (let attempt = 1; attempt <= 2 && !candidates.length; attempt++) {
+        trace("reconnectAttempt", before, { source: "cdp", attempt });
+        try {
+          connected = await chromium.connectOverCDP(endpoint, { timeout: 2000 });
+          candidates = collect(connected.contexts());
+          if (!candidates.length) await boundedPromise(connected.close(), 1000);
+        } catch (error) {
+          evidence.cdpError = errorText(error);
+        }
+      }
+    } catch (error) {
+      evidence.cdpError = errorText(error);
+    }
+  }
+
+  const deadline = performance.now() + 4000;
+  for (const candidate of candidates) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    let after = null;
+    let state;
+    let full;
+    let decision = "unavailable";
+    try {
+      full = await boundedPromise(candidate.page.evaluate(() => dustDiagnostics()), Math.min(remaining, 1000));
+      if (full) {
+        after = normalizedInteractionState(full);
+        decision = interactReconnectDecision(before, after, modes);
+        if (decision === "retry") {
+          state = await boundedPromise(read(true, candidate.page), Math.min(1000, Math.max(0, deadline - performance.now())));
+          decision = state ? interactReconnectDecision(before, normalizedInteractionState(state), modes) : "unavailable";
+          if (state) after = normalizedInteractionState(state);
+        }
+      }
+    } catch (error) {
+      decision = "unavailable";
+      evidence.verificationError = errorText(error);
+    }
+    evidence.after = after;
+    trace("stateVerification", after, { decision, before, url: candidate.url.slice(0, 240) });
+    if ((decision !== "arrived" && decision !== "retry") || pageIsClosed(candidate.page)) continue;
+    const replacement = candidate.page;
+    if (replacement !== page) pageReplacements.set(page, replacement);
+    if (connected && replacement !== page) reconnectBrowsers.set(replacement, connected);
+    walkTraces.set(replacement, walkTraces.get(page));
+    fullSnapshots.set(replacement, full);
+    trace("reconnectResult", after, { decision });
+    return { page: replacement, state, decision, after };
+  }
+  if (connected?.isConnected()) await boundedPromise(connected.close(), 1000).catch(() => {});
+  evidence.reason = candidates.length ? "no-state-match" : "no-game-page";
+  trace("reconnectResult", evidence.after, { reason: evidence.reason });
+}
+
 export async function interact(p, expected, options = {}) {
+  p = currentPage(p);
   const modes = Array.isArray(expected) ? expected : [expected];
   const assertExpected = (actual) => {
     if (modes.length === 1) assert.equal(actual, modes[0]);
@@ -834,16 +978,50 @@ export async function interact(p, expected, options = {}) {
   const trace = (event, state, details = {}) => {
     traces.poll.append(traces.nextId, [{ ...state, event, ...details }]);
   };
-  const { target, resolveTarget, radius = 0.05, promptTitle, interactionId, expectInteraction } = options;
+  const { target, resolveTarget, radius = 0.05, interactionId, expectInteraction } = options;
+  let { promptTitle } = options;
   const approach = (point) => walk(p, point, {
     radius,
     expectInteraction: expectInteraction ?? {
-      id: interactionId, modes, promptTitles: promptTitle === undefined ? [] : [promptTitle],
+      id: interactionId, modes, promptTitles: promptTitle == null ? [] : [promptTitle],
       autoFire: false,
     },
   });
-  const read = (blur = false) =>
-    p.evaluate(interactionStateFrame, { promptTitle, interactionId, blur });
+  const read = (blur = false, page = p) =>
+    page.evaluate(interactionStateFrame, { promptTitle, interactionId, blur });
+  const requireOpenPage = () => {
+    if (pageIsClosed(p)) throw Error("Target page has been closed");
+  };
+  let lifecycle;
+  const recover = async (error, state, phase) => {
+    if (!isTargetClosedError(error)) throw error;
+    const before = normalizedInteractionState(state);
+    trace("pageClosed", before, { phase, error: errorText(error) });
+    if (!lifecycle) {
+      if (promptTitle === undefined) promptTitle = state?.prompt?.replace(/^E\s+/, "") || null;
+      lifecycle = { before, after: null, candidates: [], endpointPresent: Boolean(process.env.DUST_CDP_URL) };
+      trace("reconnectAttempt", before, { source: "existing" });
+      let result;
+      try {
+        result = await reacquireInteractionPage(p, before, modes, trace, lifecycle, read);
+      } catch (reconnectError) {
+        lifecycle.reason = "reconnect-error";
+        lifecycle.reconnectError = errorText(reconnectError);
+        trace("reconnectResult", lifecycle.after, { reason: lifecycle.reason });
+      }
+      if (result) {
+        p = result.page;
+        return result;
+      }
+    } else {
+      lifecycle.reason = "replacement-closed";
+      trace("reconnectResult", before, { reason: lifecycle.reason });
+    }
+    lifecycle.targets = await cdpTargetSummary(process.env.DUST_CDP_URL);
+    const failure = new Error(`Interaction page lifecycle failure: ${JSON.stringify(lifecycle)}`, { cause: error });
+    attachCampaignWalkTraces(p, failure);
+    throw failure;
+  };
 
   let retreatCount = 0;
   let allowSupply = true;
@@ -851,7 +1029,15 @@ export async function interact(p, expected, options = {}) {
   let coverAnchor;
   let verifiedCover = null;
   for (let attempt = 1; ; attempt++) {
-    let state = await read(true);
+    let state;
+    try {
+      requireOpenPage();
+      state = await read(true);
+    } catch (error) {
+      const result = await recover(error, fullSnapshots.get(p), "read");
+      if (result.decision === "arrived") return result.after.mode;
+      state = result.state;
+    }
     checkAlive(state);
     if (modes.includes(state.mode)) return state.mode;
     if (!anchor && resolveTarget && state.matched) anchor = await resolveTarget();
@@ -892,7 +1078,25 @@ export async function interact(p, expected, options = {}) {
     const promptAborted = waitingForPrompt && reason === "watchdog";
     if (!waitingForPrompt || reason === "matched") {
       referenceHp = state.hp;
-      await p.keyboard.press("KeyE");
+      try {
+        requireOpenPage();
+        await p.keyboard.press("KeyE");
+      } catch (error) {
+        const result = await recover(error, state, "press");
+        if (result.decision === "arrived") return result.after.mode;
+        state = result.state;
+        if (!state.matched) {
+          attempt--;
+          continue;
+        }
+        referenceHp = state.hp;
+        try {
+          requireOpenPage();
+          await p.keyboard.press("KeyE");
+        } catch (retryError) {
+          await recover(retryError, state, "retry-press");
+        }
+      }
       const waitForMode = () => waitForInteraction(p, {
         expected: modes, referenceHp, allowSupply, ...(verifiedCover && { watchdogState: true }),
       });
@@ -1728,6 +1932,7 @@ export function pageSteeringReplan(command) {
 const walkTraces = new WeakMap();
 
 export function attachCampaignWalkTraces(page, error) {
+  page = currentPage(page);
   const traces = walkTraces.get(page);
   if (traces?.poll.rows.length) error.campaignPollTrace = traces.poll.rows.slice();
   if (traces?.page.rows.length) error.campaignPageTrace = traces.page.rows.slice();
@@ -1875,6 +2080,7 @@ function campaignTraces(p) {
 }
 
 export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
+  p = currentPage(p);
   const { expectInteraction } = typeof radius === "object" ? radius : {};
   if (typeof radius === "object") ({ radius = 1.6 } = radius);
   const traces = campaignTraces(p);

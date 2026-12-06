@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { port, snapshot, url } from "./driver.mjs";
+import { currentPage, disconnectReplacementBrowsers, port, snapshot, url } from "./driver.mjs";
 
 const publicRoot = fileURLToPath(new URL("../../public/", import.meta.url));
 const runtime = new URL("../../public/games/dust-redemption/", import.meta.url);
@@ -125,14 +125,15 @@ export function runnerSession() {
       return page;
     },
     async captureFailure(evidence) {
-      if (!page || page.isClosed()) return;
-      await page
+      const current = page && currentPage(page);
+      if (!current || current.isClosed()) return;
+      await current
         .screenshot({ path: `${evidence}/failure.png`, timeout: 10000 })
         .catch(() => {});
       try {
         await writeFile(
           `${evidence}/failure-state.json`,
-          JSON.stringify(await snapshot(page), null, 2),
+          JSON.stringify(await snapshot(current), null, 2),
         );
       } catch {}
     },
@@ -143,6 +144,13 @@ export function runnerSession() {
         try {
           await context.close();
           result.ownedContextClosed = true;
+        } catch (error) {
+          result.errors.push(error.message);
+        }
+      }
+      if (page) {
+        try {
+          await disconnectReplacementBrowsers(page);
         } catch (error) {
           result.errors.push(error.message);
         }

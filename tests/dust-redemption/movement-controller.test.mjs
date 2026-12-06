@@ -7,6 +7,9 @@ import { runInNewContext } from "node:vm";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
+  currentPage,
+  snapshot,
+  url,
   interact,
   interactionMode,
   interactionStateFrame,
@@ -82,6 +85,9 @@ import {
   canIntervene,
   canRetryInteraction,
   interactionWaitDecision,
+  isTargetClosedError,
+  gamePageCandidates,
+  interactReconnectDecision,
   interactionRetreatDecision,
   coverRouteDecision,
   preferCoverRoute,
@@ -2827,6 +2833,124 @@ test("interaction retry accepts either switch panel and stops immediately on dea
     else assert.equal(await interaction, "parley");
     assert.equal(presses, expectedPresses);
   }
+});
+
+test("target-closed errors are distinct from timeouts and generic failures", () => {
+  for (const message of [
+    "keyboard.press: Target page, context or browser has been closed",
+    "Target page has been closed",
+    "Target context was closed",
+    "Target browser is closed",
+    "Protocol error (Input.dispatchKeyEvent): Target closed",
+  ]) assert.equal(isTargetClosedError(new Error(message)), true);
+  assert.equal(isTargetClosedError(null), false);
+  assert.equal(isTargetClosedError(new Error("Timeout 1000ms exceeded")), false);
+  assert.equal(isTargetClosedError(new Error("Unexpected closed connection")), false);
+});
+
+test("replacement candidates keep stable URL preference and exclude unrelated pages", () => {
+  const game = "http://localhost:8102/games/dust-redemption/";
+  const descriptor = (url, closed = false) => ({ url, closed });
+  const query = descriptor(game + "?run=1");
+  const otherQuery = descriptor(game + "?run=2");
+  const exact = descriptor(game);
+  const path = descriptor(game.slice(0, -1));
+  assert.deepEqual(gamePageCandidates([
+    query, descriptor("about:blank"), descriptor(game, true), otherQuery,
+    descriptor("chrome://newtab/"), descriptor(game + "archive"),
+    descriptor(game.replace("localhost", "127.0.0.1")), path, exact,
+  ], game), [exact, path, query, otherQuery]);
+});
+
+test("reconnect state accepts arrival or a live matching interaction within the HP budget", () => {
+  const before = { mode: "playing", mission: "dry-mail", onward: 1, hp: 64 };
+  const decide = (changes) => interactReconnectDecision(before, { ...before, ...changes }, ["field"]);
+  assert.equal(decide({ mode: "field" }), "arrived");
+  assert.equal(decide({ mode: "dead" }), "dead");
+  assert.equal(decide({ hp: 0 }), "dead");
+  assert.equal(decide({ hp: 50 }), "retry");
+  assert.equal(decide({ hp: 49 }), "mismatch");
+  assert.equal(decide({ hp: null }), "mismatch");
+  assert.equal(decide({ mode: "paused" }), "mismatch");
+  assert.equal(decide({ mission: "dawn-pact" }), "mismatch");
+  assert.equal(decide({ onward: 0 }), "mismatch");
+  assert.equal(interactReconnectDecision({ hp: 64 }, before, ["field"]), "retry");
+});
+
+test("interact replaces a closed page and keeps its campaign traces", async () => {
+  const before = { mode: "playing", mission: "dry-mail", onward: 1, hp: 64, matched: true };
+  let mode = "playing";
+  const keys = [];
+  const replacement = {
+    url: () => url,
+    async evaluate(frame) {
+      if (frame === interactionStateFrame) return { ...before, mode };
+      return { mode, mission: before.mission, field: { onward: { index: 1 } }, player: { hp: 64 } };
+    },
+    keyboard: {
+      async press(key) {
+        keys.push(key);
+        mode = "field";
+      },
+    },
+    async waitForFunction(frame) {
+      assert.equal(frame, interactionWaitFrame);
+      return { jsonValue: async () => mode, dispose: async () => {} };
+    },
+  };
+  const page = {
+    async evaluate(frame) {
+      assert.equal(frame, interactionStateFrame);
+      return before;
+    },
+    context: () => ({ pages: () => [replacement] }),
+    keyboard: {
+      async press(key) {
+        keys.push(key);
+        throw new Error("keyboard.press: Target page, context or browser has been closed");
+      },
+    },
+  };
+
+  assert.equal(await interact(page, "field"), "field");
+  assert.deepEqual(keys, ["KeyE", "KeyE"]);
+  assert.equal(currentPage(page), replacement);
+  assert.equal((await snapshot(page)).mode, "field");
+  assert.deepEqual(interactionTrace(page).map(({ event }) => event),
+    ["pageClosed", "reconnectAttempt", "stateVerification", "reconnectResult"]);
+  assert.deepEqual(interactionTrace(replacement), interactionTrace(page));
+});
+
+test("interact preserves lifecycle evidence when a replacement has the wrong onward index", async () => {
+  const before = { mode: "playing", mission: "dry-mail", onward: 1, hp: 64, matched: true };
+  const replacement = {
+    url: () => url,
+    async evaluate() {
+      return { mode: "playing", mission: "dry-mail", field: { onward: { index: 0 } }, player: { hp: 64 } };
+    },
+  };
+  let reads = 0;
+  const page = {
+    isClosed: () => reads > 0,
+    async evaluate() {
+      reads++;
+      return before;
+    },
+    context: () => ({ pages: () => [replacement] }),
+  };
+
+  await assert.rejects(interact(page, "field"), (error) => {
+    const prefix = "Interaction page lifecycle failure: ";
+    assert.ok(error.message.startsWith(prefix));
+    const evidence = JSON.parse(error.message.slice(prefix.length));
+    assert.equal(evidence.reason, "no-state-match");
+    assert.equal(evidence.before.onward, 1);
+    assert.equal(evidence.after.onward, 0);
+    assert.deepEqual(evidence.candidates, [{ url, closed: false }]);
+    assert.equal(error.campaignPollTrace.find((row) => row.event === "stateVerification").decision, "mismatch");
+    return true;
+  });
+  assert.equal(currentPage(page), page);
 });
 
 test("interaction prompts match the exact clue title", () => {

@@ -1,5 +1,36 @@
 import { tacticalSegmentClear } from "../../games/dust-redemption/enemy-tactics.js";
 
+export function isTargetClosedError(error) {
+  if (!error || error.name === "TimeoutError") return false;
+  return /\btarget (?:(?:page, context or browser|page|context|browser) (?:(?:has been|was|is) )?)?closed\b/i
+    .test(error.message ?? String(error));
+}
+
+export function gamePageCandidates(descriptors, gameUrl) {
+  const game = new URL(gameUrl);
+  const pathname = (url) => url.pathname.replace(/\/+$/, "");
+  return descriptors.flatMap((descriptor) => {
+    if (descriptor.closed) return [];
+    const candidate = URL.canParse(descriptor.url) ? new URL(descriptor.url) : null;
+    if (!candidate || !["http:", "https:"].includes(candidate.protocol) ||
+        candidate.origin !== game.origin || pathname(candidate) !== pathname(game)) return [];
+    const rank = candidate.href === game.href ? 0 : candidate.search ? 2 : 1;
+    return [{ descriptor, rank }];
+  }).sort((a, b) => a.rank - b.rank).map(({ descriptor }) => descriptor);
+}
+
+export function interactReconnectDecision(before, after, expected) {
+  if (expected.includes(after.mode)) return "arrived";
+  if (after.mode === "dead" || (after.hp != null && after.hp <= 0)) return "dead";
+  if (
+    (before.mode == null || before.mode === after.mode) &&
+    (before.mission == null || before.mission === after.mission) &&
+    (before.onward == null || before.onward === after.onward) &&
+    after.hp > 0 && Number.isFinite(before.hp) && before.hp - after.hp < 15
+  ) return "retry";
+  return "mismatch";
+}
+
 // Wall time is an infrastructure watchdog; game time decides route/stall budgets.
 export class ProgressClock {
   constructor({
