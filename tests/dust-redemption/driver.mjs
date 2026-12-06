@@ -38,6 +38,10 @@ import {
   pressureWatchdogSuppressed,
   stuckDecision,
   slideDirection,
+  recoverySteeringTarget,
+  backtrackPoint,
+  recoveryInflationHalfExtent,
+  recoveryVerificationDecision,
   pursuitSteering,
   shouldFallbackPageSteering,
   steeringDecision,
@@ -841,6 +845,7 @@ export function pageSteeringInstall({
   steeringSource,
   stuckSource,
   slideSource,
+  recoveryVerificationSource,
   tickMs,
   coverExposureSource,
   coverPauseSource,
@@ -880,6 +885,7 @@ export function pageSteeringInstall({
 
   const decide = eval(`(${steeringSource})`);
   const decideStuck = stuckSource && eval(`(${stuckSource})`);
+  const verifyRecovery = recoveryVerificationSource && eval(`(${recoveryVerificationSource})`);
   const tangent = slideSource && eval(`(${slideSource})`);
   const isExposed = eval(`(${coverExposureSource})`);
   const canHold = eval(`(${coverPauseSource})`);
@@ -993,7 +999,7 @@ export function pageSteeringInstall({
         damageReplans: sameWalk ? state.damageReplans : 0,
         paceCapped: false,
         ticks: 0,
-        pressuredTicks: 0,
+        pressuredTicks: sameWalk && state.recoveryVerification ? state.pressuredTicks : 0,
         lastGap: null,
         stuckAnchor: null,
         slide: reusePath ? state.slide : null,
@@ -1001,6 +1007,10 @@ export function pageSteeringInstall({
         stuckExhausted: Boolean(sameWalk && state.stuckExhausted),
         stuckRecoveries: sameWalk ? state.stuckRecoveries : 0,
         damageCoverDue: Boolean(sameWalk && state.damageCoverDue),
+        recoveryStage: sameWalk ? state.recoveryStage : 0,
+        recoveryDue: sameWalk ? state.recoveryDue : null,
+        recoveryVerification: sameWalk ? state.recoveryVerification : null,
+        recoveryDisplacement: sameWalk ? state.recoveryDisplacement : null,
       });
       if (installed || command.reinstall) restartTickTimer();
       reacquireCapture(sample.simTime);
@@ -1112,13 +1122,40 @@ export function pageSteeringInstall({
     return point;
   }
 
-  function finishSlide(player, simTime, gap) {
-    state.trace.push({
-      event: "slide", action: "end", simTime, hp: player.hp,
-      pos: { x: player.x, z: player.z }, gap,
-    });
-    state.stuckPoint = state.slide.pos;
+  function recordRecovery(kind, stage, displacement, decision, pos, simTime) {
+    const verified = decision === "verified";
+    const sample = { kind, stage, displacement, decision, verified, pos, simTime };
+    state.recoveryDisplacement = sample;
+    state.trace.push({ event: "recoveryDisplacement", ...sample });
+    state.recoveryDue = verified ? null : {
+      kind, stage, reason: decision, displacement, pos, simTime,
+    };
+    state.stuckPoint = verified ? null : pos;
+    state.stuckAnchor = null;
     state.slide = null;
+  }
+
+  function finishSlide(player, simTime, gap) {
+    const pos = { x: player.x, z: player.z };
+    const displacement = Math.hypot(pos.x - state.slide.pos.x, pos.z - state.slide.pos.z);
+    state.trace.push({
+      event: "slide", action: "end", simTime, hp: player.hp, pos, gap, displacement,
+    });
+    recordRecovery("slide", state.recoveryStage, displacement,
+      displacement > 0.3 ? "verified" : "no-displacement", pos, simTime);
+  }
+
+  function updateRecoveryVerification(player, simTime) {
+    if (!state.recoveryVerification || !verifyRecovery) return false;
+    const { kind, stage } = state.recoveryVerification;
+    const pos = { x: player.x, z: player.z };
+    const { decision, displacement } = verifyRecovery(state.recoveryVerification, {
+      simTime, pos, pressuredTicks: state.pressuredTicks,
+    });
+    if (decision === "pending") return false;
+    state.recoveryVerification = null;
+    recordRecovery(kind, stage, displacement, decision, pos, simTime);
+    return Boolean(state.recoveryDue);
   }
 
   function trackStuck(player, simTime, gap, pressure, segment) {
@@ -1136,7 +1173,7 @@ export function pageSteeringInstall({
       return;
     }
     state.stuckRecoveries++;
-    const direction = tangent(state.path, segment);
+    const direction = tangent?.(state.path, segment);
     state.slide = { pos, simTime, pressure, direction };
     state.trace.push({ event: "slide", action: "start", ...sample, direction });
     if (!direction) finishSlide(player, simTime, gap);
@@ -1288,7 +1325,7 @@ export function pageSteeringInstall({
               });
             }
             if (decideStuck && !state.slide && pressure > 0.5 &&
-                !state.stuckPoint && !state.damageCoverDue)
+                !state.stuckPoint && !state.damageCoverDue && !state.recoveryVerification)
               trackStuck(player, simTime, gap, pressure, nearest.segment);
             if (state.slide?.direction) {
               ({ x: dx, z: dz } = state.slide.direction);
@@ -1308,6 +1345,10 @@ export function pageSteeringInstall({
           }
         }
       } finally {
+        if (updateRecoveryVerification(player, simTime)) {
+          dispatch("pointermove");
+          pressure = 0;
+        }
         if (pressure <= 0.5) state.stuckAnchor = null;
         state.watchdogDue = watchdogDue?.(state.commandedAtSim, simTime, state.pressuredTicks) ?? false;
         state.trace.push({
@@ -1362,7 +1403,7 @@ export function pageSteeringMonitorReady(wait) {
   wait.started ??= performance.now();
   const state = window.__dustSteer;
   if (!state?.active) return true;
-  if (!state.arrivalLatch && (state.watchdogDue || state.stuckPoint || state.damageCoverDue)) return true;
+  if (!state.arrivalLatch && (state.watchdogDue || state.stuckPoint || state.damageCoverDue || state.recoveryDue)) return true;
   if (!state.arrivalLatch && performance.now() - wait.started >= wait.interval) return true;
   if (state.arrivalLatch && !wait.ackPending) return false;
   const d = typeof dustDiagnostics === "function" ? dustDiagnostics() : undefined;
@@ -1384,6 +1425,7 @@ export function pageSteeringStatus() {
     ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap, coverPause,
     damageReplans, referenceHp, watchdogDue, lastSim, lastTickWallMs, telegraphCoverDue,
     stuckPoint, stuckExhausted, stuckRecoveries, slide, damageCoverDue,
+    recoveryDue, recoveryStage, recoveryDisplacement, recoveryVerification,
   } = window.__dustSteer ?? { stopReason: "missing" };
   return {
     ticks, pressuredTicks, pointerId, stopReason, arrived,
@@ -1402,6 +1444,8 @@ export function pageSteeringStatus() {
     stuckDue: Boolean(stuckPoint),
     stuckPoint, stuckExhausted, stuckRecoveries,
     sliding: Boolean(slide),
+    recoveryDue, recoveryStage, recoveryDisplacement,
+    recoveryVerifying: Boolean(recoveryVerification),
     damageCoverDue: Boolean(damageCoverDue),
   };
 }
@@ -1442,6 +1486,22 @@ export function pageSteeringReplan(command) {
       state.coverPoints = command.coverPoints;
     }
     if (command.coverFallback) state.coverPoints = [];
+    if (command.recoveryStage !== undefined) {
+      const { player, challenge } = dustDiagnostics();
+      state.recoveryStage = command.recoveryStage;
+      state.recoveryDue = null;
+      state.recoveryVerification = {
+        kind: "replan", stage: command.recoveryStage,
+        startedSim: challenge.activeSeconds,
+        startPos: { x: player.x, z: player.z },
+        startPressuredTicks: state.pressuredTicks,
+      };
+      state.trace.push({
+        event: "recoveryVerification", action: "start", ...state.recoveryVerification,
+        simTime: challenge.activeSeconds, pos: state.recoveryVerification.startPos,
+        stuckPoint: command.stuckPoint,
+      });
+    }
   }
   state.stuckPoint = null;
   state.stuckExhausted = false;
@@ -1468,15 +1528,17 @@ function walkPlanningFrame(walkId) {
   };
 }
 
-function planWalk(d, target, radius, { coverOnly = false, coverPoints = [], inflateAround } = {}) {
+function planWalk(d, target, radius, {
+  coverOnly = false, coverPoints = [], inflateAround, inflateHalfExtent = 0.9, fromPoint,
+} = {}) {
   // The attached cart moves with input. Keep its real collider in the game;
   // omit that one moving body only from this driver's static route search.
-  const from = d.player;
+  const from = fromPoint ? { ...d.player, x: fromPoint.x, z: fromPoint.z } : d.player;
   const realColliders =
     d.field?.traversal?.type === "push"
       ? d.colliders.filter((b) => b.kind !== "pact-cart")
       : d.colliders;
-  const halfExtent = 0.9;
+  const halfExtent = inflateHalfExtent;
   const planningColliders = inflateAround ? [...realColliders, {
     kind: "stuck-recovery",
     min: { x: inflateAround.x - halfExtent, y: 0, z: inflateAround.z - halfExtent },
@@ -1659,7 +1721,7 @@ async function walkRoute(
       pos: state.player, target, ...details,
     }]);
   };
-  const planToAnchor = async (state, reason, coverPoints, approachEnd = target, inflateAround) => {
+  const planToAnchor = async (state, reason, coverPoints, approachEnd = target, recovery) => {
     const decision = planningDecision(state);
     if (decision !== "plan") {
       tracePlanning("walkPlanCancelled", state, reason, { decision });
@@ -1672,8 +1734,13 @@ async function walkRoute(
       tracePlanning("telegraphCover", state, reason, { action: "final-approach-suppressed" });
       return { state, outcome: "suppressed" };
     }
+    const planningOptions = recovery && {
+      inflateAround: recovery.stuckPoint,
+      inflateHalfExtent: recoveryInflationHalfExtent(recovery.stage),
+      fromPoint: recovery.backtrackPoint,
+    };
     try {
-      return { state, ...planWalk(state, target, radius, { inflateAround }) };
+      return { state, ...planWalk(state, target, radius, planningOptions) };
     } catch (error) {
       if (!(error instanceof NoReachableRouteError) || (!expectInteraction && !coverPoints)) throw error;
       // The page can reach the anchor while the synchronous route search runs.
@@ -1684,7 +1751,7 @@ async function walkRoute(
         return { state, outcome: "complete" };
       }
       try {
-        const plan = planWalk(state, target, 0, { coverOnly: true, coverPoints, inflateAround });
+        const plan = planWalk(state, target, 0, { coverOnly: true, coverPoints, ...planningOptions });
         tracePlanning("unreachableAnchorFallback", state, reason, {
           decision: fallback, waypoint: plan.coverRoute.waypoint,
         });
@@ -1744,21 +1811,25 @@ async function walkRoute(
     let end = route.at(-1);
     let budgetRoute = route;
     let escortDecision;
-    let recoveryRoute;
+    let recoveryRoute, recoveryCdp;
     const isCoverFallback = () => coverRoute.reason === "unreachable-anchor";
     const pageInteraction = () => !isCoverFallback() &&
       expectInteraction?.autoFire !== false ? expectInteraction : undefined;
     const pageRouteOptions = () => ({ expected: pageInteraction(), coverFallback: isCoverFallback() });
-    const sendPageReplan = (route, coverPoints) => p.evaluate(pageSteeringReplan,
-      coverPoints || expectInteraction || isCoverFallback()
-        ? { route, ...pageRouteOptions(), coverPoints } : route);
-    const replanOriginal = async (reason, inflateAround) => {
-      const planned = await planToAnchor(await readPlanningState(), reason, walkCoverPoints, end, inflateAround);
+    const sendPageReplan = (route, coverPoints, recovery) => p.evaluate(pageSteeringReplan,
+      coverPoints || expectInteraction || isCoverFallback() || recovery
+        ? { route, ...pageRouteOptions(), coverPoints, ...(recovery && {
+          recoveryStage: recovery.stage, stuckPoint: recovery.stuckPoint,
+        }) } : route);
+    const replanOriginal = async (reason, recovery) => {
+      const planned = await planToAnchor(await readPlanningState(), reason, walkCoverPoints, end, recovery);
       if (planned.outcome === "suppressed") return planned.outcome;
       d = planned.state;
       if (planned.outcome) return planned.outcome;
       ({ path, coverRoute } = planned);
-      route = [path[0], ...subdividePath(path)];
+      route = recovery?.backtrackPoint
+        ? [{ x: d.player.x, z: d.player.z }, recovery.backtrackPoint, ...subdividePath(path)]
+        : [path[0], ...subdividePath(path)];
       end = route.at(-1);
     };
     const steerFor = (state, simCycleWorst) =>
@@ -1917,7 +1988,25 @@ async function walkRoute(
         }
         return gap;
       };
-      if (route.length > 1 && d.mode === "playing" && moveBeforeSupply() &&
+      const cdpRecoveryTarget = (lookahead) => {
+        if (!recoveryCdp || !d.player) return null;
+        const pos = { x: d.player.x, z: d.player.z };
+        const displacement = Math.hypot(pos.x - recoveryCdp.startPos.x, pos.z - recoveryCdp.startPos.z);
+        if (displacement > 0.3) {
+          traces.page.append(walkId, [{
+            event: "recoveryDisplacement", kind: "cdp", stage: recoveryCdp.stage,
+            decision: "verified", verified: true, displacement, pos,
+            simTime: d.challenge.activeSeconds,
+          }]);
+          recoveryCdp = null;
+          return null;
+        }
+        const point = recoverySteeringTarget(route, pos)
+          ?? recoverySteeringTarget([lookahead], pos);
+        if (!point) recoveryCdp = null;
+        return point;
+      };
+      if (!recoveryCdp && route.length > 1 && d.mode === "playing" && moveBeforeSupply() &&
           !trailingFollowers(d, route[1])) {
         const { lookahead, pressure } = steerFor(d, 5);
         await steer(lookahead, pressure, false);
@@ -1925,6 +2014,7 @@ async function walkRoute(
       while (route.length > 1) {
         let reading = await poll();
         d = reading.state;
+        let recoveryTarget = cdpRecoveryTarget(reading.steering?.lookahead);
         if (expectInteraction && planningDecision(d) !== "plan") return "complete";
         if (completedEscortWaypoint(d, target)) {
           assertPlaying(
@@ -1941,6 +2031,7 @@ async function walkRoute(
           await p.mouse.down();
           reading = await poll();
           d = reading.state;
+          recoveryTarget = cdpRecoveryTarget(reading.steering?.lookahead);
           if (expectInteraction && planningDecision(d) !== "plan") return "complete";
           if (completedEscortWaypoint(d, target)) {
             assertPlaying(
@@ -2022,7 +2113,9 @@ async function walkRoute(
           retry = true;
           break;
         }
-        const gap = await steer(lookahead, pressure * (decision?.paceScale ?? 1));
+        const gap = recoveryTarget
+          ? await steer(recoveryTarget, 1)
+          : await steer(lookahead, pressure * (decision?.paceScale ?? 1));
         if (moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
         await p.waitForTimeout(Math.max(50, Math.min(120, (gap / 5) * 700)));
       }
@@ -2033,6 +2126,7 @@ async function walkRoute(
       const monitorTimeoutMs = 1500;
       let commandedAtSim, lastInterventionSim, recordedPressure;
       let firstMonitor = true, pageDamageSeen = 0;
+      let recoveryBacktrack;
       let ack, captureInput, capturePending, captureFailure;
       let signalCaptureFailure;
       const captureFailed = new Promise((resolve) => { signalCaptureFailure = resolve; });
@@ -2055,6 +2149,7 @@ async function walkRoute(
           steeringSource: steeringDecision.toString(),
           stuckSource: stuckDecision.toString(),
           slideSource: slideDirection.toString(),
+          recoveryVerificationSource: recoveryVerificationDecision.toString(),
           coverExposureSource: coverExposure.toString(),
           coverPauseSource: canHoldCoverPause.toString(),
           telegraphsClearSource: enemyTelegraphsClear.toString(),
@@ -2232,30 +2327,51 @@ async function walkRoute(
           await Promise.race([boundedPromise(ready, monitorTimeoutMs), captureFailed]);
           return {};
         }
-        if (!status?.stopReason && (status?.stuckDue || status?.damageCoverDue)) {
-          if (status.stuckExhausted) {
+        if (!status?.stopReason && (status?.recoveryDue || status?.stuckDue || status?.damageCoverDue)) {
+          const due = status.recoveryDue;
+          if (status.stuckExhausted && !due) {
             const full = await snapshot(p);
             throw Error(
               `Native movement stalled after replanning: ${JSON.stringify({ player: full.player, target, colliders: full.colliders })}`,
             );
           }
-          const reason = status.damageCoverDue ? "damage" : "stuck";
+          const stage = due?.kind === "replan" ? due.stage + 1 : 0;
+          const stuckPoint = due?.pos ?? status.stuckPoint;
+          if (stage >= 2) {
+            recoveryCdp = { stage: 2, startPos: stuckPoint, simTime: due.simTime };
+            await stopPage("fallback");
+            traces.page.append(walkId, [{
+              event: "recoveryDisplacement", kind: "cdp", stage: 2,
+              decision: "fallback", verified: false, displacement: due.displacement,
+              pos: stuckPoint, simTime: due.simTime, reason: due.reason,
+            }]);
+            return { result: "fallback" };
+          }
+          const recovery = due || status.stuckDue ? { stage, stuckPoint } : undefined;
+          if (recovery?.stage === 0) recoveryBacktrack = backtrackPoint(route, stuckPoint);
+          if (stage === 1) {
+            recovery.backtrackPoint = recoveryBacktrack ?? backtrackPoint(route, stuckPoint);
+          }
+          const reason = recovery ? "stuck" : "damage";
           if (status.damageReplans > pageDamageSeen) {
             replans += status.damageReplans - pageDamageSeen;
             pageDamageSeen = status.damageReplans;
             referenceHp = status.damageReferenceHp;
           }
-          if (await replanOriginal(reason, status.stuckPoint)) return { result: "complete" };
+          if (await replanOriginal(reason, recovery)) return { result: "complete" };
           recoveryRoute = undefined;
           walkCoverPoints = coverWaypoints(route, d.enemies, d.colliders);
-          await sendPageReplan(route, walkCoverPoints);
+          await sendPageReplan(route, walkCoverPoints, recovery);
           const evidence = {
             simTime: d.challenge.activeSeconds, hp: d.player.hp,
             pos: { x: d.player.x, z: d.player.z },
           };
-          if (status.stuckDue) traces.page.append(walkId, [{
+          if (recovery) traces.page.append(walkId, [{
             event: "stuckReplan", ...evidence,
-            stuckPoint: status.stuckPoint, recovery: status.stuckRecoveries,
+            stuckPoint, recovery: status.stuckRecoveries, stage,
+            displacement: due?.displacement ?? 0,
+            ...(stage === 1 && { backtrackPoint: recovery.backtrackPoint }),
+            inflationHalfExtent: recoveryInflationHalfExtent(stage),
           }]);
           if (status.damageCoverDue) traces.page.append(walkId, [{
             event: "coverReplan", reason, ...evidence,
@@ -2285,7 +2401,7 @@ async function walkRoute(
           }
         }
         if (!reading) {
-          if (status?.watchdogDue && !status.stopReason && !status.coverPaused &&
+          if (status?.watchdogDue && !status.stopReason && !status.coverPaused && !status.recoveryVerifying &&
               !["wait", "backtrack", "circle"].includes(escortDecision?.escortAction))
             return { result: await fallbackForPressure(status.simTime ?? d.challenge.activeSeconds, status) };
           return {};
@@ -2476,7 +2592,7 @@ async function walkRoute(
           continue;
         }
         if (
-          !suspended && !status.coverPaused &&
+          !suspended && !status.coverPaused && !status.recoveryVerifying &&
           previous?.escortAction !== "wait" && previous?.escortAction !== "backtrack" &&
           previous?.escortAction !== "circle" &&
           (status.watchdogDue ||
@@ -2492,7 +2608,7 @@ async function walkRoute(
         const stalled = progress.observe(
           Math.max(nearest.remainingDistance, distToArrival),
           d.challenge.activeSeconds,
-          { suspended: suspended || intervened || status.sliding },
+          { suspended: suspended || intervened || status.sliding || status.recoveryVerifying },
         );
         const displacement = Math.hypot(
           d.player.x - steeringFrom.x,
@@ -2500,7 +2616,7 @@ async function walkRoute(
         );
         if (!suspended) monitorCycles++;
         if (
-          !suspended && !status.sliding && ack && !capturePending &&
+          !suspended && !status.sliding && !status.recoveryVerifying && ack && !capturePending &&
           shouldFallbackPageSteering({
             monitorCycles,
             displacement,

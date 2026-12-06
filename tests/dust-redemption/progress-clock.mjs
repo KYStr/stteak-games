@@ -658,6 +658,63 @@ export function slideDirection(path, segment) {
   return length > 0 ? { x: dx / length, z: dz / length } : null;
 }
 
+function finitePoint(point) {
+  return Number.isFinite(point?.x) && Number.isFinite(point?.z);
+}
+
+export function recoverySteeringTarget(path, pos, minDistance = 1) {
+  if (!Array.isArray(path) || !finitePoint(pos) ||
+      !Number.isFinite(minDistance) || minDistance < 0) return null;
+  const distance = (point) => finitePoint(point)
+    ? Math.hypot(point.x - pos.x, point.z - pos.z) : 0;
+  for (const point of path) {
+    const gap = distance(point);
+    if (Number.isFinite(gap) && gap > 0 && gap >= minDistance) return point;
+  }
+  const last = path.at(-1);
+  const gap = distance(last);
+  return Number.isFinite(gap) && gap > 0 ? last : null;
+}
+
+export function backtrackPoint(path, pos, distance = 2) {
+  if (!Array.isArray(path) || !path.length || !path.every(finitePoint) ||
+      !finitePoint(pos) || !Number.isFinite(distance) || distance < 0) return null;
+  let remaining = Math.max(0, nearestPathPoint(path, pos).along - distance);
+  if (!Number.isFinite(remaining)) return null;
+  for (let i = 1; i < path.length && remaining > 0; i++) {
+    const a = path[i - 1], b = path[i];
+    const length = Math.hypot(b.x - a.x, b.z - a.z);
+    if (remaining <= length) {
+      const fraction = remaining / length;
+      return { x: a.x + (b.x - a.x) * fraction, z: a.z + (b.z - a.z) * fraction };
+    }
+    remaining -= length;
+  }
+  return { x: path[0].x, z: path[0].z };
+}
+
+export function recoveryInflationHalfExtent(stage) {
+  return stage === 1 ? 1.4 : stage === 2 ? 1.9 : 0.9;
+}
+
+export function recoveryVerificationDecision(start, current) {
+  const pending = { decision: "pending", displacement: 0, elapsed: 0, pressured: false };
+  if (![start?.startedSim, current?.simTime, start?.startPressuredTicks,
+    current?.pressuredTicks, start?.startPos?.x, start?.startPos?.z,
+    current?.pos?.x, current?.pos?.z].every(Number.isFinite)) return pending;
+  const elapsed = current.simTime - start.startedSim;
+  const displacement = Math.hypot(current.pos.x - start.startPos.x, current.pos.z - start.startPos.z);
+  if (!Number.isFinite(elapsed) || elapsed < 0 || !Number.isFinite(displacement) ||
+      start.startPressuredTicks < 0 || current.pressuredTicks < start.startPressuredTicks)
+    return pending;
+  const pressured = current.pressuredTicks > start.startPressuredTicks;
+  let decision = "pending";
+  if (displacement > 0.3) decision = "verified";
+  else if (elapsed >= 1 && !pressured) decision = "pressure-missing";
+  else if (elapsed >= 2) decision = "no-displacement";
+  return { decision, displacement, elapsed, pressured };
+}
+
 export function pressureWatchdogDue(commandedAtSim, simTime, pressuredTicks) {
   return Number.isFinite(commandedAtSim) && Number.isFinite(simTime) &&
     pressuredTicks === 0 && simTime - commandedAtSim >= 1.5;

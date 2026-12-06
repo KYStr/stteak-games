@@ -53,6 +53,10 @@ import {
   pressureWatchdogSuppressed,
   stuckDecision,
   slideDirection,
+  recoverySteeringTarget,
+  backtrackPoint,
+  recoveryInflationHalfExtent,
+  recoveryVerificationDecision,
   EscortWait,
   escortFollowers,
   escortPace,
@@ -130,6 +134,51 @@ test("wall slide follows the selected path segment tangent", () => {
   assert.deepEqual(slideDirection(route, 1), { x: 0, z: -1 });
   assert.equal(slideDirection(route, 2), null);
   assert.equal(slideDirection(route, 3), null);
+});
+
+test("recovery steering skips nearby waypoints and never returns a zero vector", () => {
+  const pos = { x: 0, z: 0 };
+  const near = { x: 0.75, z: 0 };
+  const far = { x: 0, z: 1 };
+  assert.equal(recoverySteeringTarget([pos, near, far], pos), far);
+  assert.equal(recoverySteeringTarget([pos, near], pos), near);
+  assert.equal(recoverySteeringTarget([near, pos], pos), null);
+  assert.equal(recoverySteeringTarget([pos, pos], pos, 0), null);
+  assert.equal(recoverySteeringTarget([], pos), null);
+});
+
+test("recovery backtracks from the nearest projection and clamps at the route start", () => {
+  const start = { x: 0, z: 0 };
+  const route = [start, { x: 3, z: 0 }, { x: 3, z: 4 }];
+  assert.deepEqual(backtrackPoint(route, { x: 4, z: 1 }), { x: 2, z: 0 });
+  assert.deepEqual(backtrackPoint(route, { x: 1, z: 0.5 }), start);
+  assert.deepEqual(backtrackPoint([start, start], start), start);
+  assert.equal(backtrackPoint([], start), null);
+  assert.equal(backtrackPoint(route, { x: NaN, z: 0 }), null);
+  assert.equal(backtrackPoint(route, start, -1), null);
+});
+
+test("recovery inflation grows across stages and defaults to stage zero", () => {
+  assert.deepEqual([0, 1, 2, -1, 3, NaN].map(recoveryInflationHalfExtent),
+    [0.9, 1.4, 1.9, 0.9, 0.9, 0.9]);
+});
+
+test("recovery verification distinguishes motion, absent pressure, and a pressured stall", () => {
+  const start = { startedSim: 10, startPos: { x: 0, z: 0 }, startPressuredTicks: 4 };
+  const verify = (simTime, x, pressuredTicks) =>
+    recoveryVerificationDecision(start, { simTime, pos: { x, z: 0 }, pressuredTicks });
+  assert.deepEqual(verify(10.5, 0.4, 5),
+    { decision: "verified", displacement: 0.4, elapsed: 0.5, pressured: true });
+  assert.deepEqual(verify(11, 0, 4),
+    { decision: "pressure-missing", displacement: 0, elapsed: 1, pressured: false });
+  assert.deepEqual(verify(12, 0.3, 5),
+    { decision: "no-displacement", displacement: 0.3, elapsed: 2, pressured: true });
+  assert.deepEqual(verify(11.99, 0, 5),
+    { decision: "pending", displacement: 0, elapsed: 11.99 - 10, pressured: true });
+  const invalid = { decision: "pending", displacement: 0, elapsed: 0, pressured: false };
+  assert.deepEqual(verify(12, Infinity, 5), invalid);
+  assert.deepEqual(verify(NaN, 0, 5), invalid);
+  assert.deepEqual(recoveryVerificationDecision(null, null), invalid);
 });
 
 test("escort pace tapers from full pressure at 3m to zero at 6m", () => {
@@ -1489,6 +1538,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
       }
     },
     Date: { now: () => wallMs },
+    performance: { now: () => wallMs },
     clearInterval: () => {},
     setInterval(callback, ms) {
       if (ms === 100) {
@@ -1756,6 +1806,57 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(afterHeartbeat.tickAgeMs, 0);
   assert.equal(evaluate(pageSteeringStop, "released").trace
     .filter((row) => row.event === "controllerHeartbeatRestart").length, 1);
+
+  globals.window = { dispatchEvent: (event) => keys.push(event) };
+  listeners.clear();
+  state.challenge.activeSeconds = 20;
+  const recoveryWalk = {
+    ...config, walkId: 27,
+    stuckSource: stuckDecision.toString(),
+    slideSource: slideDirection.toString(),
+    recoveryVerificationSource: recoveryVerificationDecision.toString(),
+  };
+  evaluate(pageSteeringInstall, recoveryWalk);
+  listeners.get("pointerdown")({ isTrusted: true, pointerId: 10, pointerType: "pen" });
+  state.challenge.activeSeconds = 22;
+  tick();
+  assert.equal(evaluate(pageSteeringStatus).sliding, true);
+  state.challenge.activeSeconds = 25;
+  tick();
+  const slideStatus = evaluate(pageSteeringStatus);
+  assert.equal(slideStatus.recoveryDue.kind, "slide");
+  assert.equal(evaluate(pageSteeringMonitorReady, { interval: Infinity }), true);
+  assert.equal(slideStatus.recoveryDisplacement.displacement, 0);
+  assert.equal(slideStatus.recoveryDisplacement.verified, false);
+
+  evaluate(pageSteeringReplan, { route: recoveryWalk.route, recoveryStage: 0 });
+  assert.equal(evaluate(pageSteeringStatus).recoveryDue, null);
+  state.challenge.activeSeconds = 26;
+  tick();
+  evaluate(pageSteeringInstall, { ...recoveryWalk, reinstall: true });
+  assert.equal(evaluate(pageSteeringStatus).recoveryVerifying, true);
+  state.challenge.activeSeconds = 27;
+  tick();
+  const stalled = evaluate(pageSteeringStatus);
+  assert.equal(stalled.recoveryDue.kind, "replan");
+  assert.equal(stalled.recoveryDue.stage, 0);
+  assert.equal(stalled.recoveryDue.reason, "no-displacement");
+  assert.equal(stalled.recoveryDisplacement.decision, "no-displacement");
+  assert.equal(events.at(-1).clientX, 60);
+  assert.equal(events.at(-1).clientY, 45);
+
+  evaluate(pageSteeringReplan, { route: recoveryWalk.route, recoveryStage: 1 });
+  state.player.x = 0.4;
+  state.challenge.activeSeconds = 27.5;
+  tick();
+  const recovered = evaluate(pageSteeringStatus);
+  assert.equal(recovered.recoveryStage, 1);
+  assert.equal(recovered.recoveryDue, null);
+  assert.equal(recovered.recoveryDisplacement.verified, true);
+  assert.equal(recovered.recoveryVerifying, false);
+  const recoveryRows = evaluate(pageSteeringStop, "released").trace;
+  assert.equal(recoveryRows.filter(({ event }) => event === "recoveryVerification").length, 2);
+  assert.equal(recoveryRows.filter(({ event }) => event === "recoveryDisplacement").length, 3);
 });
 
 test("a 20 HP drop triggers a cover pause", () => {
@@ -1985,24 +2086,43 @@ test("a pending telegraph replan yields to parley reached after the monitor samp
 });
 
 test("the monitor plans an exit when the player is inside the inflated stuck box", async () => {
-  let player = { x: 0, z: 0, hp: 100 };
-  let replannedRoute;
+  let player = { x: -4, z: 0, hp: 100 };
+  let originalRoute, replannedRoute, backtrackRoute;
   const stuckPoint = { x: 0, z: 0 };
+  const expectedBacktrack = { x: -2, z: 0 };
   const page = {
     locator: () => ({
       evaluate: async () => true,
       boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
     }),
     evaluate: async (read, payload) => {
-      if (read === pageSteeringInstall) return { active: true, captured: true };
+      if (read === pageSteeringInstall) {
+        originalRoute = payload.route;
+        return { active: true, captured: true };
+      }
       if (read === pageSteeringStatus) {
-        if (replannedRoute)
-          return { arrived: true, arrivalLatch: { simTime: 6, hp: 100, gap: 0 } };
+        if (backtrackRoute)
+          return { arrived: true, arrivalLatch: { simTime: 8, hp: 100, gap: 0 } };
+        if (replannedRoute) return {
+          stuckDue: true, stuckPoint,
+          recoveryDue: {
+            kind: "replan", stage: 0, reason: "no-displacement",
+            displacement: 0, pos: stuckPoint, simTime: 7,
+          },
+        };
+        player = { ...player, ...stuckPoint };
         return { ticks: 100, pressuredTicks: 99, stuckDue: true, stuckPoint, stuckRecoveries: 1 };
       }
       if (read === pageSteeringReplan) {
-        replannedRoute = payload.route;
-        player = { ...player, ...replannedRoute.at(-1) };
+        if (!replannedRoute) {
+          assert.equal(payload.recoveryStage, 0);
+          replannedRoute = payload.route;
+        } else {
+          assert.equal(payload.recoveryStage, 1);
+          assert.deepEqual(payload.stuckPoint, stuckPoint);
+          backtrackRoute = payload.route;
+          player = { ...player, ...backtrackRoute.at(-1) };
+        }
         return;
       }
       if (read === pageSteeringStop) return { trace: [] };
@@ -2018,9 +2138,21 @@ test("the monitor plans an exit when the player is inside the inflated stuck box
   assert.deepEqual(replannedRoute[0], stuckPoint);
   assert.deepEqual(replannedRoute.at(-1), { x: 6, z: 0 });
   assert.ok(replannedRoute.some(({ z }) => Math.abs(z) > 0.9));
+  assert.deepEqual(backtrackPoint(originalRoute, stuckPoint), expectedBacktrack);
+  const stageZeroBacktrack = backtrackPoint(replannedRoute, stuckPoint);
+  assert.deepEqual(stageZeroBacktrack, stuckPoint);
+  assert.notDeepEqual(backtrackRoute[1], stageZeroBacktrack);
+  assert.deepEqual(backtrackRoute.slice(0, 2), [stuckPoint, expectedBacktrack]);
+  assert.deepEqual(backtrackRoute.at(-1), { x: 6, z: 0 });
+  assert.ok(backtrackRoute.some(({ z }) => Math.abs(z) > 1.4));
   const traces = {};
   attachCampaignWalkTraces(page, traces);
   assert.deepEqual(traces.campaignPageTrace.find((row) => row.event === "stuckReplan")?.stuckPoint, stuckPoint);
+  const recovery = traces.campaignPageTrace.filter(({ event }) => event === "stuckReplan");
+  assert.deepEqual(recovery.map(({ stage, inflationHalfExtent }) => [stage, inflationHalfExtent]),
+    [[0, 0.9], [1, 1.4]]);
+  assert.deepEqual(recovery[1].backtrackPoint, expectedBacktrack);
+  assert.equal(recovery[1].displacement, 0);
 });
 
 test("the walk monitor replans on exposed damage while steering stays armed", async () => {
