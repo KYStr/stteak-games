@@ -8,7 +8,7 @@ import {
 } from "./resource-snapshot.mjs";
 import { completeMail, completeNight } from "./campaign.mjs";
 import assert from "node:assert/strict";
-import { writeFile, readFile } from "node:fs/promises";
+import { writeFile, readFile, mkdir } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { snapshot, action, mode, url, walk, click } from "./driver.mjs";
 const stats = (values) => {
@@ -76,8 +76,31 @@ export async function renderedRebuilds(
   }
   return cycle;
 }
-export async function performanceGate(page, evidence, pass) {
-  const cold = await coldPerformanceGate(page, evidence, pass);
+export async function performanceGate(page, evidence, pass, report) {
+  const cold = [],
+    failures = [];
+  if (report) report.performance = { cold };
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const directory = `${evidence}/cold-${attempt}`;
+    await mkdir(directory);
+    try {
+      await coldPerformanceGate(page, directory, pass, (row) => {
+        cold.push(row);
+      });
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  await writeFile(
+    `${evidence}/cold-windows.json`,
+    JSON.stringify(cold, null, 2),
+  );
+  if (failures.length)
+    throw new AggregateError(
+      failures,
+      failures.map((error) => error.message).join("\n"),
+    );
+  assert.ok(cold.every((row) => row.growth < 0.1));
   const client = await page.context().newCDPSession(page);
   await page.bringToFront();
   if ((await snapshot(page)).mode === "paused") await action(page, "resume");

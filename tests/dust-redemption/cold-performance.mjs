@@ -61,34 +61,43 @@ async function heapSnapshot(client, path) {
     await new Promise((resolve) => stream.end(resolve));
   }
 }
-export async function coldPerformanceGate(parent, evidence, pass) {
-  const context = await parent
-    .context()
-    .browser()
-    .newContext({ viewport: { width: 1280, height: 720 } });
-  const page = await context.newPage(),
-    errors = [];
-  page.on("pageerror", (e) => errors.push(e.message));
-  page.on("console", (m) => {
-    if (m.type() === "error") errors.push(m.text());
-  });
-  page.on("requestfailed", (r) =>
-    errors.push(`${r.url()} ${r.failure()?.errorText}`),
-  );
-  await page.addInitScript(installListenerAudit);
-  await page.addInitScript(installFrameObserver);
-  const client = await context.newCDPSession(page);
+export async function coldPerformanceGate(
+  parent,
+  evidence,
+  pass,
+  record = () => {},
+) {
+  const errors = [];
   const row = {
     status: "running",
     scope: "fresh context/profile; first mission; no scene warmup",
     errors,
   };
+  record(row);
   const persist = () =>
     writeFile(
       `${evidence}/cold-performance.json`,
       JSON.stringify(row, null, 2),
     );
+  let context, client, tracing;
   try {
+    context = await parent
+      .context()
+      .browser()
+      .newContext({
+        viewport: { width: 1280, height: 720 },
+      });
+    const page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+    page.on("requestfailed", (r) =>
+      errors.push(`${r.url()} ${r.failure()?.errorText}`),
+    );
+    await page.addInitScript(installListenerAudit);
+    await page.addInitScript(installFrameObserver);
+    client = await context.newCDPSession(page);
     await start(page);
     await page.waitForFunction(
       () =>
@@ -96,19 +105,33 @@ export async function coldPerformanceGate(parent, evidence, pass) {
         document.fonts.status === "loaded",
     );
     await page.waitForTimeout(5000);
-    if (process.env.DUST_COLD_SNAPSHOTS === "1") {
-      await page.keyboard.press("Escape");
-      await mode(page, "paused");
-      await heapSnapshot(client, `${evidence}/cold-before.heapsnapshot`);
-      await action(page, "resume");
-      await mode(page, "playing");
-    }
-    row.before = await resourceSnapshot(page, client);
+    const snapshots = process.env.DUST_COLD_SNAPSHOTS === "1";
+    row.before = await resourceSnapshot(page, client, async () => {
+      if (snapshots)
+        await heapSnapshot(client, `${evidence}/cold-before.heapsnapshot`);
+    });
+    await client.send("HeapProfiler.startSampling", {
+      samplingInterval: 32768,
+      includeObjectsCollectedByMajorGC: true,
+      includeObjectsCollectedByMinorGC: true,
+    });
+    row.gc = { minor: 0, major: 0 };
+    client.on("Tracing.dataCollected", ({ value }) => {
+      for (const { name } of value) {
+        if (/MinorGC|V8.GCScavenger$/.test(name)) row.gc.minor++;
+        if (/MajorGC|V8.GCCompactor$/.test(name)) row.gc.major++;
+      }
+    });
+    await client.send("Tracing.start", {
+      categories: "v8,disabled-by-default-v8.gc",
+      transferMode: "ReportEvents",
+    });
+    tracing = true;
     await page.evaluate(() => {
       __frameObserver.enabled = true;
     });
-    const started = Date.now();
     await persist();
+    const started = Date.now();
     for (let i = 0; i < 6; i++) {
       const key = i % 2 ? "KeyA" : "KeyD";
       await page.keyboard.down(key);
@@ -132,8 +155,23 @@ export async function coldPerformanceGate(parent, evidence, pass) {
     await page.evaluate(() => {
       __frameObserver.enabled = false;
     });
-    row.after = await resourceSnapshot(page, client);
-    row.growth = (row.after.heap - row.before.heap) / row.before.heap;
+    const { profile } = await client.send("HeapProfiler.stopSampling");
+    const complete = new Promise((resolve) =>
+      client.once("Tracing.tracingComplete", resolve),
+    );
+    await client.send("Tracing.end");
+    tracing = false;
+    row.after = await resourceSnapshot(page, client, async (endpoint) => {
+      row.after = endpoint;
+      row.growth = (endpoint.heap - row.before.heap) / row.before.heap;
+      if (snapshots || row.growth >= 0.1)
+        await heapSnapshot(client, `${evidence}/cold-after.heapsnapshot`);
+    });
+    await complete;
+    await writeFile(
+      `${evidence}/cold-allocation.heapprofile`,
+      JSON.stringify(profile),
+    );
     row.observer = await observerControl(page, client);
     row.frameIntervals = await page.evaluate(() => {
       const o = __frameObserver,
@@ -158,11 +196,6 @@ export async function coldPerformanceGate(parent, evidence, pass) {
       }
     }
     await persist();
-    if (process.env.DUST_COLD_SNAPSHOTS === "1" || row.growth >= 0.1) {
-      await page.keyboard.press("Escape");
-      await mode(page, "paused");
-      await heapSnapshot(client, `${evidence}/cold-after.heapsnapshot`);
-    }
     assert.ok(row.durationMs >= 180000);
     assert.equal(row.restarts, 1);
     assert.deepEqual(errors, []);
@@ -179,7 +212,7 @@ export async function coldPerformanceGate(parent, evidence, pass) {
     );
     row.status = "passed";
     pass(
-      `cold fresh-profile 180s movement/restart: ${(row.growth * 100).toFixed(2)}% post-GC growth`,
+      `cold fresh-profile 180s movement/restart: ${row.before.heap} → ${row.after.heap} bytes (${(row.growth * 100).toFixed(2)}% post-GC growth)`,
     );
     return row;
   } catch (e) {
@@ -187,8 +220,18 @@ export async function coldPerformanceGate(parent, evidence, pass) {
     row.failure = e.stack;
     throw e;
   } finally {
-    await persist();
-    await client.detach();
-    await context.close();
+    try {
+      await persist();
+    } finally {
+      try {
+        if (tracing) await client.send("Tracing.end");
+      } finally {
+        try {
+          await client?.detach();
+        } finally {
+          await context?.close();
+        }
+      }
+    }
   }
 }

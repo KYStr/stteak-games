@@ -3,20 +3,11 @@ import { installListenerAudit } from "./listener-audit.mjs";
 import { runPhase } from "./phases.mjs";
 import { writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
-import { mkdir, writeFile, readdir, readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { writeFile, readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { chromium } from "/workspace/stteak8/tools/node_modules/playwright-core/index.mjs";
-import {
-  url,
-  port,
-  start,
-  walk,
-  snapshot,
-  action,
-  mode,
-  click,
-} from "./driver.mjs";
+import { reserveEvidence, runnerSession } from "./runner-session.mjs";
+import { url, start, walk, snapshot, action, mode, click } from "./driver.mjs";
 import {
   completeMail,
   campaignFunctions,
@@ -29,11 +20,16 @@ import { alternateRoutes } from "./alternatives.mjs";
 import { MISSIONS } from "../../games/dust-redemption/content.js";
 import { endingFor } from "../../games/dust-redemption/rules.js";
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const evidence =
+const requestedEvidence =
   process.env.DUST_EVIDENCE_DIR || "/tmp/dust-redemption-acceptance";
-await mkdir(evidence, { recursive: true });
+const evidence = await reserveEvidence(requestedEvidence, "acceptance.json");
+const session = runnerSession();
+let cleaning,
+  heartbeat,
+  stopping = false;
 const report = {
   status: "running",
+  browserMode: session.mode,
   phase: process.env.DUST_PHASE || "all",
   started: new Date().toISOString(),
   checks: [],
@@ -50,26 +46,14 @@ const pass = (name) => {
   console.log(`PASS ${name}`);
   persist();
 };
-let server,
-  browser,
-  cleaning,
-  heartbeat,
-  stopping = false;
 async function cleanup() {
   if (cleaning) return cleaning;
   cleaning = (async () => {
     clearInterval(heartbeat);
-    await browser?.close();
-    report.cleanup = {
-      browserClosed: !browser?.isConnected(),
-      ownedServer: Boolean(server),
-      serverExited: !server || server.exitCode !== null,
-    };
-    if (server && server.exitCode === null) {
-      const exit = new Promise((r) => server.once("exit", r));
-      server.kill();
-      await exit;
-      report.cleanup.serverExited = true;
+    report.cleanup = await session.close();
+    if (report.cleanup.errors.length) {
+      if (report.status !== "interrupted") report.status = "failed";
+      process.exitCode = 1;
     }
   })();
   return cleaning;
@@ -142,49 +126,7 @@ try {
   }
   await equalAssets();
   pass("complete source/runtime and original-asset equality");
-  try {
-    await fetch(url, { signal: AbortSignal.timeout(2000) });
-  } catch {
-    server = spawn(
-      "python3",
-      [
-        "-m",
-        "http.server",
-        String(port),
-        "--bind",
-        "127.0.0.1",
-        "--directory",
-        `${root}/public`,
-      ],
-      { stdio: "ignore" },
-    );
-    for (let n = 0; n < 40; n++) {
-      await new Promise((r) => setTimeout(r, 100));
-      try {
-        if ((await fetch(url, { signal: AbortSignal.timeout(2000) })).ok) break;
-      } catch {}
-    }
-  }
-  assert.equal(
-    await (
-      await fetch(new URL("game.js", url), {
-        signal: AbortSignal.timeout(3000),
-      })
-    ).text(),
-    await readFile(
-      new URL("../../public/games/dust-redemption/game.js", import.meta.url),
-      "utf8",
-    ),
-    `port ${port} must serve this working tree`,
-  );
-  browser = await chromium.launch({
-    executablePath: "/usr/bin/google-chrome",
-    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-  });
-  const page = await browser.newPage({
-    viewport: { width: 1280, height: 720 },
-  });
-  page.setDefaultTimeout(120000);
+  const page = await session.open({ verifyStandalone: true });
   let readingHeartbeat = false;
   heartbeat = setInterval(async () => {
     if (readingHeartbeat || report.status !== "running") return;
@@ -283,7 +225,14 @@ try {
     };
   });
   if (report.phase !== "all") {
-    await runPhase(report.phase, page, evidence, pass, report);
+    await runPhase(
+      report.phase,
+      page,
+      evidence,
+      pass,
+      report,
+      requestedEvidence,
+    );
   } else {
     await regressions(page, pass);
     await page.goto(url);
@@ -563,7 +512,7 @@ try {
     await action(page, "hub");
     await action(page, "recover");
     await mode(page, "playing");
-    report.performance = await performanceGate(page, evidence, pass);
+    report.performance = await performanceGate(page, evidence, pass, report);
     // Exercise damaged and old data in the same browser after the completed campaign was verified.
     await page.evaluate(() =>
       localStorage.setItem("stteak:dust-redemption:profile:v2", "{broken"),
@@ -631,7 +580,7 @@ try {
   assert.deepEqual(report.errors, []);
   assert.deepEqual(report.failedRequests, []);
   pass("zero browser errors or failed asset requests");
-  report.status = "passed";
+  report.status = report.checkpoint ? "continuation-passed" : "passed";
   persist();
   console.log(JSON.stringify(report.performance, null, 2));
 } catch (error) {
@@ -640,19 +589,7 @@ try {
   persist();
   console.error(error);
   process.exitCode = 1;
-  try {
-    const failedPage = browser?.contexts()[0]?.pages()[0];
-    if (failedPage) {
-      await failedPage.screenshot({
-        path: `${evidence}/failure.png`,
-        timeout: 10000,
-      });
-      await writeFile(
-        `${evidence}/failure-state.json`,
-        JSON.stringify(await snapshot(failedPage), null, 2),
-      );
-    }
-  } catch {}
+  if (!stopping) await session.captureFailure(evidence);
 } finally {
   await cleanup();
   await writeFile(

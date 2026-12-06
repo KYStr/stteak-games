@@ -57,3 +57,19 @@ export class ProgressClock {
     this.lastSim = sim;
   }
 }
+
+export function stickPressure(gap, pushing = false) {
+  return Math.min(pushing ? 0.4 : 1, gap / 1.6);
+}
+
+export class WaypointProgress {
+  observe(gap, sim, { suspended = false } = {}) {
+    if (this.bestGap === undefined || this.bestGap - gap >= 0.015) {
+      this.bestGap = gap;
+      this.lastImprovementSim = sim;
+    }
+    if (suspended || this.suspended) this.lastImprovementSim = sim;
+    this.suspended = suspended;
+    return !suspended && sim - this.lastImprovementSim >= 2;
+  }
+}

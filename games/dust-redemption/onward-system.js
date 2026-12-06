@@ -315,10 +315,10 @@ export class OnwardSystem {
                 `<button data-action="field-onward-act" data-value="${i}">${esc(v)}</button>`,
             )
             .join("")
-        : `<button data-action="field-onward-act">${s.kind === "escort" ? (this.following ? "逐人點名，確認抵達" : "同一隊跟隨／續走") : s.kind === "take" ? "拿起同一實物" : s.kind === "give" ? "放下同一實物，取得具名回條" : s.kind === "hold" ? "在此停等，保留原身分" : "轉近檢視並讀取原始刻記"}</button>`;
+        : `<button data-action="field-onward-act">${s.kind === "escort" ? (this.following ? "逐人點名，確認抵達" : "同一隊跟隨／續走") : s.kind === "take" ? `拿起 ${esc(s.cargo)}` : s.kind === "give" ? `交付 ${esc(s.cargo)}，取得回條` : s.kind === "hold" ? "請三人在此等候" : "轉近檢視並讀取原始刻記"}</button>`;
     const read =
       s?.kind === "read"
-        ? `${this.id === "last-signal" && this.currentSite?.userData.relayTag ? `<p class="meta">眼前為實體中繼 ${esc(this.currentSite.userData.relayTag)}；依本方案的行走順序核對針腳。</p>` : ""}<blockquote>${esc(onwardFact(this.id, this.state, s))}</blockquote>`
+        ? `${this.id === "last-signal" && this.currentSite?.userData.relayTag ? `<p class="meta">眼前為實體中繼 ${esc(this.currentSite.userData.relayTag)}；依本方案的行走順序核對針腳。</p>` : ""}<blockquote>${esc(this.id === "last-signal" ? onwardFact(this.id, this.state, s) : s.fact)}</blockquote>`
         : "";
     this.field.callbacks.panel(
       `<div class="field-work"><p class="eyebrow">ONWARD · 必要續程 ${progress}</p><h2>${esc(this.flow.title)}</h2><div class="field-toolbar"><button data-action="field-view" data-delta="-1">視角 ↶</button><button data-action="field-view" data-delta="1">視角 ↷</button></div><p>第一階段已完成。下列工作仍是本次委託的一部分；雙手搬運時無法射擊。金色光圈標示下一個實際接收點。</p>${message ? `<p class="field-message" role="status">${esc(message)}</p>` : ""}<div class="field-options">${controls}</div><h3>${esc(s?.title || "所有續程已完成")}</h3>${read}<p>${this.near() ? "已在實體目標旁" : "返回現場，沿光圈走到目標旁才能操作。"}${this.following ? " 保持全員六公尺內；E 開啟點名或停等。" : ""}</p><div class="actions">${this.state.choice ? operations : ""}${this.following ? '<button data-action="field-onward-wait">全員在掩體停等</button>' : ""}<button data-action="field-close">返回現場</button></div><details><summary>已取得的現場紀錄</summary>${this.state.events.map((e) => `<p>✓ ${esc(this.flow.steps[e.sequence].title)}${e.returnedChecksum ? " · 實體回傳 " + esc(e.returnedChecksum) : ""}${e.kind === "give" ? " · " + esc(e.cargo) + " 具名回條" : ""}</p>`).join("")}</details>${this.id === "last-signal" && this.state.choice ? '<button data-action="field-onward-reset">改動接線／電源：作廢全部下游回覆，重新校驗</button>' : ""}</div>`,

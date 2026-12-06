@@ -1,4 +1,8 @@
-import { ProgressClock } from "./progress-clock.mjs";
+import {
+  ProgressClock,
+  WaypointProgress,
+  stickPressure,
+} from "./progress-clock.mjs";
 import assert from "node:assert/strict";
 import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
 export const port = Number(process.env.DUST_PORT ?? 8102);
@@ -6,7 +10,10 @@ assert.ok(
   Number.isInteger(port) && port >= 1 && port <= 65535,
   "DUST_PORT must be an integer 1–65535",
 );
-export const url = `http://127.0.0.1:${port}/games/dust-redemption/`;
+export const url =
+  process.env.DUST_CDP_URL && process.env.DUST_BASE_URL
+    ? `${process.env.DUST_BASE_URL.replace(/\/+$/, "")}/`
+    : `http://127.0.0.1:${port}/games/dust-redemption/`;
 export const snapshot = (p) => p.evaluate(() => dustDiagnostics());
 export function completedEscortWaypoint(d, target) {
   const traversal = d.field?.traversal;
@@ -159,6 +166,8 @@ function reachedSheet(d, target) {
     d.nightFlow.party.members.every((m) => m.state === "safe")
   );
 }
+export class NoReachableRouteError extends Error {}
+
 export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
   let d = await snapshot(p);
   if (completedEscortWaypoint(d, target)) {
@@ -178,7 +187,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       : d.colliders;
   const candidates = [
     target,
-    ...Array.from({ length: 24 }, (_, i) => ({
+    ...Array.from({ length: radius === 0 ? 0 : 24 }, (_, i) => ({
       x: target.x + Math.cos((i * Math.PI) / 12) * radius,
       z: target.z + Math.sin((i * Math.PI) / 12) * radius,
     })),
@@ -204,7 +213,11 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     }
     if (path) break;
   }
-  assert.ok(path, `No reachable route to ${JSON.stringify(target)}`);
+  if (!path) {
+    throw new NoReachableRouteError(
+      `No reachable route to ${JSON.stringify(target)}`,
+    );
+  }
   if (
     await p.locator("body").evaluate((el) => el.classList.contains("touch"))
   ) {
@@ -214,12 +227,11 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       r = pad.width * 0.38;
     await p.mouse.move(cx, cy);
     await p.mouse.down();
+    let retry = false;
     try {
       let previous = path[0];
-      for (const waypoint of path.slice(1)) {
-        let lastMoveX = d.player.x,
-          lastMoveZ = d.player.z,
-          lastMoveSim = d.challenge.activeSeconds;
+      waypoints: for (const waypoint of path.slice(1)) {
+        const progress = new WaypointProgress();
 
         const clock = new ProgressClock({
           label: "analog movement",
@@ -227,7 +239,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             Math.hypot(waypoint.x - d.player.x, waypoint.z - d.player.z) / 2.4 +
             30,
         });
-        for (let tries = 0; ; tries++) {
+        for (;;) {
           d = await snapshot(p);
           if (completedEscortWaypoint(d, target)) {
             assert.equal(
@@ -239,41 +251,36 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           }
           if (reachedSheet(d, target)) return;
           assert.equal(d.mode, "playing");
-          if (onSample && (await onSample(d))) {
+          const resumed = onSample && (await onSample(d));
+          if (resumed) {
             await p.mouse.move(cx, cy);
             await p.mouse.down();
             d = await snapshot(p);
           }
           if (needsSupply(d)) await p.keyboard.press("KeyF");
-          if (trailingFollowers(d, waypoint)) {
-            clock.observe(d);
-            lastMoveSim = d.challenge.activeSeconds;
-            lastMoveX = d.player.x;
-            lastMoveZ = d.player.z;
+          const dx = waypoint.x - d.player.x,
+            dz = waypoint.z - d.player.z,
+            gap = Math.hypot(dx, dz);
+          const waiting = trailingFollowers(d, waypoint);
+          if (!waiting && gap < 0.06) break;
+          clock.observe(d);
+          const stalled = progress.observe(gap, d.challenge.activeSeconds, {
+            suspended: waiting || resumed,
+          });
+          if (waiting) {
             await p.mouse.move(cx, cy);
             await p.waitForTimeout(180);
             continue;
           }
-          const dx = waypoint.x - d.player.x,
-            dz = waypoint.z - d.player.z,
-            gap = Math.hypot(dx, dz);
-          if (gap < 0.06) break;
-          clock.observe(d);
-          if (
-            Math.hypot(d.player.x - lastMoveX, d.player.z - lastMoveZ) > 0.025
-          ) {
-            lastMoveX = d.player.x;
-            lastMoveZ = d.player.z;
-            lastMoveSim = d.challenge.activeSeconds;
-          } else if (d.challenge.activeSeconds - lastMoveSim > 2) {
+          if (stalled) {
             assert.ok(
               replans < 2,
               `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, waypoint, target, colliders: d.colliders })}`,
             );
             // Release and re-acquire the real stick, briefly retrace the last
             // certified segment, then plan again from current collision bounds.
-            await p.mouse.up();
             await p.mouse.move(cx, cy);
+            await p.mouse.up();
             await p.mouse.down();
             const rx = previous.x - d.player.x,
               rz = previous.z - d.player.z,
@@ -292,13 +299,13 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
               );
               await p.waitForTimeout(500);
             }
-            await p.mouse.up();
-            return walk(p, target, radius, replans + 1, onSample);
+            retry = true;
+            break waypoints;
           }
           const a = Math.PI / 4 + (d.camera * Math.PI) / 2;
-          const pressure = Math.min(
-            d.field.traversal?.type === "push" ? 0.4 : 1,
-            Math.max(0.12, gap / 1.6),
+          const pressure = stickPressure(
+            gap,
+            d.field.traversal?.type === "push",
           );
           await p.mouse.move(
             cx + ((dx * Math.cos(a) - dz * Math.sin(a)) / gap) * r * pressure,
@@ -315,6 +322,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       await p.mouse.move(cx, cy);
       await p.mouse.up();
     }
+    if (retry) return walk(p, target, radius, replans + 1, onSample);
     const settled = await snapshot(p),
       end = path.at(-1);
     if (

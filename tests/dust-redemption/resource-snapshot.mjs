@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { snapshot, action, mode } from "./driver.mjs";
-export async function resourceSnapshot(page, client) {
+export async function resourceSnapshot(page, client, atEndpoint) {
   const initial = await snapshot(page);
   const resumed = initial.mode === "playing";
   if (resumed) {
@@ -27,6 +27,7 @@ export async function resourceSnapshot(page, client) {
     raf,
     state,
   };
+  if (atEndpoint) await atEndpoint(result);
   if (resumed) {
     await action(page, "resume");
     await mode(page, "playing");

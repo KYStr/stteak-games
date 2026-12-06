@@ -13,7 +13,14 @@ import {
   activePerformanceGate,
 } from "./performance.mjs";
 import { regressions } from "./regressions.mjs";
-export async function runPhase(phase, page, evidence, pass, report) {
+export async function runPhase(
+  phase,
+  page,
+  evidence,
+  pass,
+  report,
+  requestedEvidence = evidence,
+) {
   assert.ok(
     [
       "cold",
@@ -93,7 +100,7 @@ export async function runPhase(phase, page, evidence, pass, report) {
     );
     return;
   }
-  const source = process.env.DUST_CHECKPOINT_DIR || evidence;
+  const source = process.env.DUST_CHECKPOINT_DIR || requestedEvidence;
   for (const m of MISSIONS)
     if (source !== evidence)
       await copyFile(
@@ -127,7 +134,7 @@ export async function runPhase(phase, page, evidence, pass, report) {
     await action(page, "brief", "[data-id=dry-mail]");
     await action(page, "deploy");
     await mode(page, "playing");
-    report.performance = await performanceGate(page, evidence, pass);
+    report.performance = await performanceGate(page, evidence, pass, report);
   }
   if (phase === "workloads") {
     await action(page, "brief", "[data-id=dry-mail]");

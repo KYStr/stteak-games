@@ -1,6 +1,14 @@
 // Original second-phase assignments. Finite objects, ordered physical receipts.
 export const ONWARD_VERSION = 5;
-const read = (id, at, title, fact) => ({ id, kind: "read", at, title, fact });
+// Keep recorded facts stable when updating the wording shown at a site.
+const read = (id, at, title, fact, recordedFact = fact) => ({
+  id,
+  kind: "read",
+  at,
+  title,
+  fact,
+  recordedFact,
+});
 const set = (id, at, title, values, answer) => ({
   id,
   kind: "set",
@@ -65,6 +73,7 @@ export const ONWARD = {
         "porter-meet",
         "worker",
         "向原搬運工出示兩份回條",
+        "請搬運工核對 R-01、R-02 的簽收回條，再陪他走完兩個中轉站。",
         "同一搬運工，兩份回條，不新增角色",
       ),
       escort("porter-stop-one", "north", "護送原搬運工到北側中轉站"),
@@ -274,12 +283,14 @@ export const ONWARD = {
         "alternate-load-test",
         "ne",
         "走到對岸試重板，驗證橋件沒有移位",
+        "試重板位於對岸；羅絲、塔文與米洛正在北側掩體等你。",
         "角色親自抵達對岸；三人仍在北側停等",
       ),
       read(
         "party-recall",
         "north",
         "回到同三人身旁，核對停等者並續行",
+        "確認羅絲、塔文與米洛都在身旁，再一起前往南側集合點。",
         "同一個米洛與另外兩人都在場",
       ),
       escort("rendezvous-two", "south", "同三人到第二集合點，再逐人點名"),
@@ -313,6 +324,7 @@ export const ONWARD = {
         "depot-a-rack",
         "se",
         "赴甲庫實體出庫牌核對領用紀錄",
+        "甲庫出庫牌記錄了守軍領用數；請與車上餘量一併核對。",
         "原守軍領用仍由同一車扣除，不另增彈藥",
       ),
       take("depot-a-auth", "nw", "D-A-14", "回甲庫拿起匹配封號的授權書"),
@@ -327,6 +339,7 @@ export const ONWARD = {
         "depot-b-rack",
         "sw",
         "赴乙庫實體出庫牌核對封存紀錄",
+        "已領用、車上餘量與封存數，合計應為二十四發。",
         "發出＋車上＋封存＝二十四發，不能另造一批",
       ),
       take("depot-b-auth", "ne", "D-B-10", "回乙庫拿起匹配封號的授權書"),
@@ -380,7 +393,7 @@ export function onwardFact(id, state, step) {
     if (step.id === "relay-3-read")
       return ONWARD[id].steps.find((s) => s.id === "relay-1-read").fact;
   }
-  return step.fact;
+  return step.recordedFact ?? step.fact;
 }
 export function onwardAnswer(id, state, step) {
   const f = ONWARD[id],

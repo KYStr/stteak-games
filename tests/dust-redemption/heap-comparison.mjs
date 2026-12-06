@@ -3,19 +3,21 @@ import { readFile, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 const [beforePath, afterPath, output] = process.argv.slice(2);
 assert.ok(beforePath && afterPath && output);
-const categories = {
-  World: /^(World)$/,
-  controllers:
-    /^(MissionSystem|WaterSystem|SignalSystem|LedgerSystem|NightSystem|PactSystem)$/,
+const constructors = {
+  World: /^World$/,
+  sceneGroups: /^(Scene|Group|Object3D)$/,
+  MissionSystem: /^MissionSystem$/,
+  WaterSystem: /^WaterSystem$/,
+  SignalSystem: /^SignalSystem$/,
+  LedgerSystem: /^LedgerSystem$/,
+  NightSystem: /^NightSystem$/,
+  PactSystem: /^PactSystem$/,
   FieldSystem: /^FieldSystem$/,
   OnwardSystem: /^OnwardSystem$/,
-  actors: /^(AnimationMixer|AnimationAction|Skeleton|SkinnedMesh|Bone)$/,
-  meshes:
-    /^(Mesh|InstancedMesh|Group|Object3D|BufferGeometry|BufferAttribute)$/,
+  actors: /^(AnimationMixer|AnimationAction|Skeleton|Bone)$/,
+  meshes: /^(Mesh|InstancedMesh|SkinnedMesh|BufferGeometry|BufferAttribute)$/,
   materials: /Material$/,
   textures: /Texture$/,
-  detachedPanels:
-    /Detached.*(HTML|Element)|^HTML(Div|Button|Canvas|Span)Element$/,
   ArrayBuffers: /ArrayBuffer|JSArrayBufferData/,
 };
 function readGraph(raw) {
@@ -28,7 +30,7 @@ function readGraph(raw) {
   const types = raw.snapshot.meta.node_types[ni.type],
     edgeTypes = raw.snapshot.meta.edge_types[ei.type];
   const rows = [],
-    ids = new Set(),
+    byId = new Map(),
     summary = {};
   let edge = 0;
   for (let offset = 0; offset < raw.nodes.length; offset += ns) {
@@ -43,14 +45,14 @@ function readGraph(raw) {
       detachedness: raw.nodes[offset + ni.detachedness],
     };
     rows.push(row);
-    ids.add(row.id);
+    byId.set(row.id, row);
     edge += row.edges * es;
     const key = `${row.type}:${row.name}`,
       aggregate = (summary[key] ??= { count: 0, bytes: 0 });
     aggregate.count++;
     aggregate.bytes += row.bytes;
   }
-  return { raw, rows, ids, summary, ns, es, ei, edgeTypes };
+  return { raw, rows, byId, summary, ns, es, ei, edgeTypes };
 }
 const before = readGraph(JSON.parse(await readFile(beforePath, "utf8"))),
   after = readGraph(JSON.parse(await readFile(afterPath, "utf8")));
@@ -95,56 +97,121 @@ function pathTo(index) {
   }
   return result.reverse();
 }
-const report = {
-  before: beforePath,
-  after: afterPath,
-  categories: {},
-  largestDeltas: [],
-};
-for (const [name, pattern] of Object.entries({
-  ...categories,
-  compiledCode: /^CODE_CATEGORY$/,
-})) {
-  const match = (row) =>
-    name === "compiledCode"
-      ? row.type === "code"
-      : ["object", "native"].includes(row.type) &&
-        pattern.test(row.name) &&
-        (name !== "detachedPanels" ||
-          row.detachedness === 2 ||
-          row.name.startsWith("Detached"));
-  const a = before.rows.filter(match),
-    b = after.rows.filter(match);
-  report.categories[name] = {
-    before: { count: a.length, bytes: a.reduce((n, r) => n + r.bytes, 0) },
-    after: { count: b.length, bytes: b.reduce((n, r) => n + r.bytes, 0) },
-    newOwners: b
-      .filter((r) => !before.ids.has(r.id))
-      .slice(0, 3)
-      .map((r) => ({
-        id: r.id,
-        name: r.name,
-        bytes: r.bytes,
-        retainingPath: pathTo(r.offset / after.ns),
-      })),
-  };
-  report.categories[name].countDelta = b.length - a.length;
-  report.categories[name].byteDelta =
-    report.categories[name].after.bytes - report.categories[name].before.bytes;
+function actorRecord(graph, row) {
+  if (row.type !== "object" || row.name !== "Object") return false;
+  let mixer = false,
+    visual = false,
+    object = false;
+  for (
+    let edge = row.edge;
+    edge < row.edge + row.edges * graph.es;
+    edge += graph.es
+  ) {
+    if (graph.edgeTypes[graph.raw.edges[edge + graph.ei.type]] !== "property")
+      continue;
+    const name =
+      graph.raw.strings[graph.raw.edges[edge + graph.ei.name_or_index]];
+    const target =
+      graph.rows[graph.raw.edges[edge + graph.ei.to_node] / graph.ns];
+    if (name === "mixer" && target.name === "AnimationMixer") mixer = true;
+    if (name === "visual") visual = true;
+    if (name === "object") object = true;
+  }
+  return mixer && visual && object;
 }
-for (const key of new Set([
-  ...Object.keys(before.summary),
-  ...Object.keys(after.summary),
-])) {
-  const a = before.summary[key] || { count: 0, bytes: 0 },
-    b = after.summary[key] || { count: 0, bytes: 0 };
-  report.largestDeltas.push({
+
+function matches(name, graph, row) {
+  if (name === "compiledCode") return row.type === "code";
+  if (name === "detachedDOM")
+    return (
+      (row.type === "native" || row.type === "object") &&
+      (row.detachedness === 2 || row.name.startsWith("Detached ")) &&
+      /^(Detached )?(<|HTML|SVG|Text|Comment|Document|Node|ShadowRoot)/.test(
+        row.name,
+      )
+    );
+  return (
+    (["object", "native"].includes(row.type) &&
+      constructors[name].test(row.name)) ||
+    (name === "actors" && actorRecord(graph, row))
+  );
+}
+
+function owners(rows) {
+  return rows
+    .map((row) => ({
+      row,
+      byteDelta: row.bytes - (before.byId.get(row.id)?.bytes ?? 0),
+    }))
+    .sort((a, b) => b.byteDelta - a.byteDelta || b.row.bytes - a.row.bytes)
+    .slice(0, 3)
+    .map(({ row, byteDelta }) => {
+      const retainingPath = pathTo(row.offset / after.ns);
+      return {
+        id: row.id,
+        name: row.name,
+        bytes: row.bytes,
+        byteDelta,
+        newNode: !before.byId.has(row.id),
+        owner: retainingPath.at(-1)?.owner ?? null,
+        retainingPath,
+      };
+    });
+}
+
+const byGrowth = (a, b) =>
+  b.byteDelta - a.byteDelta || b.countDelta - a.countDelta;
+const positive = ({ countDelta, byteDelta }) => byteDelta > 0 || countDelta > 0;
+const measure = (rows) => ({
+  count: rows.length,
+  bytes: rows.reduce((n, row) => n + row.bytes, 0),
+});
+const categories = Object.fromEntries(
+  [...Object.keys(constructors), "detachedDOM", "compiledCode"]
+    .map((name) => {
+      const a = measure(
+        before.rows.filter((row) => matches(name, before, row)),
+      );
+      const nodes = after.rows.filter((row) => matches(name, after, row));
+      const b = measure(nodes);
+      return [
+        name,
+        {
+          before: a,
+          after: b,
+          countDelta: b.count - a.count,
+          byteDelta: b.bytes - a.bytes,
+          owners: owners(nodes),
+        },
+      ];
+    })
+    .sort(([, a], [, b]) => byGrowth(a, b)),
+);
+const keyFor = (row) => `${row.type}:${row.name}`;
+const largestDeltas = [];
+for (const [key, b] of Object.entries(after.summary)) {
+  const a = before.summary[key] || { count: 0, bytes: 0 };
+  const delta = {
     name: key,
     countDelta: b.count - a.count,
     byteDelta: b.bytes - a.bytes,
-  });
+  };
+  if (positive(delta)) largestDeltas.push(delta);
 }
-report.largestDeltas.sort((a, b) => b.byteDelta - a.byteDelta);
-report.largestDeltas.length = Math.min(80, report.largestDeltas.length);
+largestDeltas.sort(byGrowth);
+largestDeltas.length = Math.min(80, largestDeltas.length);
+const examples = new Map(largestDeltas.map(({ name }) => [name, []]));
+for (const row of after.rows) examples.get(keyFor(row))?.push(row);
+for (const delta of largestDeltas)
+  delta.owners = owners(examples.get(delta.name));
+const report = {
+  before: beforePath,
+  after: afterPath,
+  byteMetric: "sum of live node self_size after GC; categories may overlap",
+  pathMetric:
+    "shortest strong path from the snapshot root; owners are representative",
+  categories,
+  largestDeltas,
+};
 await writeFile(output, JSON.stringify(report, null, 2));
 console.log(JSON.stringify(report.categories, null, 2));

@@ -944,7 +944,8 @@ function nearby() {
   if (work) {
     const point = field.taskPoint(work);
     const distance = Math.hypot(p.x - point.x, p.z - point.z);
-    if (distance < d) {
+    const requiredOnward = work.onward && !secured;
+    if (requiredOnward || distance < d) {
       found = fieldInteractionAdapters.get(work);
       if (!found) {
         found = { ...work, type: "field", task: work };
@@ -2623,16 +2624,21 @@ function createHudLayoutCache(doc, win) {
   cache.view = () => {
     const fixed = view.fixed,
       notices = view.notices;
-    fixed.length = 0;
-    notices.length = 0;
-    if (cache.closed || doc.body?.classList.contains("field-view")) return view;
+    if (cache.closed || doc.body?.classList.contains("field-view")) {
+      fixed.length = 0;
+      notices.length = 0;
+      return view;
+    }
+    let fixedCount = 0,
+      noticeCount = 0;
     for (const entry of entries) {
-      const r = entry.rect;
+      const id = entry.id,
+        r = entry.rect;
       if (!r || r.width <= 0 || r.height <= 0) continue;
       if (entry.id === "toast" && !entry.element.classList.contains("show"))
         continue;
       if (
-        ["context", "objective"].includes(entry.id) &&
+        (id === "context" || id === "objective") &&
         !entry.element.textContent
       )
         continue;
@@ -2643,10 +2649,15 @@ function createHudLayoutCache(doc, win) {
         !doc.body?.classList.contains("touch")
       )
         continue;
-      if (["toast", "context"].includes(entry.id))
-        notices.push(Object.assign((entry.notice ??= {}), r, { id: entry.id }));
-      else fixed.push(r);
+      if (id === "toast" || id === "context") {
+        const notice = (entry.notice ??= {});
+        Object.assign(notice, r);
+        notice.id = id;
+        notices[noticeCount++] = notice;
+      } else fixed[fixedCount++] = r;
     }
+    fixed.length = fixedCount;
+    notices.length = noticeCount;
     return view;
   };
   cache.snapshot = () => {
@@ -2659,8 +2670,14 @@ function createHudLayoutCache(doc, win) {
   cache.apply = (placed) => {
     for (const entry of entries) {
       if (entry.id !== "toast" && entry.id !== "context") continue;
-      const p = placed.find((r) => r.id === entry.id),
-        r = entry.rect;
+      let p;
+      for (let i = 0; i < placed.length; i++) {
+        if (placed[i].id === entry.id) {
+          p = placed[i];
+          break;
+        }
+      }
+      const r = entry.rect;
       if (!p || !r) continue;
       const x = p.x - r.x,
         y = p.y - r.y;

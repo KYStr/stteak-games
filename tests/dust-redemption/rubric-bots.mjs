@@ -2,10 +2,10 @@ import { prepareNight } from "./campaign.mjs";
 // Actual-input calibration. Chapter access fixtures are labelled, never reported
 // as earned story progress. No clock mutation, teleport or accelerated simulation.
 import assert from "node:assert/strict";
-import { mkdir, writeFile, readFile } from "node:fs/promises";
+import { writeFile, readFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
-import { spawn, execFileSync } from "node:child_process";
-import { chromium } from "/workspace/stteak8/tools/node_modules/playwright-core/index.mjs";
+import { execFileSync } from "node:child_process";
+import { reserveEvidence, runnerSession } from "./runner-session.mjs";
 import { MISSIONS } from "../../games/dust-redemption/content.js";
 import {
   seededRandom,
@@ -13,17 +13,17 @@ import {
 } from "../../games/dust-redemption/encounter-variants.js";
 import { createProfile } from "../../games/dust-redemption/rules.js";
 import { campaignFunctions } from "./campaign.mjs";
-import { url, port, snapshot, action, mode } from "./driver.mjs";
-const evidence = process.env.DUST_EVIDENCE_DIR || "/tmp/dust-rubric-bots";
-await mkdir(evidence, { recursive: true });
-let server,
-  browser,
-  page,
-  heartbeat,
+import { url, snapshot, action, mode } from "./driver.mjs";
+const requestedEvidence =
+  process.env.DUST_EVIDENCE_DIR || "/tmp/dust-rubric-bots";
+const evidence = await reserveEvidence(requestedEvidence, "rubric-bots.json");
+const session = runnerSession();
+let heartbeat,
   cleaning,
   interrupted = false;
 const report = {
   status: "running",
+  browserMode: session.mode,
   started: new Date().toISOString(),
   errors: [],
   failedRequests: [],
@@ -41,16 +41,11 @@ async function cleanup() {
   if (cleaning) return cleaning;
   cleaning = (async () => {
     clearInterval(heartbeat);
-    await browser?.close();
-    if (server && server.exitCode === null) {
-      const stopped = new Promise((r) => server.once("exit", r));
-      server.kill();
-      await stopped;
+    report.cleanup = await session.close();
+    if (report.cleanup.errors.length) {
+      if (report.status !== "interrupted") report.status = "failed";
+      process.exitCode = 1;
     }
-    report.cleanup = {
-      browserClosed: !browser?.isConnected(),
-      serverExited: !server || server.exitCode !== null,
-    };
   })();
   return cleaning;
 }
@@ -123,37 +118,7 @@ try {
     execFileSync("node", ["games/dust-redemption/build.mjs"], {
       stdio: "inherit",
     });
-  try {
-    await fetch(url, { signal: AbortSignal.timeout(1500) });
-  } catch {
-    server = spawn(
-      "python3",
-      [
-        "-m",
-        "http.server",
-        String(port),
-        "--bind",
-        "127.0.0.1",
-        "--directory",
-        "public",
-      ],
-      { stdio: "ignore" },
-    );
-    for (let i = 0; i < 40; i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      try {
-        if ((await fetch(url)).ok) break;
-      } catch {}
-    }
-  }
-  browser = await chromium.launch({
-    executablePath: "/usr/bin/google-chrome",
-    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-  });
-  page = await browser.newPage({
-    viewport: { width: 1280, height: 720 },
-  });
-  page.setDefaultTimeout(120000);
+  const page = await session.open();
   page.on("pageerror", (e) => report.errors.push(e.message));
   page.on("console", (m) => {
     if (m.type() === "error") report.errors.push(m.text());
@@ -373,10 +338,9 @@ try {
   report.failure = e.stack;
   process.exitCode = 1;
   console.error(e);
+  if (!interrupted) await session.captureFailure(evidence);
 } finally {
   await cleanup();
-  await writeFile(
-    `${evidence}/rubric-bots.json`,
-    JSON.stringify(report, null, 2),
-  );
+  persist();
+  console.log(`Evidence: ${evidence}`);
 }

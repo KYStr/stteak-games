@@ -1,6 +1,14 @@
+import { decideCombatAction, flankCandidates } from "./combat-driver.mjs";
 import { completeOnward } from "./onward.mjs";
 import assert from "node:assert/strict";
-import { walk, snapshot, action, mode, waitForProgress } from "./driver.mjs";
+import {
+  walk,
+  snapshot,
+  action,
+  mode,
+  waitForProgress,
+  NoReachableRouteError,
+} from "./driver.mjs";
 export async function completeMail(
   p,
   {
@@ -799,32 +807,121 @@ export const campaignFunctions = [
   completePact,
 ];
 
+async function releaseCombatButtons(p) {
+  try {
+    await p.mouse.up({ button: "left" });
+  } finally {
+    await p.mouse.up({ button: "right" });
+  }
+}
+
 export async function defeatGuards(p) {
   for (const id of (await snapshot(p)).enemies.map((e) => e.id)) {
-    let d = await snapshot(p),
-      enemy = d.enemies.find((e) => e.id === id);
-    if (enemy.hp <= 0) continue;
-    await walk(p, { x: enemy.x, z: enemy.z + 3 }, 0.5);
-    for (let attempt = 0; attempt < 35; attempt++) {
-      d = await snapshot(p);
+    const distanceFrom = (d, point) =>
+      Math.hypot(d.player.x - point.x, d.player.z - point.z);
+    const triedFlanks = new Set();
+    let noDamageBursts = 0;
+    let aimBlocked = false;
+    async function observe() {
+      const d = await snapshot(p);
       assert.equal(d.mode, "playing");
-      enemy = d.enemies.find((e) => e.id === id);
-      if (enemy.hp <= 0) break;
-      if (d.player.hp < 60) await p.keyboard.press("KeyF");
-      if (d.player.ammo < 4) {
+      const enemy = d.enemies.find((e) => e.id === id);
+      const action = decideCombatAction({
+        targetAlive: enemy.hp > 0,
+        ammo: d.player.ammo,
+        reserve: d.player.reserve,
+        lineClear: enemy.shotLineClear && !aimBlocked,
+        noDamageBursts,
+        distance: distanceFrom(d, enemy),
+      });
+      if (action === "fail-empty") {
+        throw Error(
+          `Could not physically defeat ${id}: magazine and reserve empty; ${JSON.stringify(
+            {
+              enemy,
+              player: d.player,
+              stats: d.stats,
+              activeSeconds: d.challenge.activeSeconds,
+            },
+          )}`,
+        );
+      }
+      return { d, enemy, action };
+    }
+
+    for (let attempt = 0; attempt < 35; attempt++) {
+      let { d, enemy, action } = await observe();
+      if (action === "skip-dead") break;
+      if (
+        d.player.hp < 60 &&
+        d.stats.itemsUsed === 0 &&
+        ["medkit", "smoke"].includes(d.profile.activeRun?.item)
+      ) {
+        await p.keyboard.press("KeyF");
+        ({ d, enemy, action } = await observe());
+        if (action === "skip-dead") break;
+      }
+      if (action === "flank") {
+        await releaseCombatButtons(p);
+        const candidates = flankCandidates(enemy, d.colliders)
+          .filter((point) => !triedFlanks.has(point.index))
+          .sort((a, b) => distanceFrom(d, a) - distanceFrom(d, b));
+        const point = candidates[0];
+        assert.ok(
+          point,
+          `Could not physically defeat ${id}: no untried collision-clear flank; ${JSON.stringify({ enemy, player: d.player, triedFlanks: [...triedFlanks] })}`,
+        );
+        triedFlanks.add(point.index);
+        try {
+          await walk(p, point, 0);
+        } catch (error) {
+          if (!(error instanceof NoReachableRouteError)) throw error;
+          continue;
+        }
+        noDamageBursts = 0;
+        aimBlocked = false;
+        continue;
+      }
+      if (action === "reload") {
         await p.keyboard.press("KeyR");
         await p.waitForFunction(
           () => dustDiagnostics().player.reload <= 0,
           null,
           { timeout: 15000 },
         );
+        continue;
       }
-      await p.mouse.move(enemy.screen.x, enemy.screen.y);
-      await p.mouse.down();
-      await p.waitForTimeout(500);
-      await p.mouse.up();
-      assert.ok(attempt < 34, `Could not physically defeat ${id}`);
+
+      let before;
+      try {
+        await p.mouse.move(enemy.screen.x, enemy.screen.y);
+        await p.mouse.down({ button: "right" });
+        await p.waitForTimeout(80);
+        const aimed = await observe();
+        if (aimed.action !== "fire") {
+          aimBlocked = aimed.action === "flank";
+          continue;
+        }
+        await p.mouse.move(aimed.enemy.screen.x, aimed.enemy.screen.y);
+        before = aimed;
+        await p.mouse.down({ button: "left" });
+        await p.waitForTimeout(240);
+      } finally {
+        await releaseCombatButtons(p);
+      }
+      const after = await observe();
+      if (after.enemy.hp < before.enemy.hp) {
+        noDamageBursts = 0;
+        triedFlanks.clear();
+      } else if (after.d.stats.shots > before.d.stats.shots) {
+        noDamageBursts++;
+      }
     }
+    assert.equal(
+      (await observe()).action,
+      "skip-dead",
+      `Could not physically defeat ${id}`,
+    );
   }
   assert.ok((await snapshot(p)).enemies.every((e) => e.hp <= 0));
 }
