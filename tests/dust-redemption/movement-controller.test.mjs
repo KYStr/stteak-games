@@ -29,6 +29,7 @@ import {
 } from "./driver.mjs";
 import {
   arrivalBeforeDeath,
+  pressureWatchdogDue,
   EscortWait,
   escortFollowers,
   WalkTrace,
@@ -494,6 +495,74 @@ test("poll interval gives equal weight to the previous EMA and the new sample", 
   assert.equal(updatePollInterval(updatePollInterval(first, 2.5), 0.5), 1);
 });
 
+test("the pressure watchdog requires two simulation seconds without pressure", () => {
+  assert.equal(pressureWatchdogDue(0, 2, 0), true);
+  assert.equal(pressureWatchdogDue(3, 6, 0), true);
+  assert.equal(pressureWatchdogDue(0, 1.99, 0), false);
+  assert.equal(pressureWatchdogDue(0, 2, 1), false);
+  for (const invalid of [undefined, NaN, Infinity]) {
+    assert.equal(pressureWatchdogDue(invalid, 2, 0), false);
+    assert.equal(pressureWatchdogDue(0, invalid, 0), false);
+  }
+});
+
+test("the pressure watchdog releases page steering and completes the walk over CDP", async () => {
+  let sim = 0, x = 0, pointerX = 50, polls = 0, fallback = false;
+  const input = [];
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: {
+      move: async (nextX) => { pointerX = nextX; },
+      down: async () => { input.push("down"); },
+      up: async () => { input.push("up"); },
+    },
+    waitForFunction: async () => ({ dispose: async () => {} }),
+    waitForTimeout: async () => {},
+    evaluate: async (read, payload) => {
+      if (read === pageSteeringInstall) return { active: true, simTime: 0 };
+      if (read === pageSteeringStatus)
+        return { ticks: polls, pressuredTicks: 0, pointerId: 1 };
+      if (read === pageSteeringStop) {
+        assert.equal(payload, "watchdog");
+        assert.equal(sim, 2);
+        input.push(payload);
+        fallback = true;
+        return { trace: [] };
+      }
+      if (read === movementFieldsOf) {
+        assert.ok(++polls <= 24);
+        if (fallback) {
+          const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
+          sim += 0.7;
+          x += pressure * 4 * 0.7;
+        } else {
+          sim++;
+        }
+      }
+      const state = {
+        mode: "playing",
+        player: { x, z: 0, hp: 100 },
+        challenge: { activeSeconds: sim },
+        field: {},
+        stats: { itemsUsed: 0 },
+        camera: 0,
+        colliders: [],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+  await walk(page, { x: 0.75, z: 0 }, 0);
+  assert.ok(Math.abs(x - 0.75) < 0.06);
+  assert.deepEqual(input, ["down", "watchdog", "up", "down", "up"]);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  const watchdogs = traces.campaignPageTrace.filter((row) => row.event === "pressureWatchdog");
+  assert.deepEqual(watchdogs.map((row) => row.simTime), [2]);
+});
+
 function declinedPageSteering(read) {
   if (read === pageSteeringInstall)
     return { active: false, reason: "test-fallback" };
@@ -548,6 +617,7 @@ for (const { initialCycle, noTrustedPointer } of [
         if (pageSteering) return pageSteering;
         if (monitoring && read === movementFieldsOf) {
           assert.ok(++monitorPolls <= 3);
+          wall += 1000;
         } else if (read === movementFieldsOf) {
           assert.ok(++movementPolls <= 20);
           const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
@@ -886,10 +956,14 @@ test("analog walks reuse captured steering and reinstall once after a page reset
   let player = { x: 0, z: 0, hp: 100 };
   let sim = 0, ticks = 0, polls = 0, route, installed = false, captured = false;
   const events = [];
+  const pageActions = [];
   const page = {
     locator: () => ({
-      evaluate: async () => true,
-      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+      evaluate: async () => { pageActions.push("locator.evaluate"); return true; },
+      boundingBox: async () => {
+        pageActions.push("boundingBox");
+        return { x: 0, y: 0, width: 100, height: 100 };
+      },
     }),
     mouse: {
       move: async () => {},
@@ -903,12 +977,14 @@ test("analog walks reuse captured steering and reinstall once after a page reset
       return { dispose: async () => {} };
     },
     evaluate: async (read, payload) => {
+      pageActions.push(read);
       if (read === pageSteeringInstall) {
         const fresh = !installed;
         if (fresh) events.push("install");
         installed = true;
         events.push("command");
         route = payload.route;
+        ticks = 0;
         assert.equal(payload.tickMs, 50);
         return { active: true, installed: fresh, captured, simTime: sim };
       }
@@ -946,7 +1022,9 @@ test("analog walks reuse captured steering and reinstall once after a page reset
   assert.ok(Math.abs(10 - player.x) <= 0.06);
   assert.equal(polls, 2);
   assert.deepEqual(events, ["install", "command", "down", "stop"]);
+  pageActions.length = 0;
   await walk(page, { x: 12, z: 0 }, 0);
+  assert.equal(pageActions[0], pageSteeringInstall);
   assert.ok(Math.abs(12 - player.x) <= 0.06);
   assert.deepEqual(route.at(-1), { x: 12, z: 0 });
   assert.deepEqual(events.slice(4), ["command", "stop"]);
@@ -966,15 +1044,24 @@ test("analog walks reuse captured steering and reinstall once after a page reset
     target: { x: 10, z: 0 },
     walkId: 1,
   };
-  assert.deepEqual(traces.campaignPageTrace[0], expected);
-  assert.deepEqual(traces.campaignPollTrace[0], expected);
+  for (const { wallMs, ...row } of [traces.campaignPageTrace[0], traces.campaignPollTrace[0]]) {
+    assert.ok(Number.isFinite(wallMs));
+    assert.deepEqual(row, expected);
+  }
   assert.deepEqual(
     traces.campaignPageTrace.filter((row) => row.event === "controllerInstall").map((row) => row.walkId),
     [1, 3],
   );
   const commands = traces.campaignPageTrace.filter((row) => row.event === "walkCommand");
   assert.deepEqual(commands.map((row) => row.target.x), [10, 12, 14]);
-  assert.ok(commands.every((row) => Number.isFinite(row.simTime)));
+  for (const row of commands) {
+    assert.ok(Number.isFinite(row.simTime));
+    assert.ok(Number.isFinite(row.commandSentWallMs));
+    assert.ok(Number.isFinite(row.commandAckWallMs));
+  }
+  const firstPressure = traces.campaignPageTrace.filter((row) => row.event === "firstPressure");
+  assert.deepEqual(firstPressure.map((row) => row.walkId), [1, 2, 3]);
+  assert.ok(firstPressure.every((row) => Number.isFinite(row.wallMs)));
 });
 
 for (const arrivedAlive of [false, true]) {

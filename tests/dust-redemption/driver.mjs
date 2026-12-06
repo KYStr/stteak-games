@@ -14,6 +14,7 @@ import {
   nearestPathPoint,
   shouldPauseForDamage,
   arrivalBeforeDeath,
+  pressureWatchdogDue,
   pursuitSteering,
   shouldFallbackPageSteering,
   steeringDecision,
@@ -31,7 +32,26 @@ export const url =
   process.env.DUST_CDP_URL && process.env.DUST_BASE_URL
     ? `${process.env.DUST_BASE_URL.replace(/\/+$/, "")}/`
     : `http://127.0.0.1:${port}/games/dust-redemption/`;
-export const snapshot = (p) => p.evaluate(() => dustDiagnostics());
+const fullSnapshots = new WeakMap();
+const touchPads = new WeakMap();
+
+export async function snapshot(p) {
+  const state = await p.evaluate(() => dustDiagnostics());
+  fullSnapshots.set(p, state);
+  return state;
+}
+
+async function refreshTouchPad(p) {
+  const pad = await p.locator("#move-pad").boundingBox();
+  const geometry = {
+    touch: true,
+    cx: pad.x + pad.width / 2,
+    cy: pad.y + pad.height / 2,
+    r: pad.width * 0.38,
+  };
+  touchPads.set(p, geometry);
+  return geometry;
+}
 // Playwright runs this self-contained function with an undefined argument.
 // Passing diagnostics explicitly lets unit tests exercise the same projection.
 export function movementFieldsOf(d = dustDiagnostics()) {
@@ -99,7 +119,19 @@ export function movementFieldsOf(d = dustDiagnostics()) {
       : null,
   };
 }
-export const movementSnapshot = (p) => p.evaluate(movementFieldsOf);
+export async function movementSnapshot(p) {
+  const state = await p.evaluate(movementFieldsOf);
+  const full = fullSnapshots.get(p);
+  if (full) {
+    fullSnapshots.set(p, {
+      ...full,
+      mode: state.mode,
+      player: state.player ? { ...full.player, ...state.player } : null,
+      challenge: state.challenge ? { ...full.challenge, ...state.challenge } : null,
+    });
+  }
+  return state;
+}
 export function completedEscortWaypoint(d, target) {
   const traversal = d.field?.traversal;
   if (
@@ -349,7 +381,10 @@ export function pageSteeringInstall({
   escortTraceSource,
   escortDecision,
   recoveryRoute,
+  checkTouch,
 }) {
+  if (checkTouch && !document.body.classList.contains("touch"))
+    return { active: false, reason: "keyboard" };
   const pad = document.querySelector("#move-pad");
   if (!pad || typeof dustDiagnostics !== "function")
     return {
@@ -708,10 +743,16 @@ export function walkStartRow(d, target) {
 async function walkRoute(
   p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp,
 ) {
-  let d = await snapshot(p);
-  const startRow = walkStartRow(d, target);
+  const wallMs = Date.now();
+  const cached = fullSnapshots.get(p);
+  let pad = touchPads.get(p);
+  const useCache =
+    pad?.touch !== false && cached?.mode === "playing" &&
+    cached.player && Array.isArray(cached.colliders);
+  let d = useCache ? cached : await snapshot(p);
+  const startRow = { ...walkStartRow(d, target), wallMs };
   traces.poll.append(walkId, [startRow]);
-  if (completedEscortWaypoint(d, target)) {
+  if (!useCache && completedEscortWaypoint(d, target)) {
     assert.equal(
       d.mode,
       "playing",
@@ -721,14 +762,16 @@ async function walkRoute(
   }
   const from = d.player;
   referenceHp ??= from.hp;
-  const path = planWalk(d, target, radius);
-  if (
-    await p.locator("body").evaluate((el) => el.classList.contains("touch"))
-  ) {
-    const pad = await p.locator("#move-pad").boundingBox(),
-      cx = pad.x + pad.width / 2,
-      cy = pad.y + pad.height / 2,
-      r = pad.width * 0.38;
+  let path = planWalk(d, target, radius);
+  if (!useCache && !pad) {
+    const touch = await p.locator("body").evaluate((el) => el.classList.contains("touch"));
+    touchPads.set(p, pad = { touch });
+  }
+  if (pad?.touch !== false) {
+    let { cx, cy, r } = pad ?? {};
+    const refreshPad = async () => {
+      ({ cx, cy, r } = pad = await refreshTouchPad(p));
+    };
     let retry = false,
       simCycleEMA,
       lastPollSim,
@@ -745,7 +788,7 @@ async function walkRoute(
     const sample = onSample ? snapshot : movementSnapshot;
     let route = [path[0], ...subdividePath(path)];
     let end = route.at(-1);
-    const budgetRoute = route;
+    let budgetRoute = route;
     let escortDecision;
     let recoveryRoute;
     const replanOriginal = (state) => {
@@ -753,6 +796,10 @@ async function walkRoute(
       route = [path[0], ...subdividePath(path)];
       end = route.at(-1);
     };
+    const steerFor = (state, simCycleWorst) =>
+      state.player && pursuitSteering(
+        route, state.player, simCycleWorst, state.field?.traversal?.type === "push",
+      );
     const poll = async () => {
       const started = Date.now();
       const state = await sample(p);
@@ -765,14 +812,7 @@ async function walkRoute(
       // The initial neutral sample cannot measure the next input hold.
       // Bootstrap against the observed ~4.83s long cycle until sim feedback arrives.
       const simCycleWorst = Math.max(simCycleEMA ?? 5, lastSimCycle ?? 0);
-      const steering =
-        state.player &&
-        pursuitSteering(
-          route,
-          state.player,
-          simCycleWorst,
-          state.field?.traversal?.type === "push",
-        );
+      const steering = steerFor(state, simCycleWorst);
       const row = {
         simTime: sim,
         pos: state.player ? { x: state.player.x, z: state.player.z } : null,
@@ -1008,9 +1048,10 @@ async function walkRoute(
     const runPageSteering = async () => {
       traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
-      let commandedAtSim, lastInterventionSim;
+      let commandedAtSim, lastInterventionSim, recordedPressure;
+      let firstMonitor = true;
       const commandPath = async () => {
-        const command = await p.evaluate(pageSteeringInstall, {
+        const config = {
           route,
           target: route.at(-1),
           arrivalTol,
@@ -1023,19 +1064,26 @@ async function walkRoute(
           escortTraceSource: escortTraceFields.toString(),
           escortDecision,
           recoveryRoute,
+          checkTouch: !pad,
           tickMs: 50,
-        });
-        if (!command.active) return false;
+        };
+        const commandSentWallMs = Date.now();
+        const command = await p.evaluate(pageSteeringInstall, config);
+        const commandAckWallMs = Date.now();
+        if (!command.active) return command;
         commandedAtSim = command.simTime;
+        recordedPressure = false;
         pageInstalled = true;
         const { simTime, hp, pos } = command;
         if (command.installed)
           traces.page.append(walkId, [{ event: "controllerInstall", simTime, hp, pos }]);
         traces.page.append(walkId, [{
           event: "walkCommand", simTime, hp, pos, target: (recoveryRoute ?? route).at(-1),
+          commandSentWallMs, commandAckWallMs,
         }]);
         if (!command.captured) {
           // Panels can clear game capture while CDP still holds the button.
+          await refreshPad();
           await releaseSteeringMouse(p);
           await center();
           steeringMouseHeld.add(p);
@@ -1043,7 +1091,9 @@ async function walkRoute(
         }
         return command;
       };
-      if (!(await commandPath())) return "fallback";
+      const initial = await commandPath();
+      if (!initial.active)
+        return initial.reason === "keyboard" ? "keyboard" : "fallback";
 
       let progress = new WaypointProgress();
       const budgetFor = segmentBudget();
@@ -1053,6 +1103,16 @@ async function walkRoute(
         const reading = await poll();
         d = reading.state;
         const status = await p.evaluate(pageSteeringStatus);
+        if (!recordedPressure && status.pressuredTicks > 0) {
+          recordedPressure = true;
+          traces.page.append(walkId, [{
+            event: "firstPressure",
+            simTime: d.challenge?.activeSeconds,
+            hp: d.player?.hp ?? null,
+            pos: d.player ? { x: d.player.x, z: d.player.z } : null,
+            wallMs: Date.now(),
+          }]);
+        }
         const terminal =
           d.mode !== "playing" || status.arrived || status.stopReason;
         if (terminal) {
@@ -1073,9 +1133,26 @@ async function walkRoute(
         assertPlaying(d);
         if (terminal)
           throw Error(`Page steering stopped: ${status.stopReason ?? "arrived"}`);
+        if (firstMonitor) {
+          firstMonitor = false;
+          if (Math.hypot(d.player.x - from.x, d.player.z - from.z) > 0.5) {
+            if (!onSample) d = await snapshot(p);
+            if (completedEscortWaypoint(d, target)) {
+              assertPlaying(d, "completed waypoint cannot hide a death or interruption");
+              return { result: "complete" };
+            }
+            if (reachedSheet(d, target)) return { result: "complete" };
+            assertPlaying(d);
+            replanOriginal(d);
+            budgetRoute = route;
+            steeringFrom = d.player;
+            await p.evaluate(pageSteeringReplan, route);
+            reading.steering = steerFor(d, pollTrace.at(-1).simCycleWorst);
+          }
+        }
         return { ...reading, status };
       };
-      while (route.length > 1) {
+      while (firstMonitor || route.length > 1) {
         let reading = await readMonitor();
         if (reading.result) return reading.result;
         const intervened = onSample && (await onSample(d));
@@ -1093,7 +1170,7 @@ async function walkRoute(
             pos: { x: d.player.x, z: d.player.z },
           }]);
           const command = await commandPath();
-          if (!command) return "fallback";
+          if (!command.active) return "fallback";
           monitorCycles = 0;
           reading = await readMonitor();
           if (reading.result) return reading.result;
@@ -1158,6 +1235,21 @@ async function walkRoute(
           steeringFrom = d.player;
           continue;
         }
+        if (
+          !suspended && !status.coverPaused &&
+          previous?.escortAction !== "wait" && previous?.escortAction !== "backtrack" &&
+          pressureWatchdogDue(commandedAtSim, d.challenge?.activeSeconds, status.pressuredTicks)
+        ) {
+          await stopPage("watchdog");
+          traces.page.append(walkId, [{
+            event: "pressureWatchdog",
+            simTime: d.challenge.activeSeconds,
+            hp: d.player.hp,
+            pos: { x: d.player.x, z: d.player.z },
+          }]);
+          await releaseSteeringMouse(p);
+          return "fallback";
+        }
         const stalled = progress.observe(
           Math.max(nearest.remainingDistance, distToArrival),
           d.challenge.activeSeconds,
@@ -1205,11 +1297,13 @@ async function walkRoute(
       }
       return "arrived";
     };
+    let result;
     try {
-      const result = await runPageSteering();
+      result = await runPageSteering();
       if (result === "complete") return;
       if (result === "fallback") {
         pageFallback = true;
+        if (cx === undefined) await refreshPad();
         await releaseSteeringMouse(p);
         // The CDP controller needs its own neutral bootstrap sample.
         lastPollSim = simCycleEMA = undefined;
@@ -1247,22 +1341,32 @@ async function walkRoute(
         throw withTrace(error);
       }
     };
-    if (retry) return replan();
-    const settled = await snapshot(p);
-    if (
-      settled.mode === "playing" &&
-      !completedEscortWaypoint(settled, target) &&
-      Math.hypot(settled.player.x - end.x, settled.player.z - end.z) > 0.3
-    ) {
-      if (!canReplanWalk(replans))
-        throw withTrace(
-          Error(
-            `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans })}`,
-          ),
-        );
-      return replan();
+    if (result === "keyboard") {
+      touchPads.set(p, { touch: false });
+      d = await snapshot(p);
+      if (completedEscortWaypoint(d, target)) {
+        assertPlaying(d, "completed waypoint cannot hide a death or interruption");
+        return;
+      }
+      path = planWalk(d, target, radius);
+    } else {
+      if (retry) return replan();
+      const settled = await snapshot(p);
+      if (
+        settled.mode === "playing" &&
+        !completedEscortWaypoint(settled, target) &&
+        Math.hypot(settled.player.x - end.x, settled.player.z - end.z) > 0.3
+      ) {
+        if (!canReplanWalk(replans))
+          throw withTrace(
+            Error(
+              `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans })}`,
+            ),
+          );
+        return replan();
+      }
+      return;
     }
-    return;
   }
   const route = [];
   for (let i = 1; i < path.length; i++) {

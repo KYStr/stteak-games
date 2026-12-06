@@ -487,6 +487,11 @@ export function arrivalBeforeDeath(trace, arrivalTol) {
   return false;
 }
 
+export function pressureWatchdogDue(commandedAtSim, simTime, pressuredTicks) {
+  return Number.isFinite(commandedAtSim) && Number.isFinite(simTime) &&
+    pressuredTicks === 0 && simTime - commandedAtSim >= 2;
+}
+
 export function shouldFallbackPageSteering({
   monitorCycles,
   displacement,
