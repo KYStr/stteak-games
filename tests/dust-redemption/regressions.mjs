@@ -1,6 +1,6 @@
 import { MISSIONS } from "../../games/dust-redemption/content.js";
 import assert from "node:assert/strict";
-import { url, action, mode, snapshot, click } from "./driver.mjs";
+import { url, action, mode, snapshot, click, waitForOverlayReady } from "./driver.mjs";
 import {
   createProfile,
   beginMission,
@@ -12,7 +12,8 @@ export async function regressions(page, pass) {
   await page.locator("[data-action=hub]").focus();
   await page.keyboard.press("Space");
   await mode(page, "hub");
-  await action(page, "brief");
+  await waitForOverlayReady(page, '#overlay [data-action="brief"]:not(:disabled)', { expectedMode: "hub" });
+  await action(page, "brief", "", { expectedMode: "hub" });
   await page.selectOption("#loadout-weapon", "rifle");
   await page.selectOption("#loadout-item", "smoke");
   for (const back of ["button", "Escape"]) {

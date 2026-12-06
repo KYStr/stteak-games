@@ -12,7 +12,9 @@ import {
   interactionStateFrame,
   interactionWaitFrame,
   overlayWaitFrame,
+  overlayDomSummaryFrame,
   overlayClickFrame,
+  waitForOverlayReady,
   click,
   traversalPassed,
   progressWaitFrame,
@@ -2113,7 +2115,7 @@ test("interaction waits match the panel, detect damage and death, or keep waitin
 test("overlay waits require a visible enabled control and guard against damage and death", () => {
   const selector = "#overlay button";
   const referenceHp = 60;
-  for (const [control, mode, hp, expected] of [
+  for (const [control, mode, hp, expected, expectedMode, overlayState] of [
     ["enabled", "playing", 60, "ready"],
     ["missing", "playing", 60, false],
     ["hidden", "playing", 60, false],
@@ -2123,28 +2125,141 @@ test("overlay waits require a visible enabled control and guard against damage a
     ["enabled", "playing", 44, "watchdog"],
     ["enabled", "playing", 0, "dead"],
     ["enabled", "dead", 60, "dead"],
+    ["enabled", "hub", 60, "ready", "hub"],
+    ["duplicate", "hub", 60, "ready", "hub"],
+    ["enabled", "title", 60, false, "hub"],
+    ["enabled", "hub", 60, false, "hub", "hidden"],
+    ["enabled", "hub", 60, false, "hub", "missing"],
+    ["enabled", "hub", 60, false, "hub", "zero-width"],
+    ["enabled", "hub", 60, false, "hub", "invisible"],
+    ["enabled", "hub", 60, false, "hub", "no-display"],
+    ["enabled", "title", 45, "watchdog", "hub", "hidden"],
+    ["enabled", "dead", 45, "dead", "hub", "hidden"],
   ]) {
     const d = { mode, player: { hp } };
     const visible = control !== "missing" && control !== "hidden";
     const enabled = control !== "missing" && control !== "disabled";
+    const overlay = {
+      classList: { contains: (name) => name === "hidden" && overlayState === "hidden" },
+      getBoundingClientRect: () => ({ width: overlayState === "zero-width" ? 0 : 100, height: 30 }),
+    };
+    const button = {
+      getBoundingClientRect: () => ({ width: 100, height: 30 }),
+      matches: () => !enabled,
+      closest: () => null,
+    };
     const frame = runInNewContext(`(${overlayWaitFrame})`, {
       dustDiagnostics: () => d,
       document: {
+        querySelector(value) {
+          assert.equal(value, "#overlay");
+          return overlayState === "missing" ? null : overlay;
+        },
         querySelectorAll(value) {
           assert.equal(value, selector);
-          return control === "missing" ? [] : [{
-            getBoundingClientRect: () => ({ width: 100, height: 30 }),
-            matches: () => !enabled,
-            closest: () => null,
-          }];
+          if (control === "missing") return [];
+          if (control === "duplicate") return [{ ...button, matches: () => true }, button];
+          return [button];
         },
       },
-      getComputedStyle: () => ({ visibility: visible ? "visible" : "hidden" }),
+      getComputedStyle: (el) => el === overlay ? {
+        visibility: overlayState === "invisible" ? "hidden" : "visible",
+        display: overlayState === "no-display" ? "none" : "block",
+      } : { visibility: visible ? "visible" : "hidden" },
     });
-    assert.equal(overlayWaitDecision({ visible, enabled }, d, referenceHp), expected);
-    assert.equal(frame({ selector, referenceHp }), expected);
+    const flags = {
+      visible, enabled, overlayVisible: overlayState === undefined,
+      modeMatches: expectedMode === undefined || mode === expectedMode,
+    };
+    assert.equal(overlayWaitDecision(flags, d, referenceHp), expected);
+    assert.equal(frame({ selector, referenceHp, expectedMode }), expected);
   }
+  assert.equal(overlayWaitDecision({ visible: true, enabled: true }, { mode: "hub" }, 60), "ready");
 });
+
+test("overlay DOM summary counts controls and captures bounded action evidence", () => {
+  const selector = "#overlay button";
+  const button = (action, disabled, width) => ({
+    id: action, tagName: "BUTTON", getAttribute: () => action,
+    getBoundingClientRect: () => ({ width, height: 30 }),
+    matches: () => disabled, closest: () => null,
+  });
+  const brief = button("brief", false, 100);
+  const matches = [brief, button("locked", true, 100), button("hidden", false, 0)];
+  const overlay = {
+    classList: { contains: () => false },
+    getAttribute: () => "x".repeat(500),
+    getBoundingClientRect: () => ({ width: 200, height: 100 }),
+    querySelectorAll(value) {
+      assert.equal(value, "[data-action]");
+      return [...matches, ...Array(80).fill(brief)];
+    },
+  };
+  const frame = runInNewContext(`(${overlayDomSummaryFrame})`, {
+    dustDiagnostics: () => ({ mode: "hub", player: { hp: 60 } }),
+    document: {
+      activeElement: brief,
+      querySelector: () => overlay,
+      querySelectorAll(value) {
+        assert.equal(value, selector);
+        return matches;
+      },
+    },
+    getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+  });
+  const summary = JSON.parse(JSON.stringify(frame({ selector })));
+  assert.equal(summary.mode, "hub");
+  assert.equal(summary.hp, 60);
+  assert.deepEqual(summary.overlay, {
+    hidden: false, className: "x".repeat(200), width: 200, height: 100,
+    visibility: "visible", display: "block",
+  });
+  assert.deepEqual(summary.target, { selector, count: 3, visible: 2, enabled: 1 });
+  assert.equal(summary.actions.length, 80);
+  assert.deepEqual(summary.actions.slice(0, 3), [
+    { action: "brief", id: "brief", disabled: false, visible: true, enabled: true },
+    { action: "locked", id: "locked", disabled: true, visible: true, enabled: false },
+    { action: "hidden", id: "hidden", disabled: false, visible: false, enabled: false },
+  ]);
+  assert.deepEqual(summary.activeElement, { tag: "BUTTON", action: "brief", id: "brief" });
+});
+
+for (const ready of [true, false]) {
+  test(`waitForOverlayReady handles ${ready ? "readiness" : "timeout with DOM actions"}`, async () => {
+    const selector = "#overlay button";
+    const calls = [];
+    const page = {
+      async evaluate(frame, args) {
+        if (frame === interactionStateFrame) {
+          calls.push("hp");
+          return { hp: 60 };
+        }
+        assert.equal(frame, overlayDomSummaryFrame);
+        assert.deepEqual(args, { selector });
+        calls.push("summary");
+        return { actions: [{ action: "brief" }] };
+      },
+      async waitForFunction(frame, config, options) {
+        assert.equal(frame, overlayWaitFrame);
+        assert.deepEqual(config, { selector, referenceHp: 60, expectedMode: "hub" });
+        assert.deepEqual(options, { polling: "raf", timeout: ready ? 30000 : 25 });
+        calls.push("wait");
+        if (!ready) throw Object.assign(new Error("wait timed out"), { name: "TimeoutError" });
+        return { jsonValue: async () => "ready", dispose: async () => calls.push("dispose") };
+      },
+    };
+    if (ready) {
+      await waitForOverlayReady(page, selector, { expectedMode: "hub" });
+      assert.deepEqual(calls, ["hp", "wait", "dispose"]);
+    } else {
+      await assert.rejects(
+        waitForOverlayReady(page, selector, { expectedMode: "hub", referenceHp: 60, timeout: 25 }),
+        /#overlay button.*expected mode hub.*timeout.*"actions":\[\{"action":"brief"/,
+      );
+      assert.deepEqual(calls, ["wait", "summary"]);
+    }
+  });
+}
 
 test("overlay click decisions bound DOM attempts before fallback", () => {
   for (const [attempt, result, expected] of [
@@ -2218,24 +2333,32 @@ for (const [name, activate, unobstructed, reason] of [
 }
 
 for (const [name, successAttempt, fallbackFails, expected] of [
-  ["retries the DOM click", 2, false, [15000, 3000, "dom", 3000, "dom"]],
-  ["forces one fallback", null, false, [15000, 3000, "dom", 3000, "dom", 3000, "dom", "force"]],
+  ["retries the DOM click", 2, false, [31000, 11000, "dom", 11000, "dom"]],
+  ["forces one fallback", null, false, [30000, 10000, "dom", 10000, "dom", 10000, "dom", "force"]],
   ["captures evidence after fallback fails", null, true,
-    [15000, 3000, "dom", 3000, "dom", 3000, "dom", "force", "evidence"]],
+    [30000, 10000, "dom", 10000, "dom", 10000, "dom", "force", "summary", "evidence"]],
 ]) {
   test(`click() ${name}`, async () => {
     const selector = "#overlay button";
     const calls = [];
+    const options = successAttempt ? { expectedMode: "hub", readyTimeout: 31000, attemptTimeout: 11000 } : {};
     let attempts = 0;
     const page = {
       async waitForFunction(frame, config, { timeout }) {
         assert.equal(frame, overlayWaitFrame);
-        assert.deepEqual(config, { selector, referenceHp: 60 });
+        assert.deepEqual(config, {
+          selector, referenceHp: 60, ...(successAttempt ? { expectedMode: "hub" } : {}),
+        });
         calls.push(timeout);
         return { jsonValue: async () => "ready", dispose: async () => {} };
       },
       async evaluate(frame, args) {
         if (frame === interactionStateFrame) return { mode: "title", hp: 60 };
+        if (frame === overlayDomSummaryFrame) {
+          assert.deepEqual(args, { selector });
+          calls.push("summary");
+          return { actions: [{ action: "brief" }] };
+        }
         assert.equal(frame, overlayClickFrame);
         assert.equal(args.selector, selector);
         if (args.activate === false) {
@@ -2254,7 +2377,7 @@ for (const [name, successAttempt, fallbackFails, expected] of [
             return {
               first: () => ({
                 async click(options) {
-                  assert.deepEqual(options, { force: true, timeout: 3000 });
+                  assert.deepEqual(options, { force: true, timeout: 10000 });
                   calls.push("force");
                   if (fallbackFails) throw Error("fallback failed");
                 },
@@ -2265,13 +2388,61 @@ for (const [name, successAttempt, fallbackFails, expected] of [
       },
     };
     if (fallbackFails) {
-      await assert.rejects(click(page, selector), /#overlay button.*obstructed.*title.*fallback failed/);
+      await assert.rejects(
+        click(page, selector, options),
+        /#overlay button.*"dom":.*"action":"brief".*obstructed.*title.*fallback failed/,
+      );
     } else {
-      await click(page, selector);
+      await click(page, selector, options);
     }
     assert.deepEqual(calls, expected);
   });
 }
+
+test("click() includes DOM actions when the initial wait times out without a retry", async () => {
+  const selector = "#overlay button";
+  const page = {
+    async waitForFunction(frame, config, options) {
+      assert.equal(frame, overlayWaitFrame);
+      assert.deepEqual(config, { selector, referenceHp: 60, expectedMode: "hub" });
+      assert.deepEqual(options, { polling: "raf", timeout: 25 });
+      throw Object.assign(new Error("wait timed out"), { name: "TimeoutError" });
+    },
+    async evaluate(frame, args) {
+      if (frame === interactionStateFrame) return { mode: "hub", hp: 60 };
+      assert.equal(frame, overlayDomSummaryFrame);
+      assert.deepEqual(args, { selector });
+      return { actions: [{ action: "brief" }] };
+    },
+  };
+  await assert.rejects(
+    click(page, selector, { expectedMode: "hub", readyTimeout: 25 }),
+    /#overlay button.*expected mode hub.*timeout.*"action":"brief"/,
+  );
+});
+
+test("click() re-waits and evaluates a fresh click after its evaluation times out", async () => {
+  const selector = "#overlay button";
+  const calls = [];
+  const page = {
+    async waitForFunction(frame, config, { timeout }) {
+      assert.equal(frame, overlayWaitFrame);
+      assert.deepEqual(config, { selector, referenceHp: 60 });
+      calls.push(timeout);
+      return { jsonValue: async () => "ready", dispose: async () => {} };
+    },
+    async evaluate(frame, args) {
+      if (frame === interactionStateFrame) return { mode: "hub", hp: 60 };
+      assert.equal(frame, overlayClickFrame);
+      assert.deepEqual(args, { selector, activate: true });
+      calls.push("dom");
+      if (calls.length === 3) return new Promise(() => {});
+      return { clicked: true };
+    },
+  };
+  await click(page, selector, { evaluateTimeout: 5 });
+  assert.deepEqual(calls, [30000, 10000, "dom", 10000, "dom"]);
+});
 
 test("interaction retry accepts either switch panel and stops immediately on death", async () => {
   for (const [reasons, expectedPresses] of [[["hp-drop", "parley"], 2], [["dead"], 1]]) {

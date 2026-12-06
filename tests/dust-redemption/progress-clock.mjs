@@ -706,10 +706,12 @@ export function overlayClickDecision(attempt, result) {
   return attempt < 3 ? "retry" : "fallback";
 }
 
-export function overlayWaitDecision({ visible, enabled }, d, referenceHp) {
+export function overlayWaitDecision(
+  { visible, enabled, overlayVisible = true, modeMatches = true }, d, referenceHp,
+) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (referenceHp - d.player?.hp >= 15) return "watchdog";
-  return visible && enabled ? "ready" : false;
+  return visible && enabled && overlayVisible && modeMatches ? "ready" : false;
 }
 
 export function shouldPauseForDamage(referenceHp, hp, replans) {

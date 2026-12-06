@@ -374,18 +374,72 @@ export function interactionWaitFrame(
 const steeringMouseHeld = new WeakSet();
 
 // Keep the decision in sync with overlayWaitDecision for Playwright serialization.
-export function overlayWaitFrame({ selector, referenceHp }, d = dustDiagnostics()) {
+export function overlayWaitFrame({ selector, referenceHp, expectedMode }, d = dustDiagnostics()) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (referenceHp - d.player?.hp >= 15) return "watchdog";
-  for (const el of document.querySelectorAll(selector)) {
+  if (expectedMode !== undefined && d.mode !== expectedMode) return false;
+  const overlay = document.querySelector("#overlay");
+  if (!overlay || overlay.classList.contains("hidden")) return false;
+  const visible = (el) => {
     const { width, height } = el.getBoundingClientRect();
-    if (width <= 0 || height <= 0 || getComputedStyle(el).visibility !== "visible")
-      continue;
-    const enabled = !el.matches(":disabled") &&
-      el.closest("[aria-disabled]")?.getAttribute("aria-disabled") !== "true";
-    return enabled ? "ready" : false;
+    const { visibility, display } = getComputedStyle(el);
+    return width > 0 && height > 0 && visibility === "visible" && display !== "none";
+  };
+  if (!visible(overlay)) return false;
+  for (const el of document.querySelectorAll(selector)) {
+    if (visible(el) && !el.matches(":disabled") &&
+        !el.closest('[aria-disabled="true"]')) return "ready";
   }
   return false;
+}
+
+// Keep this frame self-contained for Playwright serialization.
+export function overlayDomSummaryFrame({ selector }) {
+  const d = dustDiagnostics();
+  const boundedText = (value, limit = 120) => value?.slice(0, limit) ?? null;
+  const details = (el) => {
+    const { width, height } = el.getBoundingClientRect();
+    const { visibility, display } = getComputedStyle(el);
+    return { width, height, visibility, display };
+  };
+  const control = (el) => {
+    const { width, height, visibility, display } = details(el);
+    const visible = width > 0 && height > 0 && visibility === "visible" && display !== "none";
+    const disabled = el.matches(":disabled") || Boolean(el.closest('[aria-disabled="true"]'));
+    return { disabled, visible, enabled: visible && !disabled };
+  };
+  const overlay = document.querySelector("#overlay");
+  const active = document.activeElement;
+  const matches = document.querySelectorAll(selector);
+  const target = { selector: boundedText(selector, 500), count: matches.length, visible: 0, enabled: 0 };
+  for (const el of matches) {
+    const { visible, enabled } = control(el);
+    target.visible += Number(visible);
+    target.enabled += Number(enabled);
+  }
+  const actions = [];
+  if (overlay) {
+    for (const el of overlay.querySelectorAll("[data-action]")) {
+      actions.push({
+        action: boundedText(el.getAttribute("data-action")), id: boundedText(el.id), ...control(el),
+      });
+      if (actions.length === 80) break;
+    }
+  }
+  return {
+    mode: boundedText(d.mode), hp: d.player?.hp ?? null,
+    overlay: overlay ? {
+      hidden: overlay.classList.contains("hidden"),
+      className: boundedText(overlay.getAttribute("class"), 200),
+      ...details(overlay),
+    } : null,
+    target, actions,
+    activeElement: {
+      tag: boundedText(active?.tagName),
+      action: boundedText(active?.getAttribute("data-action")),
+      id: boundedText(active?.id),
+    },
+  };
 }
 
 // Keep this frame self-contained for Playwright serialization.
@@ -435,19 +489,60 @@ export async function releaseSteeringMouse(p) {
   steeringMouseHeld.delete(p);
 }
 
-export async function click(p, selector, { anchor, retryKey } = {}) {
-  const failed = (reason) => assert.fail(`Overlay control ${selector}: ${reason}`);
+const errorText = (error) => String(error).slice(0, 500);
+
+async function captureOverlayDomSummary(p, selector) {
+  try {
+    return await boundedPromise(p.evaluate(overlayDomSummaryFrame, { selector }), 10000) ?? null;
+  } catch (error) {
+    return errorText(error);
+  }
+}
+
+function overlayConfig(selector, referenceHp, expectedMode) {
+  return { selector, referenceHp, ...(expectedMode === undefined ? {} : { expectedMode }) };
+}
+
+function failOverlay(selector, reason, expectedMode) {
+  const mode = expectedMode === undefined ? "" : ` (expected mode ${expectedMode})`;
+  assert.fail(`Overlay control ${selector}${mode}: ${reason}`);
+}
+
+async function failOverlayWithDom(p, selector, reason, expectedMode) {
+  const dom = await captureOverlayDomSummary(p, selector);
+  failOverlay(selector, `${reason}: ${JSON.stringify({ dom }).slice(0, 3000)}`, expectedMode);
+}
+
+export async function waitForOverlayReady(
+  p, selector, { expectedMode, referenceHp, timeout = 30000 } = {},
+) {
+  if (referenceHp === undefined) referenceHp = (await p.evaluate(interactionStateFrame)).hp;
+  const reason = await waitForInteraction(
+    p, overlayConfig(selector, referenceHp, expectedMode), overlayWaitFrame, timeout,
+  );
+  if (reason === "ready") return;
+  await failOverlayWithDom(p, selector, reason, expectedMode);
+}
+
+export async function click(p, selector, {
+  anchor, retryKey, expectedMode, readyTimeout = 30000, attemptTimeout = 10000,
+  evaluateTimeout = 10000,
+} = {}) {
+  const failed = (reason) => failOverlay(selector, reason, expectedMode);
   let referenceHp;
   for (let attempt = 1; ; attempt++) {
     const before = await p.evaluate(interactionStateFrame);
     referenceHp = before.hp;
     const reason = await waitForInteraction(
-      p, { selector, referenceHp: before.hp }, overlayWaitFrame,
+      p, overlayConfig(selector, referenceHp, expectedMode), overlayWaitFrame, readyTimeout,
     );
     if (reason === "ready") break;
     if (reason === "dead") failed(reason);
 
-    const state = await p.evaluate(interactionStateFrame);
+    const state = reason === "timeout"
+      ? await boundedPromise(p.evaluate(interactionStateFrame), evaluateTimeout).catch(() => null)
+      : await p.evaluate(interactionStateFrame);
+    if (!state) await failOverlayWithDom(p, selector, reason, expectedMode);
     if (state.mode === "dead" || state.hp <= 0) failed("dead");
     const traces = walkTraces.get(p);
     traces?.poll.append(traces.nextId, [{
@@ -459,7 +554,10 @@ export async function click(p, selector, { anchor, retryKey } = {}) {
       const { state: after } = await pressSupply(p);
       if (after.mode === "dead" || after.hp <= 0) failed("dead");
     }
-    if (!anchor || !retryKey || !canRetryInteraction(attempt)) failed(reason);
+    if (!anchor || !retryKey || !canRetryInteraction(attempt)) {
+      if (reason === "timeout") await failOverlayWithDom(p, selector, reason, expectedMode);
+      failed(reason);
+    }
     await walk(p, anchor);
     await p.evaluate(blurActiveElement);
     await p.keyboard.press(retryKey);
@@ -469,15 +567,13 @@ export async function click(p, selector, { anchor, retryKey } = {}) {
   // under Lane 2 CDP/SwiftShader. Page evaluation succeeded before the stall,
   // and the failure snapshot succeeded afterward.
   await releaseSteeringMouse(p);
-  const timeout = 3000;
-  const errorText = (error) => String(error).slice(0, 500);
   const evaluateClick = (activate) =>
-    boundedPromise(p.evaluate(overlayClickFrame, { selector, activate }), timeout);
+    boundedPromise(p.evaluate(overlayClickFrame, { selector, activate }), evaluateTimeout);
   const attempts = [];
   let fallbackError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const reason = await waitForInteraction(
-      p, { selector, referenceHp }, overlayWaitFrame, timeout,
+      p, overlayConfig(selector, referenceHp, expectedMode), overlayWaitFrame, attemptTimeout,
     );
     if (reason === "dead" || reason === "watchdog") failed(reason);
     const result = reason === "ready"
@@ -488,7 +584,9 @@ export async function click(p, selector, { anchor, retryKey } = {}) {
     attempts.push(result ?? { reason: "evaluate-timeout" });
     if (decision === "fallback") {
       try {
-        await p.locator(selector).filter({ visible: true }).first().click({ force: true, timeout });
+        await p.locator(selector).filter({ visible: true }).first().click({
+          force: true, timeout: attemptTimeout,
+        });
         return;
       } catch (error) {
         fallbackError = errorText(error);
@@ -496,11 +594,12 @@ export async function click(p, selector, { anchor, retryKey } = {}) {
     }
   }
 
-  const [control, interaction] = await Promise.all([
+  const [dom, control, interaction] = await Promise.all([
+    captureOverlayDomSummary(p, selector),
     evaluateClick(false).catch((error) => ({ reason: errorText(error) })),
-    boundedPromise(p.evaluate(interactionStateFrame), timeout).catch(() => null),
+    boundedPromise(p.evaluate(interactionStateFrame), evaluateTimeout).catch(() => null),
   ]);
-  const summary = { control: control ?? null, interaction: interaction ?? null, fallbackError, attempts };
+  const summary = { dom, control: control ?? null, interaction: interaction ?? null, fallbackError, attempts };
   const traces = walkTraces.get(p);
   traces?.poll.append(traces.nextId, [{
     ...interaction, event: "overlayClickFailure", selector, summary,
