@@ -3298,6 +3298,32 @@ test("cargo checkpoint waits fail fast to redispatch when no walk plan is active
   }), "passed");
 });
 
+const reachablePrompt = {
+  mode: "playing", hp: 73, latch: null, expected: negotiation, prompt: "E　Negotiate handoff",
+  gap: 0.689, radius: 0.05,
+};
+
+test("a reachable anchor with a matching prompt still plans an approach outside tolerance", () => {
+  assert.equal(walkReplanDecision(reachablePrompt), "plan");
+});
+
+test("a reachable anchor accepts a matching prompt within tolerance", () => {
+  assert.equal(walkReplanDecision({ ...reachablePrompt, gap: 0.05 }), "arrived-prompt");
+});
+
+test("a stale prompt title does not cancel planning within tolerance", () => {
+  assert.equal(walkReplanDecision({
+    ...reachablePrompt, gap: 0.05, prompt: "E　Search crate",
+  }), "plan");
+});
+
+test("prompt bypass keeps planning even when the matching prompt could cancel it", () => {
+  assert.equal(walkReplanDecision({ ...reachablePrompt, ignorePrompt: true }), "plan");
+  assert.equal(walkReplanDecision({
+    ...reachablePrompt, gap: 0.05, ignorePrompt: true,
+  }), "plan");
+});
+
 test("an unreachable anchor accepts its matching interaction prompt", () => {
   assert.equal(walkReplanDecision({
     mode: "playing", hp: 73, expected: negotiation, prompt: "E　Negotiate handoff",

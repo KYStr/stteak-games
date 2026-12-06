@@ -1883,11 +1883,11 @@ async function walkRoute(
   const startRow = { ...walkStartRow(d, target), wallMs };
   traces.poll.append(walkId, [startRow]);
   const anchorGap = (state) => Math.hypot(state.player.x - target.x, state.player.z - target.z);
-  const planningDecision = (state, unreachable = false) => {
+  const planningDecision = (state, unreachable = false, ignorePrompt = false) => {
     const decision = walkReplanDecision({
       hp: state.player?.hp, mode: state.mode, latch: state.walkArrivalLatch,
       expected: expectInteraction, prompt: state.walkPrompt,
-      gap: state.player ? anchorGap(state) : undefined, radius, unreachable,
+      gap: state.player ? anchorGap(state) : undefined, radius, unreachable, ignorePrompt,
     });
     assert.notEqual(decision, "dead", "Walking interrupted: dead");
     return decision;
@@ -1896,6 +1896,9 @@ async function walkRoute(
     traces.poll.append(walkId, [{
       event, reason, simTime: state.challenge?.activeSeconds, hp: state.player?.hp,
       pos: state.player, target,
+      gap: state.player ? anchorGap(state) : undefined,
+      radius,
+      prompt: state.walkPrompt ?? "",
       callSite: "planToAnchor",
       planId: walkId,
       supersedingPlanId: null,
@@ -1906,8 +1909,10 @@ async function walkRoute(
       ...details,
     }]);
   };
-  const planToAnchor = async (state, reason, coverPoints, approachEnd = target, recovery) => {
-    const decision = planningDecision(state);
+  const planToAnchor = async (
+    state, reason, coverPoints, approachEnd = target, recovery, promptBypass = false,
+  ) => {
+    const decision = planningDecision(state, false, promptBypass);
     if (decision !== "plan") {
       tracePlanning("walkPlanCancelled", state, reason, { decision });
       return { state, outcome: "complete", decision };
@@ -1930,7 +1935,7 @@ async function walkRoute(
       if (!(error instanceof NoReachableRouteError) || (!expectInteraction && !coverPoints)) throw error;
       // The page can reach the anchor while the synchronous route search runs.
       state = await readPlanningState();
-      const fallback = planningDecision(state, true);
+      const fallback = planningDecision(state, true, promptBypass);
       if (fallback !== "cover") {
         tracePlanning("unreachableAnchorFallback", state, reason, { decision: fallback });
         return { state, outcome: "complete", decision: fallback };
@@ -1959,8 +1964,11 @@ async function walkRoute(
   }
   referenceHp ??= d.player?.hp;
   let initialPlan;
+  let promptBypass = false;
   for (let attempt = 0;; attempt++) {
-    initialPlan = await planToAnchor(d, replans ? "retry" : "initial", replans ? [] : undefined);
+    initialPlan = await planToAnchor(
+      d, replans ? "retry" : "initial", replans ? [] : undefined, target, undefined, promptBypass,
+    );
     if (!initialPlan.outcome) break;
     const redispatch = initialPlanRedispatchDecision({
       decision: initialPlan.decision,
@@ -1970,10 +1978,11 @@ async function walkRoute(
     });
     if (redispatch === "complete") return;
     assert.equal(redispatch, "redispatch", "initial walk plan cancelled before dispatch");
+    promptBypass = true;
     tracePlanning("walkPlanRedispatch", initialPlan.state, "initial", {
       decision: initialPlan.decision,
       attempt: attempt + 1,
-      gap: anchorGap(initialPlan.state),
+      promptBypass,
     });
     d = await readPlanningState();
   }

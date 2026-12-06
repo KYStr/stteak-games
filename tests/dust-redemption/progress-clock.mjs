@@ -563,15 +563,16 @@ export function arrivalLatchAccepted(latch) {
 }
 
 export function walkReplanDecision({
-  hp, mode, latch, expected, prompt = "", gap, radius, unreachable = false,
+  hp, mode, latch, expected, prompt = "", gap, radius, unreachable = false, ignorePrompt = false,
 }) {
   if (mode === "dead" || hp <= 0) return "dead";
   if (hp > 0) {
-    const latchGapOk =
+    const arrivalGapOk =
       gap === undefined || radius === undefined || gap <= Math.max(radius, 0.06);
-    if (arrivalLatchAccepted(latch) && latchGapOk) return "arrived-latch";
+    if (arrivalLatchAccepted(latch) && arrivalGapOk) return "arrived-latch";
     if (expected?.modes.includes(mode)) return "arrived-mode";
-    if (arrivalInteractDecision(expected, prompt, 0, mode) === "fire")
+    if (!ignorePrompt && (unreachable || arrivalGapOk) &&
+        arrivalInteractDecision(expected, prompt, 0, mode) === "fire")
       return "arrived-prompt";
     if (unreachable && expected && gap <= radius) return "arrived-radius";
   }
