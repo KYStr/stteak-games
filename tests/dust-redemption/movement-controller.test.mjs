@@ -53,7 +53,11 @@ import {
   captureFailureDue,
   capturePrewarmDecision,
   captureReadinessDecision,
+  captureVerificationDecision,
   keyboardKeysForVector,
+  keyboardBurstMs,
+  updateKeyboardMsPerMeter,
+  keyboardWaypointObservation,
   ackLatencyFailureDue,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -818,6 +822,42 @@ test("capture readiness requires a playable mode and a visible, unobstructed pad
     [{}, "ready"],
     [{ mode: "town-walk" }, "ready"],
   ]) assert.equal(captureReadinessDecision(readyCaptureSurface(null, overrides)), decision);
+});
+
+test("capture verification falls back to surface evidence when status times out", () => {
+  assert.deepEqual(captureVerificationDecision({
+    status: undefined, surface: readyCaptureSurface(7), mode: "playing",
+  }), { captured: true, pointerId: 7, mode: "playing", reason: "captured" });
+  assert.deepEqual(captureVerificationDecision({
+    status: { pointerId: 3 }, surface: undefined, mode: "town-walk",
+  }), { captured: true, pointerId: 3, mode: "town-walk", reason: "captured" });
+  assert.deepEqual(captureVerificationDecision({}),
+    { captured: false, pointerId: null, mode: null, reason: "status-timeout" });
+  assert.equal(captureVerificationDecision({
+    status: { arrivalPending: true }, surface: readyCaptureSurface(null), mode: "playing",
+  }).reason, "arrival");
+});
+
+test("keyboard bursts are short, adaptive, and waypoint observations detect oscillation", () => {
+  assert.equal(keyboardBurstMs(0.75), 27);
+  assert.equal(keyboardBurstMs(10), 120);
+  assert.equal(keyboardBurstMs(0), 8);
+  assert.equal(updateKeyboardMsPerMeter(45, 7 / 3, 105), 45);
+  assert.equal(updateKeyboardMsPerMeter(45, 0, 105), 45);
+  assert.equal(updateKeyboardMsPerMeter(45, 0.1, 105), 200);
+
+  let observation = keyboardWaypointObservation(undefined, { segment: 0, gap: 0.75, simTime: 0 });
+  assert.equal(observation.decision, "progress");
+  observation = keyboardWaypointObservation(observation.state, { segment: 0, gap: 0.7, simTime: 0.5 });
+  assert.equal(observation.decision, "progress");
+  observation = keyboardWaypointObservation(observation.state, { segment: 0, gap: 1.4, simTime: 1 });
+  assert.equal(observation.decision, "regress");
+  observation = keyboardWaypointObservation(observation.state, { segment: 0, gap: 1.5, simTime: 1.5 });
+  assert.equal(observation.decision, "oscillation");
+  observation = keyboardWaypointObservation(observation.state, { segment: 1, gap: 0.4, simTime: 2 });
+  assert.equal(observation.decision, "advance");
+  observation = keyboardWaypointObservation(observation.state, { segment: 1, gap: 0.4, simTime: 4.1 });
+  assert.equal(observation.decision, "stall");
 });
 
 for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {

@@ -36,7 +36,11 @@ import {
   pressureWatchdogDue,
   capturePrewarmDecision,
   captureReadinessDecision,
+  captureVerificationDecision,
   keyboardKeysForVector,
+  keyboardBurstMs,
+  updateKeyboardMsPerMeter,
+  keyboardWaypointObservation,
   ackLatencyFailureDue,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -2047,9 +2051,12 @@ async function walkRoute(
     };
     const heldKeys = new Set();
     let keyGap = null;
+    let keyboardMsPerMeter = 45;
+    let lastKeyboardBurst = null;
     const traceKeys = () => traces.page.append(walkId, [{
       event: "fallbackKeyState", simTime: d.challenge?.activeSeconds,
-      gap: keyGap, keys: [...heldKeys],
+      gap: keyGap, keys: [...heldKeys], heldMs: lastKeyboardBurst?.heldMs ?? null,
+      msPerMeter: keyboardMsPerMeter,
     }]);
     const releaseKeys = async () => {
       if (!heldKeys.size) return;
@@ -2066,15 +2073,19 @@ async function walkRoute(
       const dz = point.z - d.player.z;
       keyGap = Math.hypot(dx, dz);
       const keys = pace > 0 ? keyboardKeysForVector(dx, dz, d.camera) : [];
+      const heldMs = keys.length
+        ? Math.max(8, keyboardBurstMs(keyGap, keyboardMsPerMeter, maxMs) * pace)
+        : maxMs;
+      lastKeyboardBurst = keys.length
+        ? { pos: { x: d.player.x, z: d.player.z }, heldMs, target: { x: point.x, z: point.z } }
+        : null;
       try {
         for (const key of keys) {
           heldKeys.add(key);
           await p.keyboard.down(key);
         }
         if (heldKeys.size) traceKeys();
-        await p.waitForTimeout(keys.length
-          ? Math.max(8, Math.min(maxMs, keyGap * 140) * pace)
-          : maxMs);
+        await p.waitForTimeout(heldMs);
       } finally {
         await releaseKeys();
       }
@@ -2099,11 +2110,22 @@ async function walkRoute(
       return stopped;
     };
     const runKeyboardSteering = async () => {
-      const progress = new WaypointProgress();
       const budgetFor = segmentBudget();
       let bestRemaining = Infinity,
         overshooting = false,
         neutralizedForOvershoot = false;
+      let keyboardWaypointState;
+      const calibrateKeyboard = () => {
+        if (!lastKeyboardBurst || !d.player) return;
+        const displacement = Math.hypot(
+          d.player.x - lastKeyboardBurst.pos.x,
+          d.player.z - lastKeyboardBurst.pos.z,
+        );
+        keyboardMsPerMeter = updateKeyboardMsPerMeter(
+          keyboardMsPerMeter, displacement, lastKeyboardBurst.heldMs,
+        );
+        lastKeyboardBurst = null;
+      };
       const keyboardRecoveryTarget = (lookahead) => {
         if (!recoveryKeyboard || !d.player) return null;
         const pos = { x: d.player.x, z: d.player.z };
@@ -2125,6 +2147,7 @@ async function walkRoute(
       while (route.length > 1) {
         let reading = await poll();
         d = reading.state;
+        calibrateKeyboard();
         let recoveryTarget = keyboardRecoveryTarget(reading.steering?.lookahead);
         if (expectInteraction && planningDecision(d) !== "plan") return "complete";
         if (completedEscortWaypoint(d, target)) {
@@ -2141,6 +2164,7 @@ async function walkRoute(
           await releaseKeys();
           reading = await poll();
           d = reading.state;
+          calibrateKeyboard();
           recoveryTarget = keyboardRecoveryTarget(reading.steering?.lookahead);
           if (expectInteraction && planningDecision(d) !== "plan") return "complete";
           if (completedEscortWaypoint(d, target)) {
@@ -2170,13 +2194,18 @@ async function walkRoute(
         } catch (error) {
           throw withTrace(error);
         }
-        // Projected route distance can hit zero while the player still
-        // needs to close the gap after passing the endpoint.
-        const stalled = progress.observe(
-          Math.max(remaining, distToArrival),
-          d.challenge.activeSeconds,
-          { suspended: suspended || resumed },
+        const activeWaypoint = route[nearest.segment + 1] ?? route.at(-1);
+        const waypointGap = Math.hypot(
+          activeWaypoint.x - d.player.x, activeWaypoint.z - d.player.z,
         );
+        const observation = suspended || resumed
+          ? { decision: "hold", state: keyboardWaypointState }
+          : keyboardWaypointObservation(keyboardWaypointState, {
+            segment: nearest.segment, gap: waypointGap,
+            simTime: d.challenge.activeSeconds,
+          });
+        keyboardWaypointState = observation.state;
+        const stalled = observation.decision === "stall";
         if (action === "wait") {
           await releaseKeys();
           await p.waitForTimeout(180);
@@ -2193,6 +2222,7 @@ async function walkRoute(
           if (await replanOriginal("keyboard-fallback-resume")) return "complete";
           bestRemaining = Infinity;
           overshooting = neutralizedForOvershoot = false;
+          keyboardWaypointState = undefined;
           continue;
         }
         bestRemaining = Math.min(bestRemaining, remaining);
@@ -2206,6 +2236,11 @@ async function walkRoute(
         }
         if (stalled && !recovering) {
           await releaseKeys();
+          traces.page.append(walkId, [{
+            event: "keyboardRecovery", decision: "stall", segment: nearest.segment,
+            waypoint: activeWaypoint, waypointGap, remainingDistance: remaining,
+            simTime: d.challenge.activeSeconds, pos: { x: d.player.x, z: d.player.z },
+          }]);
           if (!canReplanWalk(replans)) {
             const full = await snapshot(p);
             throw withTrace(
@@ -2218,7 +2253,24 @@ async function walkRoute(
           retry = true;
           break;
         }
-        await keyBurst(recoveryTarget ?? lookahead, 120,
+        let steeringTarget = recoveryTarget ??
+          (nearest.distance > 0.5 ? lookahead : activeWaypoint);
+        if (observation.decision === "oscillation") {
+          await releaseKeys();
+          const skipped = route[nearest.segment + 2] ?? activeWaypoint;
+          traces.page.append(walkId, [{
+            event: "keyboardRecovery", decision: "oscillation", segment: nearest.segment,
+            waypoint: activeWaypoint, skippedWaypoint: skipped, waypointGap,
+            remainingDistance: remaining, simTime: d.challenge.activeSeconds,
+            pos: { x: d.player.x, z: d.player.z },
+          }]);
+          steeringTarget = skipped;
+          keyboardWaypointState = {
+            ...keyboardWaypointState, regressions: 0, bestGap: waypointGap,
+            lastImprovementSim: d.challenge.activeSeconds,
+          };
+        }
+        await keyBurst(steeringTarget, 120,
           recoveryTarget ? 1 : decision?.paceScale ?? 1, true);
       }
     };
@@ -2231,19 +2283,28 @@ async function walkRoute(
       let recoveryBacktrack;
       let ack, captureInput, capturePending, captureFailure;
       let capturePresses = 0, captureCycle = 0, captureReinstalled = false;
-      let captureAttempts = 0;
+      let captureAttempts = 0, captureStatusTimeouts = 0;
       let readinessDeadline;
-      const captureMode = (mode) => mode === "playing" || mode === "town-walk";
+      const boundedEvaluate = async (read, timeoutMs = monitorTimeoutMs) => {
+        const started = Date.now();
+        const value = await boundedPromise(p.evaluate(read), timeoutMs);
+        const elapsedMs = Date.now() - started;
+        return { value, elapsedMs, timeoutMs, timedOut: value === undefined };
+      };
       const attemptCapture = async (phase, generation, monitorCycle) => {
-        const surface = await boundedPromise(p.evaluate(pageCaptureSurfaceStatus), 150);
+        const surfaceRead = await boundedEvaluate(pageCaptureSurfaceStatus);
         if (generation !== commandGeneration) return;
+        const surface = surfaceRead.value;
         const reason = captureReadinessDecision(surface);
         const row = {
           event: "captureAttempt", phase, ...(monitorCycle === undefined ? {} : { monitorCycle }),
-          mode: surface?.mode ?? null, element: surface?.element ?? null,
+          mode: surface?.mode ?? d.mode ?? null, element: surface?.element ?? null,
           pointerId: surface?.pointerId ?? null, captured: false, inputMethod: null,
           canvasVisible: surface?.canvasVisible ?? false, padVisible: surface?.padVisible ?? false,
-          reason, simTime: d.challenge.activeSeconds,
+          padHit: surface?.padHit ?? false, point: surface?.point ?? null,
+          padRect: surface?.padRect ?? null, stopReason: surface?.stopReason ?? null,
+          surfaceElapsedMs: surfaceRead.elapsedMs, surfaceTimedOut: surfaceRead.timedOut,
+          timeoutMs: surfaceRead.timeoutMs, reason, simTime: d.challenge.activeSeconds,
         };
         if (reason !== "ready") {
           traces.page.append(walkId, [row]);
@@ -2260,16 +2321,22 @@ async function walkRoute(
           capturePresses++;
           row.inputMethod = await pressSteeringMouse(p, surface.point);
         }
-        const [status, verifiedSurface] = await Promise.all([
-          boundedPromise(p.evaluate(pageSteeringStatus), 150),
-          boundedPromise(p.evaluate(pageCaptureSurfaceStatus), 150),
+        const [statusRead, verifiedRead] = await Promise.all([
+          boundedEvaluate(pageSteeringStatus),
+          boundedEvaluate(pageCaptureSurfaceStatus),
         ]);
-        row.mode = verifiedSurface?.mode ?? null;
-        row.pointerId = status?.pointerId ?? null;
-        row.captured = row.pointerId != null && captureMode(row.mode);
-        const arriving = status?.arrived || status?.arrivalPending ||
-          arrivalLatchAccepted(status?.arrivalLatch);
-        row.reason = row.captured ? "captured" : arriving ? "arrival" : "unconfirmed";
+        const verification = captureVerificationDecision({
+          status: statusRead.value, surface: verifiedRead.value, mode: d.mode,
+        });
+        row.mode = verification.mode;
+        row.pointerId = verification.pointerId;
+        row.captured = verification.captured;
+        row.reason = verification.reason;
+        row.statusElapsedMs = statusRead.elapsedMs;
+        row.statusTimedOut = statusRead.timedOut;
+        row.verifiedSurfaceElapsedMs = verifiedRead.elapsedMs;
+        row.verifiedSurfaceTimedOut = verifiedRead.timedOut;
+        row.verifiedElement = verifiedRead.value?.element ?? null;
         traces.page.append(walkId, [row]);
         return row;
       };
@@ -2280,10 +2347,20 @@ async function walkRoute(
           if (generation !== commandGeneration || !attempt) return;
           if (attempt.captured || attempt.reason === "arrival") {
             capturePending = false;
+            captureStatusTimeouts = 0;
           } else if (!captureReinstalled && (attempt.reason === "controller-missing" ||
               (attempt.inputMethod && ack?.captured === false))) {
             captureReinstalled = true;
             commandPath(true, true);
+          } else if (attempt.reason === "status-timeout" && !attempt.inputMethod) {
+            captureStatusTimeouts++;
+            if (captureStatusTimeouts >= 6) {
+              traces.page.append(walkId, [{
+                event: "captureFailure", reason: attempt.reason, simTime: d.challenge.activeSeconds,
+                statusTimeouts: captureStatusTimeouts,
+              }]);
+              markCaptureFailure();
+            }
           } else if (capturePresses >= 3 || Date.now() >= readinessDeadline) {
             traces.page.append(walkId, [{
               event: "captureFailure", reason: attempt.reason, simTime: d.challenge.activeSeconds,
@@ -2349,6 +2426,7 @@ async function walkRoute(
         capturePending = captureReinstall;
         if (!captureReinstall) {
           capturePresses = 0;
+          captureStatusTimeouts = 0;
           captureReinstalled = false;
           readinessDeadline = Date.now() + 2 * monitorTimeoutMs;
         }
@@ -2406,10 +2484,13 @@ async function walkRoute(
         }
       };
       const prewarm = async (phase) => {
-        const status = await boundedPromise(p.evaluate(pageSteeringStatus), 150);
+        const statusRead = await boundedEvaluate(pageSteeringStatus);
+        const status = statusRead.value;
         const decision = capturePrewarmDecision(status);
         traces.page.append(walkId, [{
           event: "capturePrewarm", phase, decision, pointerId: status?.pointerId ?? null,
+          statusElapsedMs: statusRead.elapsedMs, statusTimedOut: statusRead.timedOut,
+          timeoutMs: statusRead.timeoutMs,
           simTime: d.challenge.activeSeconds, hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
         }]);
         return decision;

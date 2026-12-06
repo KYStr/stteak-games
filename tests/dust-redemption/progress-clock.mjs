@@ -659,6 +659,65 @@ export function capturePrewarmDecision(status) {
   return Number.isFinite(status.ticks) ? "press" : "install";
 }
 
+export function captureVerificationDecision({ status, surface, mode } = {}) {
+  const pointerId = status?.pointerId ?? surface?.pointerId ?? null;
+  const effectiveMode = surface?.mode ?? mode ?? null;
+  const captured = pointerId != null &&
+    (effectiveMode === "playing" || effectiveMode === "town-walk");
+  if (captured) return { captured, pointerId, mode: effectiveMode, reason: "captured" };
+  const arriving = status?.arrived || status?.arrivalPending ||
+    arrivalLatchAccepted(status?.arrivalLatch);
+  if (arriving) return { captured, pointerId, mode: effectiveMode, reason: "arrival" };
+  if (!status && !surface)
+    return { captured, pointerId, mode: effectiveMode, reason: "status-timeout" };
+  return { captured, pointerId, mode: effectiveMode, reason: "unconfirmed" };
+}
+
+export function keyboardBurstMs(gap, msPerMeter = 45, maxMs = 120) {
+  if (!Number.isFinite(gap) || gap <= 0) return 8;
+  const rate = Number.isFinite(msPerMeter) && msPerMeter > 0 ? msPerMeter : 45;
+  const cap = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : 120;
+  return Math.max(8, Math.min(cap, gap * rate * 0.8));
+}
+
+export function updateKeyboardMsPerMeter(current, displacement, heldMs) {
+  const fallback = Number.isFinite(current) && current > 0 ? current : 45;
+  if (!Number.isFinite(displacement) || displacement <= 0 ||
+      !Number.isFinite(heldMs) || heldMs <= 0) return fallback;
+  const observed = heldMs / displacement;
+  if (!Number.isFinite(observed) || observed <= 0) return fallback;
+  return Math.max(8, Math.min(200, observed));
+}
+
+export function keyboardWaypointObservation(state, { segment, gap, simTime } = {}) {
+  const safeGap = Number.isFinite(gap) ? gap : Infinity;
+  const safeSegment = Number.isFinite(segment) ? segment : 0;
+  const safeSim = Number.isFinite(simTime) ? simTime : 0;
+  if (!state || safeSegment > state.segment) {
+    return {
+      decision: state ? "advance" : "progress",
+      state: { segment: safeSegment, bestGap: safeGap, regressions: 0, lastImprovementSim: safeSim },
+    };
+  }
+  if (safeGap < state.bestGap - 0.015) {
+    return {
+      decision: "progress",
+      state: { segment: safeSegment, bestGap: safeGap, regressions: 0, lastImprovementSim: safeSim },
+    };
+  }
+  if (safeGap > state.bestGap + 0.5) {
+    const regressions = (state.regressions ?? 0) + 1;
+    return {
+      decision: regressions >= 2 ? "oscillation" : "regress",
+      state: { ...state, segment: safeSegment, regressions },
+    };
+  }
+  if (safeSim - (state.lastImprovementSim ?? safeSim) >= 2) {
+    return { decision: "stall", state: { ...state, segment: safeSegment } };
+  }
+  return { decision: "hold", state: { ...state, segment: safeSegment } };
+}
+
 export function captureFailureDue(ackCaptured, pointerId) {
   return ackCaptured === false && pointerId == null;
 }
