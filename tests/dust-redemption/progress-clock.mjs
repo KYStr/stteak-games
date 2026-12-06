@@ -267,6 +267,140 @@ export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
   return { nearest, lookahead, distToArrival, pressure };
 }
 
+// Keep the page decision self-contained so Playwright can serialize it.
+export function steeringDecision(path, pos, simCycleWorst, pushing = false) {
+  const arrivalTolerance = 0.06;
+  const cornerMargin = 0.3;
+
+  function nearestPathPoint(path, pos) {
+    const start = path[0];
+    let nearest = { ...start, segment: 0, along: 0, distance: Infinity };
+    let pathLength = 0;
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1],
+        b = path[i];
+      const dx = b.x - a.x,
+        dz = b.z - a.z;
+      const length = Math.hypot(dx, dz);
+      if (length === 0) continue;
+      const fraction = Math.max(
+        0,
+        Math.min(1, ((pos.x - a.x) * dx + (pos.z - a.z) * dz) / length ** 2),
+      );
+      const x = a.x + fraction * dx,
+        z = a.z + fraction * dz;
+      const distance = Math.hypot(pos.x - x, pos.z - z);
+      if (distance <= nearest.distance)
+        nearest = {
+          x,
+          z,
+          segment: i - 1,
+          along: pathLength + fraction * length,
+          distance,
+        };
+      pathLength += length;
+    }
+    if (nearest.distance === Infinity)
+      nearest.distance = Math.hypot(pos.x - start.x, pos.z - start.z);
+    return { ...nearest, remainingDistance: pathLength - nearest.along };
+  }
+
+  function distanceToPathTurn(path, nearest) {
+    let distance = 0;
+    let from = nearest;
+    for (let i = nearest.segment + 1; i < path.length - 1; i++) {
+      const a = path[i - 1],
+        turn = path[i],
+        b = path[i + 1];
+      const dx = turn.x - a.x,
+        dz = turn.z - a.z;
+      const nextX = b.x - turn.x,
+        nextZ = b.z - turn.z;
+      distance += Math.hypot(turn.x - from.x, turn.z - from.z);
+      if (
+        Math.abs(dx * nextZ - dz * nextX) >
+          1e-10 * Math.hypot(dx, dz) * Math.hypot(nextX, nextZ) ||
+        dx * nextX + dz * nextZ < 0
+      )
+        return distance;
+      from = turn;
+    }
+    return Infinity;
+  }
+
+  function lookaheadPoint(
+    path,
+    pos,
+    length,
+    nearest = nearestPathPoint(path, pos),
+  ) {
+    const turn = distanceToPathTurn(path, nearest);
+    let ahead = turn < length ? Math.min(length, turn + cornerMargin) : length;
+    let from = nearest;
+    for (let i = nearest.segment + 1; i < path.length; i++) {
+      const to = path[i];
+      const dx = to.x - from.x,
+        dz = to.z - from.z;
+      const distance = Math.hypot(dx, dz);
+      if (distance > ahead)
+        return {
+          x: from.x + (dx * ahead) / distance,
+          z: from.z + (dz * ahead) / distance,
+        };
+      ahead -= distance;
+      from = to;
+    }
+    const { x, z } = path.at(-1);
+    return { x, z };
+  }
+
+  function purePursuitPressure(
+    distToArrival,
+    simCycleWorst,
+    pushing = false,
+  ) {
+    if (distToArrival === 0) return 0;
+    const travel =
+      distToArrival > 1 ? distToArrival + 0.5 : 1.5 * distToArrival;
+    return Math.min(pushing ? 0.4 : 1, travel / (5 * simCycleWorst));
+  }
+
+  const nearest = nearestPathPoint(path, pos);
+  const length = Math.max(0.75, Math.min(2, 2.5 * simCycleWorst));
+  const lookahead = lookaheadPoint(path, pos, length, nearest);
+  const end = path.at(-1);
+  const distToArrival = Math.hypot(end.x - pos.x, end.z - pos.z);
+  let pressure = purePursuitPressure(distToArrival, simCycleWorst, pushing);
+  const correctingLateralError =
+    nearest.remainingDistance > 0 && nearest.distance > arrivalTolerance;
+  if (Number.isFinite(distanceToPathTurn(path, nearest)) || correctingLateralError) {
+    const steeringGap = Math.hypot(lookahead.x - pos.x, lookahead.z - pos.z);
+    pressure = Math.min(pressure, steeringGap / (5 * simCycleWorst));
+  }
+  return {
+    nearest,
+    lookahead,
+    distToArrival,
+    pressure,
+    arrived: distToArrival <= arrivalTolerance,
+  };
+}
+
+export function shouldFallbackPageSteering({
+  monitorCycles,
+  displacement,
+  pageTicks,
+  pointerId,
+}) {
+  // A captured pointer gets at least one tick to move. A missing trusted
+  // pointer can never steer, even if the interval has yet to run.
+  return (
+    monitorCycles >= 3 &&
+    displacement < 0.05 &&
+    (pageTicks > 0 || pointerId == null)
+  );
+}
+
 export class WaypointProgress {
   observe(gap, sim, { suspended = false } = {}) {
     if (this.bestGap === undefined || this.bestGap - gap >= 0.015) {

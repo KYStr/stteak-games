@@ -1,11 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { movementFieldsOf, walk } from "./driver.mjs";
+import { runInNewContext } from "node:vm";
+import {
+  movementFieldsOf,
+  pageSteeringInstall,
+  pageSteeringSetPaused,
+  pageSteeringStatus,
+  pageSteeringStop,
+  walk,
+} from "./driver.mjs";
 import {
   lookaheadPoint,
   nearestPathPoint,
   purePursuitPressure,
   pursuitSteering,
+  shouldFallbackPageSteering,
+  steeringDecision,
   remainingPathDistance,
   overshootRecovery,
   pollAwarePressure,
@@ -386,12 +396,28 @@ test("poll interval gives equal weight to the previous EMA and the new sample", 
   assert.equal(updatePollInterval(updatePollInterval(first, 2.5), 0.5), 1);
 });
 
-for (const initialCycle of [0.7, 4.833]) {
-  test(`analog driver settles with a ${initialCycle}s first deflected cycle`, async (t) => {
+function declinedPageSteering(read) {
+  if (read === pageSteeringInstall)
+    return { active: false, reason: "test-fallback" };
+  if ([pageSteeringStop, pageSteeringStatus, pageSteeringSetPaused].includes(read))
+    return {};
+}
+
+for (const { initialCycle, noTrustedPointer } of [
+  { initialCycle: 0.7 },
+  { initialCycle: 4.833 },
+  { initialCycle: 0.7, noTrustedPointer: true },
+]) {
+  const name = noTrustedPointer
+    ? "analog driver falls back after three monitor polls without a trusted pointer"
+    : `analog driver settles with a ${initialCycle}s first deflected cycle`;
+  test(name, async (t) => {
     let wall = 0,
       x = 0,
       pointerX = 50,
-      movementPolls = 0;
+      movementPolls = 0,
+      monitorPolls = 0,
+      monitoring = false;
     t.mock.method(Date, "now", () => wall);
     const activePolls = [];
     const page = {
@@ -407,8 +433,23 @@ for (const initialCycle of [0.7, 4.833]) {
         up: async () => {},
       },
       waitForTimeout: async () => {},
-      evaluate: async (read) => {
-        if (read === movementFieldsOf) {
+      evaluate: async (read, payload) => {
+        if (noTrustedPointer && read === pageSteeringInstall) {
+          monitoring = true;
+          return { active: true, armed: true };
+        }
+        if (monitoring && read === pageSteeringStatus)
+          return { ticks: 0, pressuredTicks: 0, pointerId: null };
+        if (monitoring && read === pageSteeringStop) {
+          assert.equal(payload, "fallback");
+          monitoring = false;
+          return { trace: [] };
+        }
+        const pageSteering = declinedPageSteering(read);
+        if (pageSteering) return pageSteering;
+        if (monitoring && read === movementFieldsOf) {
+          assert.ok(++monitorPolls <= 3);
+        } else if (read === movementFieldsOf) {
           assert.ok(++movementPolls <= 20);
           const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
           activePolls.push(pressure);
@@ -430,6 +471,7 @@ for (const initialCycle of [0.7, 4.833]) {
       },
     };
     await walk(page, { x: 0.75, z: 0 }, 0);
+    assert.equal(monitorPolls, noTrustedPointer ? 3 : 0);
     assert.equal(activePolls[0], 0);
     assert.ok(activePolls.length > 2);
     assert.ok(activePolls[1] > 0);
@@ -450,6 +492,8 @@ for (const failure of ["budget error", "death assertion"]) {
       mouse: { move: async () => {}, down: async () => {}, up: async () => {} },
       waitForTimeout: async () => {},
       evaluate: async (read) => {
+        const pageSteering = declinedPageSteering(read);
+        if (pageSteering) return pageSteering;
         const movement = read === movementFieldsOf;
         const sim = movement ? ++polls / 8 : 0;
         const state = {
@@ -476,6 +520,7 @@ for (const failure of ["budget error", "death assertion"]) {
       } else {
         assert.match(error.message, /analog movement: simulation budget exceeded/);
       }
+      assert.equal(error.pageSteeringFallback, true);
       assert.ok(polls > 200);
       assert.equal(error.pollTrace.length, 200);
       for (const poll of error.pollTrace) {
@@ -519,4 +564,230 @@ test("deliberate waits give a fresh two-second window on resume", () => {
   assert.equal(progress.observe(0.2, 8), false);
   assert.equal(progress.observe(0.2, 9.99), false);
   assert.equal(progress.observe(0.2, 10), true);
+});
+
+function pageStep(player, decision, delta) {
+  const dx = decision.lookahead.x - player.x;
+  const dz = decision.lookahead.z - player.z;
+  const travel = 5 * decision.pressure * delta;
+  const length = Math.hypot(dx, dz);
+  return {
+    x: player.x + (dx / length) * travel,
+    z: player.z + (dz / length) * travel,
+  };
+}
+
+function simulatePageSteering(path, deltas) {
+  const decide = runInNewContext(`(${steeringDecision.toString()})`);
+  const route = [path[0], ...subdividePath(path)];
+  const progress = new WaypointProgress();
+  const samples = [];
+  const fastTick = 0.05 * 9.6;
+  let player = path[0], sim = 0, ema, worst = 0.5;
+  for (let tick = 0; tick < 200; tick++) {
+    const decision = decide(route, player, worst);
+    samples.push({ player, gap: decision.distToArrival });
+    assert.equal(
+      progress.observe(
+        Math.max(decision.nearest.remainingDistance, decision.distToArrival),
+        sim,
+      ),
+      false,
+    );
+    if (decision.arrived) return samples;
+    const delta = deltas[tick] ?? fastTick;
+    player = pageStep(player, decision, delta);
+    sim += delta;
+    ema = updatePollInterval(ema, delta);
+    worst = Math.max(ema, delta, 0.55);
+  }
+  assert.fail("page steering did not arrive within 200 ticks");
+}
+
+function assertMonotonicApproach(samples) {
+  const start = samples.findIndex(({ gap }) => gap <= 2);
+  assert.ok(start >= 0);
+  for (let i = start + 1; i < samples.length; i++)
+    assert.ok(samples[i].gap <= samples[i - 1].gap);
+  assert.ok(samples.at(-1).gap <= 0.06);
+}
+
+test("page ticks steer a 26m L route through a simulation spike", () => {
+  const samples = simulatePageSteering(
+    [{ x: 0, z: 0 }, { x: 13, z: 0 }, { x: 13, z: 13 }],
+    [0.48, 0.48, 1.5, 0.48],
+  );
+  assert.ok(samples.every(({ player }) => player.x - 13 <= 0.3));
+  assertMonotonicApproach(samples);
+});
+
+test("page ticks brake an approach from 3.3m", () => {
+  const samples = simulatePageSteering([{ x: 0, z: 0 }, { x: 3.3, z: 0 }], []);
+  assert.ok(samples.every(({ player }) => player.x - 3.3 <= 0.3));
+  assertMonotonicApproach(samples);
+});
+
+test("page fallback requires three monitor cycles and less than 0.05m of movement", () => {
+  const sample = {
+    monitorCycles: 3,
+    displacement: 0.049,
+    pageTicks: 4,
+    pressuredTicks: 0,
+    pointerId: 1,
+  };
+  assert.equal(shouldFallbackPageSteering({ ...sample, monitorCycles: 2 }), false);
+  assert.equal(shouldFallbackPageSteering({ ...sample, displacement: 0.05 }), false);
+  assert.equal(shouldFallbackPageSteering(sample), true);
+  assert.equal(shouldFallbackPageSteering({ ...sample, pressuredTicks: 4 }), true);
+  assert.equal(shouldFallbackPageSteering({ ...sample, pageTicks: 0 }), false);
+  assert.equal(
+    shouldFallbackPageSteering({ ...sample, pageTicks: 0, pointerId: null }),
+    true,
+  );
+});
+
+test("analog walk arms page steering before mouse down and stops it on arrival", async () => {
+  let player = { x: 0, z: 0, hp: 100 };
+  let sim = 0, ticks = 0, polls = 0, route;
+  const events = [];
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: {
+      move: async () => {},
+      down: async () => events.push("down"),
+      up: async () => events.push("up"),
+    },
+    waitForTimeout: async (ms) => assert.equal(ms, 1000),
+    evaluate: async (read, payload) => {
+      if (read === pageSteeringInstall) {
+        events.push("install");
+        route = payload.route;
+        assert.equal(payload.tickMs, 50);
+        return { active: true, armed: true };
+      }
+      if (read === pageSteeringStatus)
+        return { ticks, pressuredTicks: ticks, pointerId: 1 };
+      if (read === pageSteeringStop) {
+        events.push("stop");
+        return { arrived: true, trace: [] };
+      }
+      if (read === movementFieldsOf) {
+        assert.ok(++polls <= 8);
+        if (polls > 1) {
+          for (let i = 0; i < 20; i++) {
+            const decision = steeringDecision(route, player, 0.55);
+            if (decision.arrived) break;
+            player = { ...player, ...pageStep(player, decision, 0.48) };
+            sim += 0.48;
+            ticks++;
+          }
+        }
+      }
+      const state = {
+        mode: "playing",
+        player,
+        challenge: { activeSeconds: sim },
+        camera: 0,
+        field: {},
+        stats: { itemsUsed: 0 },
+        colliders: [],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+  await walk(page, { x: 10, z: 0 }, 0);
+  assert.ok(Math.abs(10 - player.x) <= 0.06);
+  assert.equal(polls, 2);
+  assert.deepEqual(events, ["install", "down", "stop", "up"]);
+});
+
+test("serialized page controller steers only the trusted pointer and releases it", () => {
+  const events = [];
+  let capture, tick, cleared = false;
+  const pad = {
+    addEventListener(type, listener, capturePhase) {
+      assert.equal(type, "pointerdown");
+      assert.equal(capturePhase, true);
+      capture = listener;
+    },
+    removeEventListener(type, listener, capturePhase) {
+      assert.equal(type, "pointerdown");
+      assert.equal(listener, capture);
+      assert.equal(capturePhase, true);
+      capture = null;
+    },
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 50 }),
+    dispatchEvent: (event) => events.push(event),
+  };
+  const state = {
+    mode: "playing",
+    player: { x: 0, z: 0, hp: 100 },
+    camera: 0,
+    challenge: { activeSeconds: 0 },
+  };
+  const globals = {
+    window: {},
+    document: { querySelector: () => pad },
+    dustDiagnostics: () => state,
+    PointerEvent: class {
+      constructor(type, options) {
+        Object.assign(this, { type, ...options });
+      }
+    },
+    setInterval(callback, ms) {
+      assert.equal(ms, 50);
+      tick = callback;
+      return 42;
+    },
+    clearInterval(timer) {
+      assert.equal(timer, 42);
+      cleared = true;
+    },
+  };
+  const evaluate = (fn, arg) =>
+    runInNewContext(`(${fn.toString()})(arg)`, { ...globals, arg });
+  const end = { x: 3.3, z: 0 };
+  const installed = evaluate(pageSteeringInstall, {
+    route: [state.player, end],
+    target: end,
+    arrivalTol: 0.06,
+    pushing: false,
+    steeringSource: steeringDecision.toString(),
+    tickMs: 50,
+  });
+  assert.equal(installed.armed, true);
+  capture({ isTrusted: false, pointerId: 8, pointerType: "mouse" });
+  tick();
+  assert.equal(events.length, 0);
+
+  capture({ isTrusted: true, pointerId: 9, pointerType: "mouse" });
+  state.challenge.activeSeconds = 0.48;
+  tick();
+  const move = events.at(-1);
+  assert.equal(move.type, "pointermove");
+  assert.equal(move.pointerId, 9);
+  assert.equal(move.buttons, 1);
+  assert.ok(Math.abs((move.clientX - 60) / 38 - Math.SQRT1_2) < 1e-10);
+  assert.ok(Math.abs((move.clientY - 45) / 19 - Math.SQRT1_2) < 1e-10);
+
+  evaluate(pageSteeringSetPaused, true);
+  tick();
+  assert.equal(events.at(-1).clientX, 60);
+  assert.equal(events.at(-1).clientY, 45);
+  assert.equal(evaluate(pageSteeringStatus).pressuredTicks, 1);
+  evaluate(pageSteeringSetPaused, false);
+  state.player = { ...state.player, x: 3.25 };
+  tick();
+
+  const stopped = evaluate(pageSteeringStop, "released");
+  assert.equal(stopped.arrived, true);
+  assert.equal(stopped.stopReason, "arrived");
+  assert.equal(stopped.trace.length, 4);
+  assert.equal(events.at(-1).type, "pointerup");
+  assert.equal(events.at(-1).pointerId, 9);
+  assert.equal(capture, null);
+  assert.equal(cleared, true);
 });

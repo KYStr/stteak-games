@@ -2,6 +2,8 @@ import {
   ProgressClock,
   WaypointProgress,
   pursuitSteering,
+  shouldFallbackPageSteering,
+  steeringDecision,
   subdividePath,
   updatePollInterval,
 } from "./progress-clock.mjs";
@@ -230,6 +232,163 @@ function reachedSheet(d, target) {
 }
 export class NoReachableRouteError extends Error {}
 
+export function pageSteeringInstall({
+  route,
+  target,
+  arrivalTol,
+  pushing,
+  steeringSource,
+  tickMs,
+}) {
+  const pad = document.querySelector("#move-pad");
+  if (!pad || typeof dustDiagnostics !== "function")
+    return {
+      active: false,
+      reason: pad ? "missing diagnostics" : "missing move pad",
+    };
+
+  window.__dustSteer?.stop("replaced");
+  const decide = eval(`(${steeringSource})`);
+  const state = {
+    active: true,
+    path: route,
+    target,
+    arrivalTol,
+    trace: [],
+    timer: null,
+    pointerId: null,
+    pointerType: "mouse",
+    down: false,
+    lastSim: null,
+    ema: null,
+    worst: 0.5,
+    lastPos: null,
+    stopReason: null,
+    arrived: false,
+    paused: false,
+    ticks: 0,
+    pressuredTicks: 0,
+    lastGap: null,
+    stop(reason) {
+      if (!state.active) return;
+      clearInterval(state.timer);
+      pad.removeEventListener("pointerdown", capture, true);
+      state.active = false;
+      state.stopReason = reason;
+      try {
+        dispatch("pointerup");
+      } catch {
+        state.stopReason = "error";
+      } finally {
+        state.down = false;
+      }
+    },
+  };
+
+  function capture(event) {
+    if (!event.isTrusted || state.pointerId !== null) return;
+    state.pointerId = event.pointerId;
+    state.pointerType = event.pointerType;
+    state.down = true;
+  }
+
+  function dispatch(type, x = 0, y = 0) {
+    if (state.pointerId === null) return;
+    const rect = pad.getBoundingClientRect();
+    pad.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: state.pointerId,
+        pointerType: state.pointerType,
+        clientX: rect.left + rect.width / 2 + x * rect.width * 0.38,
+        clientY: rect.top + rect.height / 2 + y * rect.height * 0.38,
+        buttons: type === "pointermove" ? 1 : 0,
+        isPrimary: true,
+      }),
+    );
+  }
+
+  function tick() {
+    state.ticks++;
+    try {
+      const { mode, player, camera, challenge, field } = dustDiagnostics();
+      if (mode === "dead") return state.stop("death");
+      if (mode === "error") return state.stop("error");
+      if (mode !== "playing" && mode !== "town-walk") return state.stop("mode");
+
+      const simTime = challenge.activeSeconds;
+      if (state.lastSim !== null && simTime > state.lastSim) {
+        const delta = simTime - state.lastSim;
+        state.ema = state.ema === null ? delta : 0.5 * (state.ema + delta);
+        // Leave headroom for final braking at full speed on a 0.48s tick.
+        state.worst = Math.max(state.ema, delta, 0.55);
+      }
+      state.lastSim = simTime;
+      state.lastPos = { x: player.x, z: player.z };
+      const gap = Math.hypot(target.x - player.x, target.z - player.z);
+      state.lastGap = gap;
+      let pressure = 0;
+      if (!state.paused && gap <= arrivalTol) {
+        state.arrived = true;
+        state.stop("arrived");
+      } else if (state.paused) {
+        dispatch("pointermove");
+      } else {
+        const decision = decide(
+          route,
+          player,
+          state.worst,
+          pushing || field?.traversal?.type === "push",
+        );
+        const dx = decision.lookahead.x - player.x;
+        const dz = decision.lookahead.z - player.z;
+        const length = Math.hypot(dx, dz);
+        if (length > 0 && state.pointerId !== null) {
+          pressure = decision.pressure;
+          const angle = Math.PI / 4 + (camera * Math.PI) / 2;
+          dispatch(
+            "pointermove",
+            ((dx * Math.cos(angle) - dz * Math.sin(angle)) / length) * pressure,
+            ((dx * Math.sin(angle) + dz * Math.cos(angle)) / length) * pressure,
+          );
+          if (pressure > 0) state.pressuredTicks++;
+        } else {
+          dispatch("pointermove");
+        }
+      }
+      state.trace.push({ simTime, gap, pressure, hp: player.hp });
+      if (state.trace.length > 200) state.trace.shift();
+    } catch {
+      state.stop("error");
+    }
+  }
+
+  window.__dustSteer = state;
+  pad.addEventListener("pointerdown", capture, true);
+  state.timer = setInterval(tick, tickMs);
+  return { active: true, armed: true };
+}
+
+export function pageSteeringStop(reason) {
+  const state = window.__dustSteer;
+  if (!state) return null;
+  state.stop(reason);
+  const { stopReason, arrived, trace, pointerId, ticks } = state;
+  return { stopReason, arrived, trace, pointerId, ticks };
+}
+
+export function pageSteeringStatus() {
+  const { ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap } =
+    window.__dustSteer;
+  return { ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap };
+}
+
+export function pageSteeringSetPaused(paused) {
+  const state = window.__dustSteer;
+  if (state?.active) state.paused = paused;
+}
+
 export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
   let d = await snapshot(p);
   if (completedEscortWaypoint(d, target)) {
@@ -287,13 +446,14 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       cx = pad.x + pad.width / 2,
       cy = pad.y + pad.height / 2,
       r = pad.width * 0.38;
-    await p.mouse.move(cx, cy);
-    await p.mouse.down();
     let retry = false,
       simCycleEMA,
       lastPollSim,
       heldPressure = 0;
     const pollTrace = [];
+    let pageInstalled = false,
+      pageTrace,
+      pageFallback = false;
     const center = async () => {
       await p.mouse.move(cx, cy);
       heldPressure = 0;
@@ -338,8 +498,15 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       return { state, steering };
     };
     const withTrace = (error) => {
-      error.pollTrace = pollTrace;
-      error.message += `; pollTrace: ${JSON.stringify(pollTrace)}`;
+      if (!error.pollTrace) {
+        error.pollTrace = pollTrace;
+        error.message += `; pollTrace: ${JSON.stringify(pollTrace)}`;
+      }
+      if (pageTrace && !error.pageTrace) {
+        error.pageTrace = pageTrace;
+        error.message += `; pageTrace: ${JSON.stringify(pageTrace)}`;
+      }
+      if (pageFallback) error.pageSteeringFallback = true;
       return error;
     };
     const assertPlaying = (state, message) => {
@@ -349,11 +516,56 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         throw withTrace(error);
       }
     };
-    try {
-      const progress = new WaypointProgress();
+    const segmentBudget = () => {
       let budgetSegment = -1,
-        clock,
-        bestRemaining = Infinity,
+        clock;
+      return (nearest) => {
+        // Keep the existing per-segment budget, renewing only on forward progress.
+        if (nearest.segment > budgetSegment) {
+          budgetSegment = nearest.segment;
+          const waypoint = route[budgetSegment + 1] ?? end;
+          clock = new ProgressClock({
+            label: "analog movement",
+            simulationBudget:
+              Math.hypot(waypoint.x - d.player.x, waypoint.z - d.player.z) /
+                2.4 +
+              30,
+          });
+        }
+        return clock;
+      };
+    };
+    const retrace = async (nearest) => {
+      // Briefly retrace the current segment before replanning.
+      await p.mouse.up();
+      await p.mouse.down();
+      const previous = route[nearest.segment];
+      const rx = previous.x - d.player.x,
+        rz = previous.z - d.player.z,
+        len = Math.hypot(rx, rz),
+        angle = Math.PI / 4 + (d.camera * Math.PI) / 2;
+      if (len > 0.05) {
+        await p.mouse.move(
+          cx +
+            ((rx * Math.cos(angle) - rz * Math.sin(angle)) / len) * r * 0.4,
+          cy +
+            ((rx * Math.sin(angle) + rz * Math.cos(angle)) / len) * r * 0.4,
+        );
+        await p.waitForTimeout(500);
+      }
+    };
+    const stopPage = async (reason) => {
+      if (!pageInstalled) return;
+      const stopped = await p.evaluate(pageSteeringStop, reason);
+      pageInstalled = false;
+      pageTrace = stopped?.trace;
+    };
+    const runCdpSteering = async () => {
+      await center();
+      await p.mouse.down();
+      const progress = new WaypointProgress();
+      const budgetFor = segmentBudget();
+      let bestRemaining = Infinity,
         overshooting = false,
         neutralizedForOvershoot = false;
       while (route.length > 1) {
@@ -364,9 +576,9 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             d,
             "completed waypoint cannot hide a death or interruption",
           );
-          return;
+          return "complete";
         }
-        if (reachedSheet(d, target)) return;
+        if (reachedSheet(d, target)) return "complete";
         assertPlaying(d);
         const resumed = onSample && (await onSample(d));
         if (resumed) {
@@ -379,27 +591,16 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
               d,
               "completed waypoint cannot hide a death or interruption",
             );
-            return;
+            return "complete";
           }
-          if (reachedSheet(d, target)) return;
+          if (reachedSheet(d, target)) return "complete";
           assertPlaying(d);
         }
         if (needsSupply(d)) await p.keyboard.press("KeyF");
         const { nearest, lookahead, distToArrival, pressure } =
           reading.steering;
         const remaining = nearest.remainingDistance;
-        // Keep the existing per-segment budget, renewing only on forward progress.
-        if (nearest.segment > budgetSegment) {
-          budgetSegment = nearest.segment;
-          const waypoint = route[budgetSegment + 1];
-          clock = new ProgressClock({
-            label: "analog movement",
-            simulationBudget:
-              Math.hypot(waypoint.x - d.player.x, waypoint.z - d.player.z) /
-                2.4 +
-              30,
-          });
-        }
+        const clock = budgetFor(nearest);
         const waiting = trailingFollowers(d, route[nearest.segment + 1]);
         if (!waiting && distToArrival < 0.06) break;
         try {
@@ -438,23 +639,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
               ),
             );
           }
-          // Briefly retrace the current segment before replanning.
-          await p.mouse.up();
-          await p.mouse.down();
-          const previous = route[nearest.segment];
-          const rx = previous.x - d.player.x,
-            rz = previous.z - d.player.z,
-            len = Math.hypot(rx, rz),
-            angle = Math.PI / 4 + (d.camera * Math.PI) / 2;
-          if (len > 0.05) {
-            await p.mouse.move(
-              cx +
-                ((rx * Math.cos(angle) - rz * Math.sin(angle)) / len) * r * 0.4,
-              cy +
-                ((rx * Math.sin(angle) + rz * Math.cos(angle)) / len) * r * 0.4,
-            );
-            await p.waitForTimeout(500);
-          }
+          await retrace(nearest);
           retry = true;
           break;
         }
@@ -474,14 +659,127 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         }
         await p.waitForTimeout(Math.max(50, Math.min(120, (gap / 5) * 700)));
       }
+    };
+    const runPageSteering = async () => {
+      const installed = await p.evaluate(pageSteeringInstall, {
+        route,
+        target: end,
+        arrivalTol: 0.06,
+        pushing: d.field?.traversal?.type === "push",
+        steeringSource: steeringDecision.toString(),
+        tickMs: 50,
+      });
+      if (!installed.active) return "fallback";
+      pageInstalled = true;
+      await center();
+      await p.mouse.down();
+
+      const progress = new WaypointProgress();
+      const budgetFor = segmentBudget();
+      let monitorCycles = 0,
+        paused = false;
+      while (route.length > 1) {
+        const { state, steering } = await poll();
+        d = state;
+        if (completedEscortWaypoint(d, target)) {
+          assertPlaying(
+            d,
+            "completed waypoint cannot hide a death or interruption",
+          );
+          return "complete";
+        }
+        if (reachedSheet(d, target)) return "complete";
+        assertPlaying(d);
+        if (needsSupply(d)) await p.keyboard.press("KeyF");
+
+        const { nearest, lookahead, distToArrival } = steering;
+        const waiting = trailingFollowers(d, route[nearest.segment + 1]);
+        if (waiting !== paused) {
+          await p.evaluate(pageSteeringSetPaused, waiting);
+          paused = waiting;
+        }
+        if (!waiting && distToArrival <= 0.06) return "arrived";
+        budgetFor(nearest).observe(d);
+        const stalled = progress.observe(
+          Math.max(nearest.remainingDistance, distToArrival),
+          d.challenge.activeSeconds,
+          { suspended: waiting },
+        );
+        const status = await p.evaluate(pageSteeringStatus);
+        const displacement = Math.hypot(d.player.x - from.x, d.player.z - from.z);
+        if (!waiting) monitorCycles++;
+        if (
+          !waiting &&
+          shouldFallbackPageSteering({
+            monitorCycles,
+            displacement,
+            pageTicks: status.ticks,
+            pointerId: status.pointerId,
+          })
+        ) {
+          await stopPage("fallback");
+          await p.mouse.up();
+          return "fallback";
+        }
+        if (status.stopReason === "error" && displacement >= 0.05)
+          throw Error("Page steering stopped with an error");
+        // Give neutral startup polls enough time to distinguish missing input
+        // from a route stall.
+        if (stalled && displacement >= 0.05) {
+          await stopPage("stall");
+          await center();
+          if (replans >= 2) {
+            const full = await snapshot(p);
+            throw Error(
+              `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, lookahead, target, colliders: full.colliders })}`,
+            );
+          }
+          await retrace(nearest);
+          return "retry";
+        }
+        await p.waitForTimeout(waiting ? 180 : 1000);
+      }
+      return "arrived";
+    };
+    try {
+      const result = onSample ? "cdp" : await runPageSteering();
+      if (result === "complete") return;
+      if (result === "fallback" || result === "cdp") {
+        pageFallback = result === "fallback";
+        // The CDP controller needs its own neutral bootstrap sample.
+        lastPollSim = simCycleEMA = undefined;
+        if ((await runCdpSteering()) === "complete") return;
+      }
+      if (result === "retry") retry = true;
+    } catch (error) {
+      try {
+        await stopPage("error");
+      } catch {
+        // Preserve the original failure if the page is no longer reachable.
+      }
+      throw withTrace(error);
     } finally {
       // Neutralize the real stick before releasing capture. A slow software
       // render can otherwise leave the last deflection active past the sampled
       // arrival position while the pointer-up command is being delivered.
-      await center();
-      await p.mouse.up();
+      try {
+        await stopPage("released");
+      } finally {
+        try {
+          await center();
+        } finally {
+          await p.mouse.up();
+        }
+      }
     }
-    if (retry) return walk(p, target, radius, replans + 1, onSample);
+    const replan = async () => {
+      try {
+        return await walk(p, target, radius, replans + 1, onSample);
+      } catch (error) {
+        throw withTrace(error);
+      }
+    };
+    if (retry) return replan();
     const settled = await snapshot(p);
     if (
       settled.mode === "playing" &&
@@ -494,7 +792,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
             `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans })}`,
           ),
         );
-      return walk(p, target, radius, replans + 1, onSample);
+      return replan();
     }
     return;
   }
