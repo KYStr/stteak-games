@@ -554,6 +554,10 @@ export function steeringDecision(path, pos, tickSimDelta, pushing = false) {
   };
 }
 
+export function arrivalLatchAccepted(latch) {
+  return latch != null && Number.isFinite(latch.simTime) && latch.hp > 0;
+}
+
 export function arrivalBeforeDeath(trace, arrivalTol) {
   for (const { gap, hp, escortAction } of trace) {
     if (hp <= 0) return false;

@@ -18,6 +18,7 @@ import {
   nearestPathPoint,
   shouldPauseForDamage,
   arrivalBeforeDeath,
+  arrivalLatchAccepted,
   pressureWatchdogDue,
   pursuitSteering,
   shouldFallbackPageSteering,
@@ -152,11 +153,18 @@ export function completedEscortWaypoint(d, target) {
   );
 }
 export function needsSupply(d) {
-  const threshold =
-    d.profile?.equipment?.item === "medkit"
-      ? Math.min(45, 65 - 10 * (d.profile.supplies?.medicine || 0))
-      : 45;
-  return d.stats.itemsUsed === 0 && d.player.hp < threshold;
+  const threshold = d.profile?.equipment?.item === "medkit" ? 50 : 45;
+  return d.stats?.itemsUsed === 0 && d.player.hp < threshold;
+}
+
+function supplyTraceFields(d) {
+  return {
+    itemsUsed: d.stats?.itemsUsed ?? null,
+    medicine: d.profile?.supplies?.medicine ?? null,
+    medkit: d.profile?.inventory?.medkit ?? null,
+    item: d.profile?.equipment?.item ?? null,
+    healCharges: d.fieldEffects?.healCharges ?? null,
+  };
 }
 
 export function supplyAppliedFrame({ hp, itemsUsed }, d = dustDiagnostics()) {
@@ -227,7 +235,18 @@ async function pressSupply(p) {
 // Keep the walk-start threshold and equipment policy.
 export async function useSupplyIfNeeded(p, threshold = 50, known) {
   const d = known ?? (await snapshot(p));
-  if (!d.player || d.player.hp >= threshold || !needsSupply(d)) return false;
+  if (!d.player || d.player.hp >= threshold) return false;
+  if (!needsSupply(d)) {
+    const traces = campaignTraces(p);
+    traces.poll.append(traces.nextId, [{
+      event: "supplyUnavailable",
+      simTime: d.challenge?.activeSeconds,
+      hp: d.player.hp,
+      pos: { x: d.player.x, z: d.player.z },
+      supplies: supplyTraceFields(d),
+    }]);
+    return false;
+  }
   return (await pressSupply(p)).applied;
 }
 export function trailingFollowers(d, target) {
@@ -648,6 +667,7 @@ export function pageSteeringInstall({
         ema: null,
         stopReason: null,
         arrived: false,
+        arrivalLatch: null,
         paused: command.escortDecision?.escortAction === "wait",
         escortDecision: command.escortDecision,
         coverPause: null,
@@ -787,6 +807,11 @@ export function pageSteeringInstall({
         if (!state.paused && !state.coverPause && !recovering &&
             gap <= state.arrivalTol && player.hp > 0) {
           state.arrived = true;
+          state.arrivalLatch = { simTime, hp: player.hp, gap };
+          state.trace.push({
+            event: "arrivalLatch", ...state.arrivalLatch,
+            pos: { x: player.x, z: player.z },
+          });
           stopReason = "arrived";
         } else if (mode === "dead" || player.hp <= 0) {
           stopReason = "death";
@@ -866,8 +891,8 @@ export function pageSteeringStop(reason) {
   const state = window.__dustSteer;
   if (!state) return null;
   state.stop(reason);
-  const { stopReason, arrived, trace, pointerId, ticks } = state;
-  return { stopReason, arrived, trace, pointerId, ticks };
+  const { stopReason, arrived, arrivalLatch, trace, pointerId, ticks } = state;
+  return { stopReason, arrived, arrivalLatch, trace, pointerId, ticks };
 }
 
 export function pageSteeringMonitorReady(wait) {
@@ -893,11 +918,11 @@ export function pageSteeringCaptured() {
 
 export function pageSteeringStatus() {
   const {
-    ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap, coverPause,
+    ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap, coverPause,
     damageReplans, referenceHp,
   } = window.__dustSteer ?? { stopReason: "missing" };
   return {
-    ticks, pressuredTicks, pointerId, stopReason, arrived, lastGap,
+    ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap,
     coverPaused: Boolean(coverPause),
     damageReplans: damageReplans ?? 0,
     damageReferenceHp: referenceHp ?? null,
@@ -1007,6 +1032,7 @@ export function walkStartRow(d, target) {
     hp: d.player?.hp ?? null,
     pos: d.player ? { x: d.player.x, z: d.player.z } : null,
     target: { x: target.x, z: target.z },
+    supplies: supplyTraceFields(d),
     ...(followers.length && escortTraceFields(followers)),
   };
 }
@@ -1182,8 +1208,11 @@ async function walkRoute(
         await p.waitForTimeout(500);
       }
     };
+    let commandGeneration = 0;
     const stopPage = async (reason) => {
+      commandGeneration++;
       if (!pageInstalled) return;
+      // The install was dispatched before this stop, even if its ack is pending.
       const stopped = await p.evaluate(pageSteeringStop, reason);
       pageInstalled = false;
       if (stopped?.trace) {
@@ -1328,7 +1357,8 @@ async function walkRoute(
       const arrivalTol = 0.06;
       let commandedAtSim, lastInterventionSim, recordedPressure;
       let firstMonitor = true, pageDamageSeen = 0;
-      const commandPath = async () => {
+      let ack, captureHandled;
+      const commandPath = () => {
         const config = {
           route,
           target: route.at(-1),
@@ -1348,21 +1378,50 @@ async function walkRoute(
           checkTouch: !pad,
           tickMs: 50,
         };
+        const generation = ++commandGeneration;
         const commandSentWallMs = Date.now();
-        const command = await p.evaluate(pageSteeringInstall, config);
-        const commandAckWallMs = Date.now();
-        if (!command.active) return command;
-        commandedAtSim = command.simTime;
+        commandedAtSim = d.challenge.activeSeconds;
         recordedPressure = false;
+        ack = null;
+        captureHandled = false;
         pageInstalled = true;
-        const { simTime, hp, pos } = command;
-        if (command.installed)
-          traces.page.append(walkId, [{ event: "controllerInstall", simTime, hp, pos }]);
         traces.page.append(walkId, [{
-          event: "walkCommand", simTime, hp, pos, target: (recoveryRoute ?? route).at(-1),
-          commandSentWallMs, commandAckWallMs,
+          event: "walkCommand",
+          simTime: commandedAtSim,
+          hp: d.player.hp,
+          pos: { x: d.player.x, z: d.player.z },
+          target: (recoveryRoute ?? route).at(-1),
+          commandSentWallMs, commandAckWallMs: null,
         }]);
-        if (!command.captured) {
+        void p.evaluate(pageSteeringInstall, config).then((command) => {
+          const commandAckWallMs = Date.now();
+          const { simTime, hp, pos, installed, captured, active, reason } = command;
+          traces.page.append(walkId, [{
+            event: "walkCommandAck", simTime, hp, pos,
+            commandSentWallMs, commandAckWallMs,
+            installed: Boolean(installed), captured: Boolean(captured), active,
+            ...(reason === undefined ? {} : { reason }),
+          }]);
+          if (installed)
+            traces.page.append(walkId, [{ event: "controllerInstall", simTime, hp, pos }]);
+          if (generation === commandGeneration) ack = command;
+        }, (error) => {
+          if (generation === commandGeneration) ack = { error };
+        });
+      };
+      const handleAck = async () => {
+        if (!ack) return;
+        if ("error" in ack) {
+          await stopPage("fallback");
+          return "fallback";
+        }
+        if (!ack.active) {
+          pageInstalled = false;
+          return ack.reason === "keyboard" ? "keyboard" : "fallback";
+        }
+        if (!ack.captured && !captureHandled) {
+          captureHandled = true;
+          const { simTime, hp, pos } = ack;
           // Panels can clear game capture while CDP still holds the button.
           // Reuse cached pad geometry; a bounding-box round trip under load
           // leaves the player stationary in the open.
@@ -1384,20 +1443,31 @@ async function walkRoute(
             await p.mouse.down();
           }
         }
-        return command;
       };
-      const initial = await commandPath();
-      if (!initial.active)
-        return initial.reason === "keyboard" ? "keyboard" : "fallback";
+      commandPath();
+
+      const checkArrivalLatch = async (status) => {
+        status ??= await p.evaluate(pageSteeringStatus);
+        if (!arrivalLatchAccepted(status.arrivalLatch)) return false;
+        await stopPage("terminal");
+        return true;
+      };
 
       let progress = new WaypointProgress();
       const budgetFor = segmentBudget();
       let monitorCycles = 0,
         steeringFrom = from;
       const readMonitor = async () => {
+        // Let already-resolved acks run without waiting for an outstanding install.
+        const ackResult = await Promise.resolve().then(handleAck);
+        if (ackResult) return { result: ackResult };
         const reading = await poll();
         d = reading.state;
+        if (ack && !ack.active) return { result: await handleAck() };
         const status = await p.evaluate(pageSteeringStatus);
+        if (await checkArrivalLatch(status)) return { result: "arrived" };
+        const lateAckResult = await handleAck();
+        if (lateAckResult) return { result: lateAckResult };
         if (!recordedPressure && status.pressuredTicks > 0) {
           recordedPressure = true;
           traces.page.append(walkId, [{
@@ -1409,10 +1479,12 @@ async function walkRoute(
           }]);
         }
         const terminal =
-          d.mode !== "playing" || status.arrived || status.stopReason;
+          d.mode !== "playing" || status.arrived ||
+          (status.stopReason && (status.stopReason !== "missing" || ack));
         if (terminal) {
           const stopped = await stopPage("terminal");
-          if (arrivalBeforeDeath(stopped?.trace ?? [], arrivalTol))
+          if (arrivalLatchAccepted(stopped?.arrivalLatch) ||
+              arrivalBeforeDeath(stopped?.trace ?? [], arrivalTol))
             return { result: "arrived" };
           if (d.mode === "playing" && status.stopReason === "death")
             d = await sample(p);
@@ -1431,7 +1503,10 @@ async function walkRoute(
         if (firstMonitor) {
           firstMonitor = false;
           if (Math.hypot(d.player.x - from.x, d.player.z - from.z) > 0.5) {
-            if (!onSample) d = await snapshot(p);
+            if (!onSample) {
+              d = await snapshot(p);
+              if (await checkArrivalLatch()) return { result: "arrived" };
+            }
             if (completedEscortWaypoint(d, target)) {
               assertPlaying(d, "completed waypoint cannot hide a death or interruption");
               return { result: "complete" };
@@ -1464,8 +1539,7 @@ async function walkRoute(
             hp: d.player.hp,
             pos: { x: d.player.x, z: d.player.z },
           }]);
-          const command = await commandPath();
-          if (!command.active) return "fallback";
+          commandPath();
           monitorCycles = 0;
           reading = await readMonitor();
           if (reading.result) return reading.result;
@@ -1541,6 +1615,7 @@ async function walkRoute(
           }
 
           d = await snapshot(p);
+          if (await checkArrivalLatch()) return "arrived";
           if (reachedSheet(d, target)) return "complete";
           assertPlaying(d);
           clock.observe(d);
@@ -1555,7 +1630,7 @@ async function walkRoute(
           !suspended && !status.coverPaused &&
           previous?.escortAction !== "wait" && previous?.escortAction !== "backtrack" &&
           previous?.escortAction !== "circle" &&
-          pressureWatchdogDue(commandedAtSim, d.challenge?.activeSeconds, status.pressuredTicks)
+          pressureWatchdogDue(commandedAtSim, d.challenge?.activeSeconds, status.pressuredTicks ?? 0)
         ) {
           await stopPage("watchdog");
           traces.page.append(walkId, [{
@@ -1578,7 +1653,7 @@ async function walkRoute(
         );
         if (!suspended) monitorCycles++;
         if (
-          !suspended &&
+          !suspended && ack &&
           shouldFallbackPageSteering({
             monitorCycles,
             displacement,

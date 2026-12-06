@@ -58,7 +58,7 @@ test("a completed authored escort waypoint returns before waiting on people ahea
   }
 });
 
-test("medicine upgrades preserve the larger heal but cannot delay smoke use", () => {
+test("medicine upgrades leave medkit and smoke thresholds unchanged", () => {
   const d = {
     profile: { equipment: { item: "medkit" }, supplies: { medicine: 0 } },
     stats: { itemsUsed: 0 },
@@ -66,7 +66,8 @@ test("medicine upgrades preserve the larger heal but cannot delay smoke use", ()
   };
   assert.equal(needsSupply(d), true);
   d.profile.supplies.medicine = 3;
-  assert.equal(needsSupply(d), false);
+  d.player.hp = 49;
+  assert.equal(needsSupply(d), true);
   d.player.hp = 34;
   assert.equal(needsSupply(d), true);
   d.player.hp = 44;

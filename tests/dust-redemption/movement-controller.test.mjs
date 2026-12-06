@@ -20,6 +20,7 @@ import {
   pageSteeringCaptured,
   supplyAppliedFrame,
   useSupplyIfNeeded,
+  needsSupply,
   attachCampaignWalkTraces,
   escortTraceFields,
   pageSteeringInstall,
@@ -34,6 +35,7 @@ import {
 } from "./driver.mjs";
 import {
   arrivalBeforeDeath,
+  arrivalLatchAccepted,
   pressureWatchdogDue,
   EscortWait,
   escortFollowers,
@@ -596,6 +598,8 @@ test("the pressure watchdog requires two simulation seconds without pressure", (
 test("the pressure watchdog releases page steering and completes the walk over CDP", async () => {
   let sim = 0, x = 0, pointerX = 50, polls = 0, fallback = false;
   const input = [];
+  let resolveInstall;
+  const install = new Promise((resolve) => { resolveInstall = resolve; });
   const page = {
     locator: () => ({
       evaluate: async () => true,
@@ -609,14 +613,15 @@ test("the pressure watchdog releases page steering and completes the walk over C
     waitForFunction: async () => ({ dispose: async () => {} }),
     waitForTimeout: async () => {},
     evaluate: async (read, payload) => {
-      if (read === pageSteeringInstall) return { active: true, simTime: 0 };
+      if (read === pageSteeringInstall) return install;
       if (read === pageSteeringStatus)
-        return { ticks: polls, pressuredTicks: 0, pointerId: 1 };
+        return { stopReason: "missing" };
       if (read === pageSteeringStop) {
         assert.equal(payload, "watchdog");
         assert.equal(sim, 2);
         input.push(payload);
         fallback = true;
+        resolveInstall({ active: true, captured: false, simTime: sim, hp: 100, pos: { x, z: 0 } });
         return { trace: [] };
       }
       if (read === movementFieldsOf) {
@@ -643,11 +648,18 @@ test("the pressure watchdog releases page steering and completes the walk over C
   };
   await walk(page, { x: 0.75, z: 0 }, 0);
   assert.ok(Math.abs(x - 0.75) < 0.06);
-  assert.deepEqual(input, ["down", "watchdog", "up", "down", "up"]);
+  assert.deepEqual(input, ["watchdog", "down", "up"]);
   const traces = {};
   attachCampaignWalkTraces(page, traces);
   const watchdogs = traces.campaignPageTrace.filter((row) => row.event === "pressureWatchdog");
   assert.deepEqual(watchdogs.map((row) => row.simTime), [2]);
+  const command = traces.campaignPageTrace.find((row) => row.event === "walkCommand");
+  const ack = traces.campaignPageTrace.find((row) => row.event === "walkCommandAck");
+  assert.equal(command.simTime, 0);
+  assert.equal(command.commandAckWallMs, null);
+  assert.equal(ack.simTime, 2);
+  assert.equal(ack.commandSentWallMs, command.commandSentWallMs);
+  assert.ok(Number.isFinite(ack.commandAckWallMs));
 });
 
 function declinedPageSteering(read) {
@@ -704,7 +716,7 @@ for (const { initialCycle, noTrustedPointer } of [
         if (pageSteering) return pageSteering;
         if (monitoring && read === movementFieldsOf) {
           assert.ok(++monitorPolls <= 3);
-          wall += 1000;
+          wall += 500;
         } else if (read === movementFieldsOf) {
           assert.ok(++movementPolls <= 20);
           const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
@@ -1133,6 +1145,7 @@ test("analog walks reuse captured steering and reinstall once after a page reset
     hp: 100,
     pos: { x: 0, z: 0 },
     target: { x: 10, z: 0 },
+    supplies: { itemsUsed: 0, medicine: null, medkit: null, item: null, healCharges: null },
     walkId: 1,
   };
   for (const { wallMs, ...row } of [traces.campaignPageTrace[0], traces.campaignPollTrace[0]]) {
@@ -1148,24 +1161,32 @@ test("analog walks reuse captured steering and reinstall once after a page reset
   for (const row of commands) {
     assert.ok(Number.isFinite(row.simTime));
     assert.ok(Number.isFinite(row.commandSentWallMs));
-    assert.ok(Number.isFinite(row.commandAckWallMs));
+    assert.equal(row.commandAckWallMs, null);
+  }
+  const acks = traces.campaignPageTrace.filter((row) => row.event === "walkCommandAck");
+  assert.deepEqual(acks.map((row) => row.walkId), [1, 2, 3]);
+  for (const [index, ack] of acks.entries()) {
+    assert.equal(ack.commandSentWallMs, commands[index].commandSentWallMs);
+    assert.ok(Number.isFinite(ack.commandAckWallMs));
   }
   const firstPressure = traces.campaignPageTrace.filter((row) => row.event === "firstPressure");
   assert.deepEqual(firstPressure.map((row) => row.walkId), [1, 2, 3]);
   assert.ok(firstPressure.every((row) => Number.isFinite(row.wallMs)));
 });
 
-for (const arrivedAlive of [false, true]) {
+for (const arrival of ["none", "trace", "latch", "snapshot-latch"]) {
+  const arrivedAlive = arrival !== "none";
   test(
     arrivedAlive
-      ? "page steering accepts a recorded live arrival before the monitor sees death"
+      ? `page steering accepts a live arrival from the ${arrival} before the monitor sees death`
       : "page steering attaches the death tick to the assertion",
     async () => {
       const death = { simTime: 2, gap: 0.05, pressure: 0, hp: 0, mode: "dead" };
-      const trace = arrivedAlive
+      const trace = arrival === "trace"
         ? [{ ...death, simTime: 1.5, hp: 1, mode: "playing" }, death]
         : [death];
       const events = [];
+      let replanSnapshot = false;
       const page = {
         locator: () => ({
           evaluate: async () => true,
@@ -1179,15 +1200,24 @@ for (const arrivedAlive of [false, true]) {
         evaluate: async (read, reason) => {
           if (read === pageSteeringInstall) return { active: true };
           if (read === pageSteeringStatus)
-            return { arrived: arrivedAlive, stopReason: "death" };
+            return {
+              arrived: arrival === "snapshot-latch" ? replanSnapshot : arrivedAlive,
+              stopReason: arrival !== "snapshot-latch" || replanSnapshot ? "death" : null,
+              arrivalLatch: arrival === "latch" || replanSnapshot
+                ? { simTime: 1.5, hp: 1, gap: 0.05 }
+                : null,
+            };
           if (read === pageSteeringStop) {
             events.push(reason);
             return { trace };
           }
-          const dead = events.includes("down");
+          const moved = events.includes("down");
+          if (arrival === "snapshot-latch" && moved && read !== movementFieldsOf)
+            replanSnapshot = true;
+          const dead = moved && (arrival !== "snapshot-latch" || replanSnapshot);
           const state = {
             mode: dead ? "dead" : "playing",
-            player: { x: dead ? 9.95 : 0, z: 0, hp: dead ? 0 : 100 },
+            player: { x: dead ? 9.95 : moved ? 1 : 0, z: 0, hp: dead ? 0 : 100 },
             challenge: { activeSeconds: dead ? 2 : 0 },
             camera: 0,
             field: {},
@@ -1324,7 +1354,14 @@ test("serialized page controller steers the trusted pointer and guards escort re
   const stopped = evaluate(pageSteeringStop, "released");
   assert.equal(stopped.arrived, true);
   assert.equal(stopped.stopReason, "arrived");
-  assert.equal(stopped.trace.length, 11);
+  const latch = { simTime: 0.5, hp: 100, gap: Math.abs(end.x - state.player.x) };
+  assert.deepEqual({ ...evaluate(pageSteeringStatus).arrivalLatch }, latch);
+  assert.deepEqual({ ...stopped.arrivalLatch }, latch);
+  const latchRow = Array.from(stopped.trace).find((row) => row.event === "arrivalLatch");
+  assert.deepEqual(JSON.parse(JSON.stringify(latchRow)), {
+    event: "arrivalLatch", ...latch, pos: { x: 3.25, z: 0 },
+  });
+  assert.equal(stopped.trace.length, 12);
   assert.deepEqual(
     Array.from(stopped.trace).filter((row) => row.event).map(
       ({ event, simTime, hp, exposed }) => ({ event, simTime, hp, exposed }),
@@ -1335,9 +1372,10 @@ test("serialized page controller steers the trusted pointer and guards escort re
       { event: "replan", simTime: 0.5, hp: 99, exposed: false },
       { event: "replan", simTime: 0.5, hp: 99, exposed: false },
       { event: "replan", simTime: 0.5, hp: 99, exposed: false },
+      { event: "arrivalLatch", simTime: 0.5, hp: 100, exposed: undefined },
     ],
   );
-  const recovery = JSON.parse(JSON.stringify(stopped.trace.at(-3)));
+  const recovery = JSON.parse(JSON.stringify(stopped.trace.at(-4)));
   assert.deepEqual(recovery.followers, [{ ...follower, distance: 0 }]);
   assert.equal(recovery.escortAction, "backtrack");
   assert.equal(recovery.waitReason, "stuck-follower");
@@ -1363,6 +1401,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(second.captured, true);
   assert.equal(intervalCount, 1);
   assert.equal(evaluate(pageSteeringStatus).pressuredTicks, 1);
+  assert.equal(evaluate(pageSteeringStatus).arrivalLatch, null);
   assert.ok(events.at(-1).clientX < 60);
   assert.ok(events.at(-1).clientY > 45);
 
@@ -1979,6 +2018,9 @@ test("walk start captures position, target, and health before steering samples",
   const d = {
     player: { x: -16, z: 8, hp: 82 },
     challenge: { activeSeconds: 29.5 },
+    stats: { itemsUsed: 0 },
+    profile: { supplies: { medicine: 0 }, inventory: { medkit: 1 }, equipment: { item: "medkit" } },
+    fieldEffects: { healCharges: 0 },
   };
   const target = { x: -12, z: 11 };
   trace.append(2, [walkStartRow(d, target)]);
@@ -1990,6 +2032,7 @@ test("walk start captures position, target, and health before steering samples",
     hp: 82,
     pos: { x: -16, z: 8 },
     target: { x: -12, z: 11 },
+    supplies: { itemsUsed: 0, medicine: 0, medkit: 1, item: "medkit", healCharges: 0 },
     walkId: 2,
   });
 });
@@ -2009,4 +2052,49 @@ test("page movement monitor wakes early when steering stops", () => {
   window.__dustSteer.active = true;
   now = 1000;
   assert.equal(ready(wait), true);
+});
+
+test("supply thresholds use equipment and the once-per-run item flag", () => {
+  for (const [item, hp, itemsUsed, expected] of [
+    ["medkit", 46, 0, true],
+    ["medkit", 50, 0, false],
+    ["medkit", 46, 1, false],
+    ["smoke", 46, 0, false],
+    ["smoke", 44, 0, true],
+  ]) {
+    assert.equal(needsSupply({
+      player: { hp },
+      stats: { itemsUsed },
+      profile: { equipment: { item }, supplies: { medicine: 0 } },
+    }), expected);
+  }
+});
+
+test("walk-start supply tracing records unavailable supplies only below threshold", async () => {
+  const page = {};
+  const supplies = { itemsUsed: 1, medicine: 0, medkit: 0, item: "medkit", healCharges: 0 };
+  const d = {
+    player: { x: 0, z: 0, hp: 46 },
+    challenge: { activeSeconds: 3 },
+    stats: { itemsUsed: 1 },
+    profile: { equipment: { item: "medkit" }, supplies: { medicine: 0 }, inventory: { medkit: 0 } },
+    fieldEffects: { healCharges: 0 },
+  };
+  assert.equal(await useSupplyIfNeeded(page, 50, d), false);
+  d.player.hp = 50;
+  assert.equal(await useSupplyIfNeeded(page, 50, d), false);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  assert.deepEqual(traces.campaignPollTrace, [{
+    event: "supplyUnavailable", simTime: 3, hp: 46, supplies,
+    walkId: 0, pos: { x: 0, z: 0 },
+  }]);
+});
+
+test("an arrival latch requires a finite simulation time and live arrival HP", () => {
+  assert.equal(arrivalLatchAccepted({ simTime: 2, hp: 10 }), true);
+  assert.equal(arrivalLatchAccepted({ simTime: 2, hp: 0 }), false);
+  assert.equal(arrivalLatchAccepted(null), false);
+  assert.equal(arrivalLatchAccepted({ simTime: Infinity, hp: 10 }), false);
+  assert.equal(arrivalLatchAccepted({ simTime: NaN, hp: 10 }), false);
 });
