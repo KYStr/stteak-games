@@ -9,6 +9,7 @@ import {
   movementFieldsOf,
   interact,
   interactionMode,
+  interactionStateFrame,
   interactionWaitFrame,
   traversalPassed,
   progressWaitFrame,
@@ -44,6 +45,7 @@ import {
   canHoldCoverPause,
   coverExposure,
   coverWaypoints,
+  interactionCoverPoint,
   enemyTelegraphsClear,
   shouldPauseForDamage,
   lookaheadPoint,
@@ -1645,20 +1647,28 @@ test("page interventions require two simulation seconds of runtime and cooldown"
 
 test("interaction waits match the panel, detect damage and death, or keep waiting", () => {
   const config = { expected: ["field", "clue"], referenceHp: 80 };
-  for (const [mode, hp, decision] of [
-    ["field", 70, "field"],
+  for (const [mode, hp, decision, itemsUsed = 0, referenceHp = 80] of [
+    ["field", 40, "field"],
     ["clue", 80, "clue"],
+    ["clue", 0, "dead"],
     ["playing", 70, "hp-drop"],
+    ["playing", 66, "hp-drop"],
+    ["playing", 65, "watchdog"],
     ["playing", 71, false],
     ["dead", 80, "dead"],
     ["playing", 0, "dead"],
+    ["playing", 49, "watchdog", 0, 64],
+    ["playing", 49, "supply", 0, 60],
+    ["playing", 49, false, 1, 50],
+    ["playing", 50, "hp-drop", 0, 60],
+    ["field-other", 49, false, 0, 50],
   ]) {
-    const d = { mode, player: { hp } };
-    assert.equal(interactionWaitDecision(config.expected, d, config.referenceHp), decision);
+    const d = { mode, player: { hp }, stats: { itemsUsed } };
+    assert.equal(interactionWaitDecision(config.expected, d, referenceHp), decision);
     const frame = runInNewContext(`(${interactionWaitFrame})`, {
       dustDiagnostics: () => d,
     });
-    assert.equal(frame(config), decision);
+    assert.equal(frame({ ...config, referenceHp }), decision);
   }
 });
 
@@ -1667,7 +1677,11 @@ test("interaction retry accepts either switch panel and stops immediately on dea
     let presses = 0;
     const d = { mode: "playing", player: { hp: 80 } };
     const page = {
-      evaluate: async () => d,
+      async evaluate(read, options) {
+        assert.equal(read, interactionStateFrame);
+        assert.equal(typeof options.blur, "boolean");
+        return { mode: d.mode, hp: d.player.hp, matched: true };
+      },
       keyboard: {
         async press(key) {
           assert.equal(key, "KeyE");
@@ -1688,6 +1702,155 @@ test("interaction retry accepts either switch panel and stops immediately on dea
     else assert.equal(await interaction, "parley");
     assert.equal(presses, expectedPresses);
   }
+});
+
+test("interaction prompts match the exact clue title", () => {
+  for (const [prompt, matched] of [
+    ["E　Water contract", true],
+    ["E　Water contract copy", false],
+    ["E　Water meter", false],
+    ["E　進入掩體", false],
+    ["右鍵探頭 · 左鍵射擊 · E 離開掩體", false],
+  ]) {
+    const frame = runInNewContext(`(${interactionStateFrame})`, {
+      dustDiagnostics: () => ({ mode: "playing" }),
+      document: { querySelector: () => ({ textContent: prompt }) },
+    });
+    assert.equal(frame({ promptTitle: "Water contract" }).matched, matched);
+  }
+});
+
+const clueCoverBox = {
+  min: { x: 1, y: 0, z: -0.5 }, max: { x: 2, y: 2, z: 0.5 },
+};
+const clueGuard = { x: 4, z: 0, hp: 100 };
+const clueAnchor = { x: 0, z: 1.5 };
+
+test("interaction cover chooses the closest reachable covered point and returns null without cover", () => {
+  const point = interactionCoverPoint(clueAnchor, clueAnchor, [clueGuard], [clueCoverBox]);
+  assert.ok(point);
+  assert.ok(Math.abs(Math.hypot(point.x - clueAnchor.x, point.z - clueAnchor.z) - 0.75) < 1e-9);
+  assert.deepEqual(coverWaypoints([point], [clueGuard], [clueCoverBox]), [{ ...point, routeIndex: 0 }]);
+  assert.equal(interactionCoverPoint(clueAnchor, clueAnchor, [clueGuard], []), null);
+});
+
+function fakeInteractionPage({ pose = clueAnchor, hp = 100, prompt = () => "E　Water contract", onWait }) {
+  const d = {
+    mode: "playing", player: { ...pose, hp }, camera: 0,
+    stats: { itemsUsed: 0 }, challenge: { activeSeconds: 0 },
+    colliders: [clueCoverBox], enemies: [clueGuard],
+  };
+  const keys = [];
+  const held = new Set();
+  let focused = true;
+  const context = {
+    dustDiagnostics: () => structuredClone(d),
+    document: {
+      body: { classList: { contains: () => false } },
+      get activeElement() {
+        return { tagName: focused ? "BUTTON" : "BODY", blur: () => { focused = false; } };
+      },
+      querySelector(selector) {
+        assert.equal(selector, "#context");
+        return { textContent: prompt(d.player) };
+      },
+    },
+  };
+  const evaluate = (fn, arg) => runInNewContext(`(${fn})`, context)(arg);
+  const page = {
+    evaluate: async (fn, arg) => evaluate(fn, arg),
+    locator: () => ({ evaluate: async () => false }),
+    keyboard: {
+      async press(key) {
+        assert.equal(focused, false);
+        keys.push(key);
+        if (key === "KeyF") {
+          d.stats.itemsUsed++;
+          d.player.hp += 30;
+        }
+      },
+      async down(key) { held.add(key); },
+      async up(key) { held.delete(key); },
+    },
+    async waitForTimeout() {
+      const x = Number(held.has("KeyD")) - Number(held.has("KeyA"));
+      const z = Number(held.has("KeyS")) - Number(held.has("KeyW"));
+      d.player.x += (x + z) * 0.15;
+      d.player.z += (z - x) * 0.15;
+      d.challenge.activeSeconds += 0.05;
+    },
+    async waitForFunction(fn, config) {
+      if (fn === interactionWaitFrame) {
+        onWait(d, config);
+        focused = true;
+      } else {
+        assert.equal(fn, supplyAppliedFrame);
+      }
+      const decision = evaluate(fn, config);
+      assert.ok(decision);
+      return { jsonValue: async () => decision, dispose: async () => {} };
+    },
+  };
+  return { page, keys };
+}
+
+function interactionTrace(page) {
+  const result = {};
+  attachCampaignWalkTraces(page, result);
+  return result.campaignPollTrace;
+}
+
+test("a mismatched clue prompt repositions before pressing E", async () => {
+  const { page, keys } = fakeInteractionPage({
+    pose: { x: 0, z: 2.25 },
+    prompt: ({ z }) => z > 1.7 ? "E　進入掩體" : "E　Water contract",
+    onWait(d) { d.mode = "clue"; },
+  });
+  assert.equal(await interact(page, "clue", {
+    target: clueAnchor, promptTitle: "Water contract", interactionId: "contract",
+  }), "clue");
+  assert.deepEqual(keys, ["KeyE"]);
+  const rows = interactionTrace(page);
+  assert.deepEqual(rows.filter((row) => row.event === "interactionPrompt").map((row) => [
+    row.matched, row.interactionId,
+  ]), [[false, "contract"], [true, "contract"]]);
+  assert.equal(rows[1].event, "walkStart");
+});
+
+test("interaction supply presses F once and resumes the same E attempt", async () => {
+  const references = [];
+  const { page, keys } = fakeInteractionPage({
+    hp: 60,
+    onWait(d, config) {
+      references.push(config.referenceHp);
+      if (references.length === 1) d.player.hp = 49;
+      else d.mode = "clue";
+    },
+  });
+  assert.equal(await interact(page, "clue"), "clue");
+  assert.deepEqual(keys, ["KeyE", "KeyF"]);
+  assert.deepEqual(references, [60, 79]);
+  const [row] = interactionTrace(page).filter((entry) => entry.event === "supplyUse");
+  assert.equal(row.applied, true);
+  assert.equal(row.focus, "BUTTON");
+  assert.equal(row.supplies.itemsUsed, 0);
+  assert.equal(row.suppliesAfter.itemsUsed, 1);
+});
+
+test("interaction watchdog retreats at most twice and keeps the three-E limit", async () => {
+  const { page, keys } = fakeInteractionPage({
+    onWait(d) { d.player.hp -= 15; },
+  });
+  await assert.rejects(interact(page, "clue", { target: clueAnchor }), /playing/);
+  assert.deepEqual(keys, ["KeyE", "KeyE", "KeyE"]);
+  const rows = interactionTrace(page);
+  const watchdogs = rows.filter((row) => row.event === "interactionWatchdog");
+  assert.deepEqual(watchdogs.map((row) => row.retreatCount), [1, 2, 2]);
+  assert.deepEqual(watchdogs.map((row) => row.drop), [15, 15, 15]);
+  assert.ok(watchdogs[0].coverPoint);
+  assert.ok(watchdogs[1].coverPoint);
+  assert.equal(watchdogs[2].coverPoint, null);
+  assert.equal(rows.filter((row) => row.event === "walkStart").length, 4);
 });
 
 test("interactions stop retrying after the third attempt", () => {

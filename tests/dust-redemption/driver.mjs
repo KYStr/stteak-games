@@ -13,6 +13,7 @@ import {
   canHoldCoverPause,
   coverExposure,
   coverWaypoints,
+  interactionCoverPoint,
   enemyTelegraphsClear,
   nearestPathPoint,
   shouldPauseForDamage,
@@ -159,28 +160,74 @@ export function needsSupply(d) {
 }
 
 export function supplyAppliedFrame({ hp, itemsUsed }, d = dustDiagnostics()) {
-  return d.player?.hp > hp || d.stats?.itemsUsed > itemsUsed;
+  if (d.player?.hp > hp || d.stats?.itemsUsed > itemsUsed) return true;
+  return d.mode === "dead" || d.player?.hp <= 0 ? "dead" : false;
 }
 
-// Use the native supply (KeyF) before an exposed walk or interaction when
-// HP is low. This is the same mechanism the walk monitor already uses.
+export function interactionStateFrame(
+  { promptTitle, interactionId, blur = false } = {},
+  d = dustDiagnostics(),
+) {
+  const focus = document.activeElement?.tagName;
+  if (blur) document.activeElement?.blur?.();
+  const prompt = document.querySelector("#context")?.textContent?.trim() ?? "";
+  return {
+    mode: d.mode,
+    hp: d.player?.hp,
+    simTime: d.challenge?.activeSeconds,
+    pos: d.player && { x: d.player.x, z: d.player.z },
+    focus,
+    prompt,
+    matched: promptTitle === undefined || prompt.replace(/^E\s+/, "") === promptTitle,
+    interactionId,
+    supplies: {
+      itemsUsed: d.stats?.itemsUsed,
+      medicine: d.profile?.supplies?.medicine,
+      item: d.profile?.equipment?.item,
+      healCharges: d.fieldEffects?.healCharges,
+    },
+  };
+}
+
+function blurActiveElement() {
+  document.activeElement?.blur?.();
+}
+
+async function pressSupply(p) {
+  const before = await p.evaluate(interactionStateFrame, { blur: true });
+  if (before.mode !== "playing" || before.hp <= 0 || before.supplies.itemsUsed !== 0)
+    return { applied: false, state: before };
+  await p.keyboard.press("KeyF");
+  let applied = false;
+  try {
+    const result = await p.waitForFunction(
+      supplyAppliedFrame, { hp: before.hp, itemsUsed: before.supplies.itemsUsed },
+      { polling: "raf", timeout: 5000 },
+    );
+    try {
+      applied = (await result.jsonValue()) === true;
+    } finally {
+      await result.dispose();
+    }
+  } catch (error) {
+    if (error.name !== "TimeoutError") throw error;
+  }
+  const state = await p.evaluate(interactionStateFrame);
+  const traces = campaignTraces(p);
+  traces.poll.append(traces.nextId, [{
+    ...before,
+    event: "supplyUse",
+    applied,
+    suppliesAfter: state.supplies,
+  }]);
+  return { applied, state };
+}
+
+// Keep the walk-start threshold and equipment policy.
 export async function useSupplyIfNeeded(p, threshold = 30, known) {
   const d = known ?? (await snapshot(p));
   if (!d.player || d.player.hp >= threshold || !needsSupply(d)) return false;
-  const before = { hp: d.player.hp, itemsUsed: d.stats.itemsUsed };
-  await p.keyboard.press("KeyF");
-  const applied = await p.waitForFunction(
-    supplyAppliedFrame, before, { polling: "raf", timeout: 5000 },
-  ).then(() => true, () => false);
-  const traces = walkTraces.get(p);
-  traces?.poll.append(traces.nextId, [{
-    event: "supplyUse",
-    simTime: d.challenge?.activeSeconds,
-    hp: before.hp,
-    pos: { x: d.player.x, z: d.player.z },
-    applied,
-  }]);
-  return applied;
+  return (await pressSupply(p)).applied;
 }
 export function trailingFollowers(d, target) {
   return escortFollowers(d).some((follower) =>
@@ -271,10 +318,16 @@ export function interactionMode(expected, d = dustDiagnostics()) {
 }
 
 // Keep this in sync with interactionWaitDecision for Playwright serialization.
-export function interactionWaitFrame({ expected, referenceHp }, d = dustDiagnostics()) {
+export function interactionWaitFrame(
+  { expected, referenceHp, allowSupply = true }, d = dustDiagnostics(),
+) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (expected.includes(d.mode)) return d.mode;
-  return referenceHp - d.player?.hp >= 10 ? "hp-drop" : false;
+  const drop = referenceHp - d.player?.hp;
+  if (drop >= 15) return "watchdog";
+  if (allowSupply && d.mode === "playing" && d.player?.hp < 50 && d.stats?.itemsUsed === 0)
+    return "supply";
+  return drop >= 10 ? "hp-drop" : false;
 }
 
 const steeringMouseHeld = new WeakSet();
@@ -315,7 +368,7 @@ export async function action(p, a, extra = "") {
 export async function mode(p, expected) {
   const result = await p.waitForFunction(
     interactionWaitFrame,
-    { expected: [expected] },
+    { expected: [expected], allowSupply: false },
     { polling: "raf", timeout: 180000 },
   );
   try {
@@ -324,52 +377,104 @@ export async function mode(p, expected) {
     await result.dispose();
   }
 }
+async function waitForInteraction(p, config) {
+  try {
+    const result = await p.waitForFunction(
+      interactionWaitFrame, config, { polling: "raf", timeout: 15000 },
+    );
+    try {
+      return await result.jsonValue();
+    } finally {
+      await result.dispose();
+    }
+  } catch (error) {
+    if (error.name !== "TimeoutError") throw error;
+    return "timeout";
+  }
+}
+
 export async function interact(p, expected, options = {}) {
   const modes = Array.isArray(expected) ? expected : [expected];
   const assertExpected = (actual) => {
     if (modes.length === 1) assert.equal(actual, modes[0]);
     else assert.ok(modes.includes(actual), `Expected ${modes.join(" or ")}, got ${actual}`);
   };
-  let referenceHp = (await snapshot(p)).player?.hp;
+  const checkAlive = (state) => {
+    if (state.mode === "dead" || state.hp <= 0) assertExpected("dead");
+  };
+  const traces = campaignTraces(p);
+  const trace = (event, state, details = {}) => {
+    traces.poll.append(traces.nextId, [{ ...state, event, ...details }]);
+  };
+  const { target, radius = 0.05, promptTitle, interactionId } = options;
+  const read = (blur = false) =>
+    p.evaluate(interactionStateFrame, { promptTitle, interactionId, blur });
+
+  let retreatCount = 0;
+  let allowSupply = true;
+  let anchor = target;
   for (let attempt = 1; ; attempt++) {
-    await p.keyboard.press("KeyE");
-    let result;
-    try {
-      result = await p.waitForFunction(
-        interactionWaitFrame,
-        { expected: modes, referenceHp },
-        { polling: "raf", timeout: 15000 },
-      );
-    } catch (error) {
-      if (error.name !== "TimeoutError") throw error;
-    }
-    let reason = "timeout";
-    if (result) {
-      try {
-        reason = await result.jsonValue();
-      } finally {
-        await result.dispose();
+    let state;
+    for (let check = 1; ; check++) {
+      state = await read(true);
+      checkAlive(state);
+      if (modes.includes(state.mode)) return state.mode;
+      anchor ??= state.pos;
+      if (promptTitle !== undefined) trace("interactionPrompt", state, { attempt });
+      if (state.matched) break;
+      assert.ok(target && canRetryInteraction(check),
+        `Expected interaction prompt ${JSON.stringify(promptTitle)}, got ${JSON.stringify(state.prompt)}`);
+      if (allowSupply && state.hp < 50 && state.supplies.itemsUsed === 0) {
+        checkAlive((await pressSupply(p)).state);
+        allowSupply = false;
       }
+      await walk(p, target, radius);
     }
+
+    let referenceHp = state.hp;
+    await p.keyboard.press("KeyE");
+    let reason = await waitForInteraction(p, { expected: modes, referenceHp, allowSupply });
+    if (reason === "supply") {
+      state = (await pressSupply(p)).state;
+      checkAlive(state);
+      allowSupply = false;
+      referenceHp = state.hp;
+      reason = await waitForInteraction(p, { expected: modes, referenceHp, allowSupply });
+    }
+    if (reason === "dead") assertExpected("dead");
     if (modes.includes(reason)) return reason;
 
-    const d = await snapshot(p);
-    if (reason === "dead" || d.mode === "dead" || d.player?.hp <= 0) {
-      assertExpected("dead");
+    state = await read();
+    checkAlive(state);
+    if (modes.includes(state.mode)) return state.mode;
+    trace("interactionRetry", state, { attempt, reason });
+    if (reason === "watchdog") {
+      let coverPoint = null;
+      if (canRetryInteraction(attempt) && retreatCount < 2 && anchor) {
+        const d = await snapshot(p);
+        checkAlive({ mode: d.mode, hp: d.player?.hp });
+        if (modes.includes(d.mode)) return d.mode;
+        coverPoint = interactionCoverPoint(
+          d.player, anchor, d.enemies?.filter((enemy) => enemy.hp > 0), d.colliders,
+        );
+        if (coverPoint) retreatCount++;
+      }
+      trace("interactionWatchdog", state, {
+        drop: referenceHp - state.hp, coverPoint, retreatCount,
+      });
+      if (coverPoint) {
+        await walk(p, coverPoint, radius);
+        state = await read();
+        checkAlive(state);
+      }
+      if (canRetryInteraction(attempt) && allowSupply && state.hp < 50 && state.supplies.itemsUsed === 0) {
+        checkAlive((await pressSupply(p)).state);
+        allowSupply = false;
+      }
+      if (coverPoint && !target) await walk(p, anchor, radius);
     }
-    const traces = walkTraces.get(p);
-    traces?.poll.append(traces.nextId, [{
-      event: "interactionRetry",
-      attempt,
-      reason,
-      simTime: d.challenge?.activeSeconds,
-      hp: d.player?.hp,
-      pos: d.player && { x: d.player.x, z: d.player.z },
-    }]);
-    if (!canRetryInteraction(attempt)) assertExpected(d.mode);
-    if (modes.includes(d.mode)) return d.mode;
-    if (options.target) await walk(p, options.target, options.radius ?? 0.05);
-    referenceHp = (await snapshot(p)).player?.hp;
+    if (!canRetryInteraction(attempt)) assertExpected(state.mode);
+    if (target) await walk(p, target, radius);
   }
 }
 export function fieldStepReadyFrame(step) {
@@ -829,12 +934,17 @@ function planWalk(d, target, radius) {
   return path;
 }
 
-export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
+function campaignTraces(p) {
   let traces = walkTraces.get(p);
   if (!traces) {
     traces = { nextId: 0, poll: new WalkTrace(), page: new WalkTrace() };
     walkTraces.set(p, traces);
   }
+  return traces;
+}
+
+export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
+  const traces = campaignTraces(p);
   const walkId = ++traces.nextId;
   try {
     return await walkRoute(
@@ -1093,7 +1203,10 @@ async function walkRoute(
           if (reachedSheet(d, target)) return "complete";
           assertPlaying(d);
         }
-        if (needsSupply(d)) await p.keyboard.press("KeyF");
+        if (needsSupply(d)) {
+          await p.evaluate(blurActiveElement);
+          await p.keyboard.press("KeyF");
+        }
         const { nearest, lookahead, distToArrival, pressure } =
           reading.steering;
         const remaining = nearest.remainingDistance;
@@ -1314,7 +1427,10 @@ async function walkRoute(
           reading = await readMonitor();
           if (reading.result) return reading.result;
         }
-        if (needsSupply(d)) await p.keyboard.press("KeyF");
+        if (needsSupply(d)) {
+          await p.evaluate(blurActiveElement);
+          await p.keyboard.press("KeyF");
+        }
 
         const { steering, status } = reading;
         // Page-side damage handling already replanned; sync the monitor's
@@ -1570,7 +1686,10 @@ async function walkRoute(
       if (reachedSheet(d, target)) return;
       assert.equal(d.mode, "playing", `Walking interrupted: ${d.mode}`);
       if (onSample && (await onSample(d))) d = await snapshot(p);
-      if (needsSupply(d)) await p.keyboard.press("KeyF");
+      if (needsSupply(d)) {
+        await p.evaluate(blurActiveElement);
+        await p.keyboard.press("KeyF");
+      }
       if (trailingFollowers(d, waypoint)) {
         clock.observe(d);
         await p.waitForTimeout(500);

@@ -200,9 +200,11 @@ export async function clues(p, order) {
     : m.clues;
   for (const c of ordered) {
     if ((await snapshot(p)).clues.includes(c.id)) continue;
-    await walk(p, { x: c.position[0], z: c.position[1] });
-    await useSupplyIfNeeded(p);
-    await interact(p, "clue");
+    const target = { x: c.position[0], z: c.position[1] };
+    await walk(p, target);
+    await interact(p, "clue", {
+      target, radius: 0.05, promptTitle: c.title, interactionId: c.id,
+    });
     console.log("Evidence", c.id);
     await action(p, "back-playing");
   }

@@ -1,3 +1,5 @@
+import { tacticalSegmentClear } from "../../games/dust-redemption/enemy-tactics.js";
+
 // Wall time is an infrastructure watchdog; game time decides route/stall budgets.
 export class ProgressClock {
   constructor({
@@ -604,7 +606,11 @@ export function canIntervene(simTime, installedAtSim, lastInterventionSim = -Inf
 export function interactionWaitDecision(expected, d, referenceHp) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (expected.includes(d.mode)) return d.mode;
-  return referenceHp - d.player?.hp >= 10 ? "hp-drop" : false;
+  const drop = referenceHp - d.player?.hp;
+  if (drop >= 15) return "watchdog";
+  if (d.mode === "playing" && d.player?.hp < 50 && d.stats?.itemsUsed === 0)
+    return "supply";
+  return drop >= 10 ? "hp-drop" : false;
 }
 
 export function canRetryInteraction(attempt) {
@@ -676,6 +682,28 @@ export function coverWaypoints(route, enemies, colliders) {
     if (covered) points.push({ x: point.x, z: point.z, routeIndex });
   });
   return points;
+}
+
+export function interactionCoverPoint(player, target, enemies, colliders) {
+  const candidates = [player];
+  for (const radius of [0.75, 1.5, 2.5, 4]) {
+    for (let i = 0; i < 16; i++) {
+      const angle = i * Math.PI / 8;
+      candidates.push({
+        x: player.x + radius * Math.cos(angle),
+        z: player.z + radius * Math.sin(angle),
+      });
+    }
+  }
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+  const cost = (point) => distance(player, point) + distance(point, target);
+  const covered = coverWaypoints(candidates, enemies, colliders);
+  covered.sort((a, b) => cost(a) - cost(b));
+  const point = covered.find((to) => tacticalSegmentClear({
+    from: player, to, colliders, radius: player.handsOccupied ? 0.8 : 0.45,
+    bounds: 22.5,
+  }));
+  return point ? { x: point.x, z: point.z } : null;
 }
 
 export class WalkTrace {
