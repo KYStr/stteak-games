@@ -342,6 +342,13 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       error.message += `; pollTrace: ${JSON.stringify(pollTrace)}`;
       return error;
     };
+    const assertPlaying = (state, message) => {
+      try {
+        assert.equal(state.mode, "playing", message);
+      } catch (error) {
+        throw withTrace(error);
+      }
+    };
     try {
       const progress = new WaypointProgress();
       let budgetSegment = -1,
@@ -353,15 +360,14 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         let reading = await poll();
         d = reading.state;
         if (completedEscortWaypoint(d, target)) {
-          assert.equal(
-            d.mode,
-            "playing",
+          assertPlaying(
+            d,
             "completed waypoint cannot hide a death or interruption",
           );
           return;
         }
         if (reachedSheet(d, target)) return;
-        assert.equal(d.mode, "playing");
+        assertPlaying(d);
         const resumed = onSample && (await onSample(d));
         if (resumed) {
           await center();
@@ -369,15 +375,14 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           reading = await poll();
           d = reading.state;
           if (completedEscortWaypoint(d, target)) {
-            assert.equal(
-              d.mode,
-              "playing",
+            assertPlaying(
+              d,
               "completed waypoint cannot hide a death or interruption",
             );
             return;
           }
           if (reachedSheet(d, target)) return;
-          assert.equal(d.mode, "playing");
+          assertPlaying(d);
         }
         if (needsSupply(d)) await p.keyboard.press("KeyF");
         const { nearest, lookahead, distToArrival, pressure } =
@@ -402,9 +407,13 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         } catch (error) {
           throw withTrace(error);
         }
-        const stalled = progress.observe(remaining, d.challenge.activeSeconds, {
-          suspended: waiting || resumed,
-        });
+        // Projected route distance can hit zero while the player still
+        // needs to close the gap after passing the endpoint.
+        const stalled = progress.observe(
+          Math.max(remaining, distToArrival),
+          d.challenge.activeSeconds,
+          { suspended: waiting || resumed },
+        );
         bestRemaining = Math.min(bestRemaining, remaining);
         const regressed = remaining > bestRemaining + 0.5;
         if (waiting) {

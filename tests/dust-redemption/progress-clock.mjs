@@ -234,7 +234,9 @@ export function purePursuitPressure(
   pushing = false,
 ) {
   if (distToArrival === 0) return 0;
-  return Math.min(pushing ? 0.4 : 1, distToArrival / (5 * simCycleWorst));
+  const travel =
+    distToArrival > 1 ? distToArrival + 0.5 : 1.5 * distToArrival;
+  return Math.min(pushing ? 0.4 : 1, travel / (5 * simCycleWorst));
 }
 
 export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
@@ -247,17 +249,19 @@ export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
   // A full cruise cycle can otherwise cross a bend before the next poll.
   const turn = distanceToPathTurn(path, nearest);
   let pressure = purePursuitPressure(distToArrival, simCycleWorst, pushing);
-  if (Number.isFinite(turn) || nearest.distance > arrivalTolerance) {
+  const correctingLateralError =
+    nearest.remainingDistance > 0 && nearest.distance > arrivalTolerance;
+  if (Number.isFinite(turn) || correctingLateralError) {
     const steeringGap = Math.hypot(lookahead.x - pos.x, lookahead.z - pos.z);
     // Keep extra headroom while turning or correcting lateral error. Long
     // feedback cycles can extend an angled input past the outgoing leg.
     const steeringCycle =
-      turn < length || nearest.distance > arrivalTolerance
+      turn < length || correctingLateralError
         ? Math.max(simCycleWorst, 5)
         : simCycleWorst;
     pressure = Math.min(
       pressure,
-      purePursuitPressure(steeringGap, steeringCycle),
+      steeringGap / (5 * steeringCycle),
     );
   }
   return { nearest, lookahead, distToArrival, pressure };
