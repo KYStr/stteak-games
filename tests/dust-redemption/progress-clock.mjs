@@ -609,7 +609,7 @@ export function arrivalInteractDecision(expected, prompt, elapsed, mode = "playi
 export function cluePromptWaitDecision({ simTime, hp, mode, matched }, start, expected) {
   if (mode === "dead" || hp <= 0) return "dead";
   if (expected.includes(mode)) return "arrived";
-  if (start.hp - hp >= 20 || simTime - start.simTime >= 2) return "watchdog";
+  if (start.hp - hp >= 15 || simTime - start.simTime >= 2) return "watchdog";
   return matched && mode === "playing" ? "matched" : false;
 }
 
@@ -628,6 +628,12 @@ export function pageTraceStalled(previous, current) {
   return Number.isFinite(previous?.simTime) && Number.isFinite(current?.simTime) &&
     Number.isFinite(previous?.ticks) && Number.isFinite(current?.ticks) &&
     current.ticks === previous.ticks && current.simTime - previous.simTime >= 2;
+}
+
+export function capturePrewarmDecision(status) {
+  if (status?.pointerId != null) return "confirmed";
+  if (status && (status.stopReason === "missing" || !Number.isFinite(status.ticks))) return "install";
+  return "fallback";
 }
 
 export function captureFailureDue(ackCaptured, pointerId) {
@@ -763,6 +769,19 @@ export function interactionWaitDecision(expected, d, referenceHp) {
   if (d.mode === "playing" && d.player?.hp < 35 && d.stats?.itemsUsed === 0)
     return "supply";
   return drop >= 10 ? "hp-drop" : false;
+}
+
+export function interactionRetreatDecision({ mode, hp, pos, simTime }, runtime, config) {
+  if (mode === "dead" || hp <= 0) return "dead";
+  if (config.expected.includes(mode)) return mode;
+  if (simTime - runtime.startedSim >= 30) return "timeout";
+  const gap = (point) => Math.hypot(pos.x - point.x, pos.z - point.z);
+  if (runtime.phase === "retreat") {
+    if (gap(config.coverPoint) <= 0.06) return "steer-anchor";
+    return !runtime.steered && "steer-cover";
+  }
+  if (gap(config.anchor) <= Math.max(config.radius, 0.06)) return "returned";
+  return !runtime.steered && "steer-anchor";
 }
 
 export function canRetryInteraction(attempt) {

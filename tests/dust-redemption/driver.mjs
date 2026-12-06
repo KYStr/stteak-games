@@ -16,6 +16,7 @@ import {
   preferCoverRoute,
   arrivalInteractDecision,
   cluePromptWaitDecision,
+  interactionRetreatDecision,
   supplyThresholdMet,
   coverWaypoints,
   nearbyCoverWaypoints,
@@ -33,6 +34,7 @@ import {
   pageTraceStalled,
   telegraphCoverDue,
   pressureWatchdogDue,
+  capturePrewarmDecision,
   captureFailureDue,
   ackLatencyFailureDue,
   pressureWatchdogSuppressed,
@@ -400,12 +402,18 @@ export function interactionMode(expected, d = dustDiagnostics()) {
 
 // Keep this in sync with interactionWaitDecision for Playwright serialization.
 export function interactionWaitFrame(
-  { expected, referenceHp, allowSupply = true }, d = dustDiagnostics(),
+  { expected, referenceHp, allowSupply = true, watchdogState = false }, d = dustDiagnostics(),
 ) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (expected.includes(d.mode)) return d.mode;
   const drop = referenceHp - d.player?.hp;
-  if (drop >= 15) return "watchdog";
+  if (drop >= 15) {
+    if (!watchdogState) return "watchdog";
+    const { x, z, hp } = d.player;
+    return { reason: "watchdog", state: {
+      mode: d.mode, hp, pos: { x, z }, simTime: d.challenge?.activeSeconds,
+    } };
+  }
   if (allowSupply && d.mode === "playing" && d.player?.hp < 35 && d.stats?.itemsUsed === 0)
     return "supply";
   return drop >= 10 ? "hp-drop" : false;
@@ -687,6 +695,37 @@ export function cluePromptWaitFrame({ start, expected, promptTitle, interactionI
   return { reason, state };
 }
 
+export function interactionRetreatFrame(config) {
+  const steer = typeof window === "undefined" ? undefined : window.__dustSteer;
+  if (typeof dustDiagnostics !== "function") return { reason: "no-steer", state: undefined };
+  const { mode, player, challenge } = dustDiagnostics();
+  const simTime = challenge?.activeSeconds;
+  const pos = player && { x: player.x, z: player.z };
+  const state = { mode, hp: player?.hp, pos, simTime };
+  const runtime = config.runtime ??= { phase: "retreat", startedSim: simTime };
+  const decide = eval(`(${config.decisionSource})`);
+  const reason = decide(state, runtime, config);
+  if (reason === "steer-cover" || reason === "steer-anchor") {
+    if (typeof steer?.setPath !== "function") return { reason: "no-steer", state };
+    const point = reason === "steer-cover" ? config.coverPoint : config.anchor;
+    const command = steer.setPath({
+      walkId: steer.walkId, route: [pos, point], target: point, arrivalTol: 0.06,
+      pushing: false, coverPoints: [], expectInteraction: undefined, guardZone: false,
+      reinstall: true, commandedAtSim: simTime,
+    }, false);
+    if (command?.captured === false) {
+      steer.stop?.("no-steer");
+      return { reason: "no-steer", state };
+    }
+    if (reason === "steer-anchor") runtime.phase = "approach";
+    runtime.steered = true;
+    return false;
+  }
+  if (!reason) return false;
+  if (runtime.steered) steer?.stop?.(reason);
+  return { reason, state };
+}
+
 export async function interact(p, expected, options = {}) {
   const modes = Array.isArray(expected) ? expected : [expected];
   const assertExpected = (actual) => {
@@ -714,11 +753,13 @@ export async function interact(p, expected, options = {}) {
   let retreatCount = 0;
   let allowSupply = true;
   let anchor = target;
+  let coverAnchor;
+  let verifiedCover = null;
   for (let attempt = 1; ; attempt++) {
     let state = await read(true);
     checkAlive(state);
     if (modes.includes(state.mode)) return state.mode;
-    anchor ??= state.pos;
+    if (!anchor && resolveTarget && state.matched) anchor = await resolveTarget();
     if (promptTitle !== undefined) trace("interactionPrompt", state, { attempt });
     if (!state.matched && (resolveTarget || (target &&
         Math.hypot(state.pos.x - anchor.x, state.pos.z - anchor.z) > Math.max(radius, 0.06)))) {
@@ -729,8 +770,19 @@ export async function interact(p, expected, options = {}) {
       if (modes.includes(state.mode)) return state.mode;
       trace("interactionPrompt", state, { attempt });
     }
+    if ((target || resolveTarget) && anchor &&
+        (anchor.x !== coverAnchor?.x || anchor.z !== coverAnchor?.z)) {
+      const d = await snapshot(p);
+      checkAlive({ mode: d.mode, hp: d.player?.hp });
+      if (modes.includes(d.mode)) return d.mode;
+      verifiedCover = interactionCoverPoint(
+        d.player, anchor, d.enemies?.filter((enemy) => enemy.hp > 0), d.colliders,
+      );
+      coverAnchor = { x: anchor.x, z: anchor.z };
+    }
 
     let reason;
+    let modeWatchdogState;
     let referenceHp = state.hp;
     const waitingForPrompt = !state.matched;
     if (waitingForPrompt) {
@@ -746,35 +798,58 @@ export async function interact(p, expected, options = {}) {
     if (!waitingForPrompt || reason === "matched") {
       referenceHp = state.hp;
       await p.keyboard.press("KeyE");
-      reason = await waitForInteraction(p, { expected: modes, referenceHp, allowSupply });
+      const waitForMode = () => waitForInteraction(p, {
+        expected: modes, referenceHp, allowSupply, ...(verifiedCover && { watchdogState: true }),
+      });
+      let result = await waitForMode();
+      reason = result.reason ?? result;
       if (reason === "supply") {
         state = (await pressSupply(p)).state;
         checkAlive(state);
         allowSupply = false;
         referenceHp = state.hp;
-        reason = await waitForInteraction(p, { expected: modes, referenceHp, allowSupply });
+        result = await waitForMode();
+        reason = result.reason ?? result;
       }
+      modeWatchdogState = result.state;
+      state = modeWatchdogState ?? state;
     }
     if (reason === "dead") assertExpected("dead");
     if (modes.includes(reason)) return reason;
 
-    if (!promptAborted) state = await read();
+    if (!promptAborted && !modeWatchdogState) state = await read();
     checkAlive(state);
     if (modes.includes(state.mode)) return state.mode;
     trace("interactionRetry", state, { attempt, reason });
     if (reason === "watchdog") {
-      let coverPoint = null;
-      if (canRetryInteraction(attempt) && retreatCount < 2 && anchor) {
-        const d = await snapshot(p);
-        checkAlive({ mode: d.mode, hp: d.player?.hp });
-        if (modes.includes(d.mode)) return d.mode;
-        coverPoint = interactionCoverPoint(
-          d.player, anchor, d.enemies?.filter((enemy) => enemy.hp > 0), d.colliders, promptAborted,
-        );
-        if (coverPoint) retreatCount++;
+      const phase = promptAborted ? "prompt" : "mode";
+      const drop = referenceHp - state.hp;
+      trace("interactionAbort", state, { drop, coverPoint: verifiedCover, retreatCount, phase });
+      if (verifiedCover && canRetryInteraction(attempt) && retreatCount < 3) {
+        const retreat = await waitForInteraction(p, {
+          expected: modes, coverPoint: verifiedCover, anchor, radius,
+          decisionSource: interactionRetreatDecision.toString(),
+        }, interactionRetreatFrame, 30000);
+        if (retreat.reason === "returned") {
+          retreatCount++;
+          trace("interactionWatchdog", state, {
+            drop, coverPoint: verifiedCover, retreatCount, phase, retreatMode: "page",
+          });
+          continue;
+        }
+        if (retreat.reason === "dead" || modes.includes(retreat.reason)) {
+          trace("interactionWatchdog", state, {
+            drop, coverPoint: verifiedCover, retreatCount, phase, retreatMode: "page",
+          });
+          checkAlive(retreat.state);
+          return retreat.reason;
+        }
       }
+      const coverPoint = canRetryInteraction(attempt) && retreatCount < 2 ? verifiedCover : null;
+      if (coverPoint) retreatCount++;
       trace("interactionWatchdog", state, {
-        drop: referenceHp - state.hp, coverPoint, retreatCount,
+        drop, coverPoint, retreatCount,
+        ...(coverPoint && { retreatMode: "walk" }),
         ...(promptAborted && { phase: "prompt" }),
       });
       if (coverPoint) {
@@ -782,11 +857,10 @@ export async function interact(p, expected, options = {}) {
         state = await read();
         checkAlive(state);
       }
-      if (canRetryInteraction(attempt) && allowSupply && state.hp < 35 && state.supplies.itemsUsed === 0) {
+      if (canRetryInteraction(attempt) && allowSupply && state.hp < 35 && state.supplies?.itemsUsed === 0) {
         checkAlive((await pressSupply(p)).state);
         allowSupply = false;
       }
-      if (coverPoint && !target && !resolveTarget) await approach(anchor);
     }
     if (!canRetryInteraction(attempt)) {
       assert.ok(!promptAborted,
@@ -881,7 +955,7 @@ export function pageSteeringInstall({
     walkId, route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
     coverPoints, expectInteraction, guardZone, reinstall, commandedAtSim,
   };
-  if (window.__dustSteer) return window.__dustSteer.setPath(command, false);
+  if (window.__dustSteer) return window.__dustSteer.setPath(command, false, true);
 
   const decide = eval(`(${steeringSource})`);
   const decideStuck = stuckSource && eval(`(${stuckSource})`);
@@ -960,14 +1034,15 @@ export function pageSteeringInstall({
     pointerType: "mouse",
     lastPointerId: null,
     lastPointerType: "mouse",
-    setPath(command, installed) {
+    setPath(command, installed, continueWalk = false) {
       const { player, challenge } = dustDiagnostics();
       const sample = {
         simTime: challenge.activeSeconds,
         hp: player.hp,
         pos: { x: player.x, z: player.z },
       };
-      const sameWalk = command.walkId != null && command.walkId === state.walkId;
+      // Retreat commands keep the walk ID but start a fresh route.
+      const sameWalk = continueWalk && command.walkId != null && command.walkId === state.walkId;
       const reusePath = command.reinstall && sameWalk;
       Object.assign(state, {
         active: true,
@@ -980,6 +1055,7 @@ export function pageSteeringInstall({
         commandedAtSim: command.commandedAtSim ?? sample.simTime,
         watchdogDue: false,
         walkId: command.walkId,
+        interactionRetreat: !continueWalk,
         supplyUsed: command.walkId != null && command.walkId === state.walkId && state.supplyUsed,
         lastSim: null,
         ema: null,
@@ -1052,13 +1128,13 @@ export function pageSteeringInstall({
   };
 
   function capture(event) {
-    if (!event.isTrusted || !state.active) return;
+    if (!event.isTrusted) return;
     state.lastPointerId = event.pointerId;
     state.lastPointerType = event.pointerType;
     if (!pad.hasPointerCapture(event.pointerId)) return;
     state.pointerId = event.pointerId;
     state.pointerType = event.pointerType;
-    tick();
+    if (state.active) tick();
   }
 
   function release(event) {
@@ -1198,7 +1274,7 @@ export function pageSteeringInstall({
         return;
       }
       if (mode === "playing" || mode === "town-walk") reacquireCapture(simTime);
-      if (!state.supplyUsed && supplyDue?.(diagnostics) &&
+      if (!state.interactionRetreat && !state.supplyUsed && supplyDue?.(diagnostics) &&
           typeof KeyboardEvent === "function" && typeof window.dispatchEvent === "function") {
         const supply = {
           event: "supplyUse", simTime, hp: player.hp, pos: { x: player.x, z: player.z },
@@ -1388,7 +1464,7 @@ export function pageSteeringInstall({
     restartTickTimer();
     tick();
   }, 100);
-  return state.setPath(command, true);
+  return state.setPath(command, true, true);
 }
 
 export function pageSteeringStop(reason) {
@@ -1799,7 +1875,8 @@ async function walkRoute(
     const pollTrace = [];
     let pageInstalled = false,
       pageTrace,
-      pageFallback = false;
+      pageFallback = false,
+      cdpImmediatePressure = false;
     const center = async () => {
       await p.mouse.move(cx, cy);
       heldPressure = 0;
@@ -2006,7 +2083,8 @@ async function walkRoute(
         if (!point) recoveryCdp = null;
         return point;
       };
-      if (!recoveryCdp && route.length > 1 && d.mode === "playing" && moveBeforeSupply() &&
+      if (!recoveryCdp && route.length > 1 && d.mode === "playing" &&
+          (cdpImmediatePressure || moveBeforeSupply()) &&
           !trailingFollowers(d, route[1])) {
         const { lookahead, pressure } = steerFor(d, 5);
         await steer(lookahead, pressure, false);
@@ -2250,6 +2328,26 @@ async function walkRoute(
           return ack.reason === "keyboard" ? "keyboard" : "fallback";
         }
       };
+      const prewarm = async (phase) => {
+        const status = await boundedPromise(p.evaluate(pageSteeringStatus), 150);
+        const decision = capturePrewarmDecision(status);
+        traces.page.append(walkId, [{
+          event: "capturePrewarm", phase, decision, pointerId: status?.pointerId ?? null,
+          simTime: d.challenge.activeSeconds, hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
+        }]);
+        return decision;
+      };
+      if (await prewarm("initial") === "fallback") {
+        if (cx === undefined) await refreshPad();
+        await releaseSteeringMouse(p);
+        await center();
+        steeringMouseHeld.add(p);
+        await p.mouse.down();
+        if (await prewarm("retry") !== "confirmed") {
+          cdpImmediatePressure = true;
+          return "fallback";
+        }
+      }
       commandPath();
 
       const checkArrivalLatch = async (status) => {

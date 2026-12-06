@@ -11,6 +11,7 @@ import {
   interactionMode,
   interactionStateFrame,
   interactionWaitFrame,
+  interactionRetreatFrame,
   cluePromptWaitFrame,
   overlayWaitFrame,
   overlayDomSummaryFrame,
@@ -49,6 +50,7 @@ import {
   telegraphCoverDue,
   pressureWatchdogDue,
   captureFailureDue,
+  capturePrewarmDecision,
   ackLatencyFailureDue,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -65,6 +67,7 @@ import {
   canIntervene,
   canRetryInteraction,
   interactionWaitDecision,
+  interactionRetreatDecision,
   coverRouteDecision,
   preferCoverRoute,
   supplyThresholdMet,
@@ -916,6 +919,58 @@ test("a failed capture retries and falls back while a monitor poll is pending", 
   assert.equal(traces.campaignPageTrace.some((row) => row.event === "pressureWatchdogSuppressed"), false);
 });
 
+test("capture pre-warm distinguishes a captured pointer, a missing controller, and failure", () => {
+  for (const pointerId of [0, 7]) assert.equal(capturePrewarmDecision({ pointerId }), "confirmed");
+  for (const status of [undefined, { ticks: 5, pointerId: null }])
+    assert.equal(capturePrewarmDecision(status), "fallback");
+  for (const status of [{ stopReason: "missing" }, {}, { pointerId: null, pressuredTicks: 1 }])
+    assert.equal(capturePrewarmDecision(status), "install");
+});
+
+test("a walk pre-warms an existing controller before sending the page command", async () => {
+  const target = { x: 1, z: 0 };
+  let player = { x: 0, z: 0, hp: 91 };
+  let pointerId = null;
+  let commands = 0;
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: {
+      move: async () => {},
+      down: async () => { pointerId = 9; },
+      up: async () => { pointerId = null; },
+    },
+    async evaluate(read, config) {
+      if (read === pageSteeringStatus) return { ticks: 5, pointerId, pressuredTicks: 5 };
+      if (read === pageSteeringInstall) {
+        commands++;
+        assert.equal(pointerId, 9);
+        assert.deepEqual(config.target, target);
+        player = { ...player, ...target };
+        return { active: true, captured: true, simTime: 3, hp: player.hp, pos: target };
+      }
+      if (read === pageSteeringStop) return { arrived: true, trace: [] };
+      const state = {
+        mode: "playing", player, challenge: { activeSeconds: 3 }, field: {},
+        camera: 0, stats: { itemsUsed: 0 }, colliders: [],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+  await walk(page, target, 0);
+  assert.equal(commands, 1);
+  assert.deepEqual({ x: player.x, z: player.z }, target);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  assert.deepEqual(traces.campaignPageTrace.filter((row) => row.event === "capturePrewarm")
+    .map(({ phase, decision, pointerId }) => [phase, decision, pointerId]),
+  [["initial", "fallback", null], ["retry", "confirmed", 9]]);
+  assert.equal(traces.campaignPageTrace.some((row) => row.event === "captureRetry"), false);
+  await releaseSteeringMouse(page);
+});
+
 function declinedPageSteering(read) {
   if (read === pageSteeringInstall)
     return { active: false, reason: "test-fallback" };
@@ -1342,7 +1397,7 @@ test("analog walks reuse captured steering and reinstall once after a page reset
         return { active: true, installed: fresh, captured, simTime: sim };
       }
       if (read === pageSteeringStatus)
-        return { ticks, pressuredTicks: ticks, pointerId: 1 };
+        return installed ? { ticks, pressuredTicks: ticks, pointerId: 1 } : { stopReason: "missing" };
       if (read === pageSteeringStop) {
         events.push("stop");
         return { arrived: true, trace: [] };
@@ -1377,7 +1432,7 @@ test("analog walks reuse captured steering and reinstall once after a page reset
   assert.deepEqual(events, ["install", "command", "down", "stop"]);
   pageActions.length = 0;
   await walk(page, { x: 12, z: 0 }, 0);
-  assert.equal(pageActions[0], pageSteeringInstall);
+  assert.deepEqual(pageActions.slice(0, 2), [pageSteeringStatus, pageSteeringInstall]);
   assert.ok(Math.abs(12 - player.x) <= 0.06);
   assert.deepEqual(route.at(-1), { x: 12, z: 0 });
   assert.deepEqual(events.slice(4), ["command", "stop"]);
@@ -1857,6 +1912,24 @@ test("serialized page controller steers the trusted pointer and guards escort re
   const recoveryRows = evaluate(pageSteeringStop, "released").trace;
   assert.equal(recoveryRows.filter(({ event }) => event === "recoveryVerification").length, 2);
   assert.equal(recoveryRows.filter(({ event }) => event === "recoveryDisplacement").length, 3);
+
+  const inactiveTicks = evaluate(pageSteeringStatus).ticks;
+  capturedId = recapturableId = 11;
+  listeners.get("pointerdown")({ isTrusted: true, pointerId: 11, pointerType: "mouse" });
+  assert.equal(evaluate(pageSteeringStatus).pointerId, 11);
+  assert.equal(evaluate(pageSteeringStatus).ticks, inactiveTicks);
+  const anchor = { x: state.player.x, z: state.player.z };
+  const coverPoint = { ...anchor, x: anchor.x + 1 };
+  const retreat = { expected: ["field"], anchor, coverPoint, radius: 0.05,
+    decisionSource: interactionRetreatDecision.toString() };
+  assert.equal(evaluate(interactionRetreatFrame, retreat), false);
+  assert.equal(globals.window.__dustSteer.walkId, recoveryWalk.walkId);
+  assert.deepEqual(globals.window.__dustSteer.target, coverPoint);
+  Object.assign(state.player, coverPoint);
+  assert.equal(evaluate(interactionRetreatFrame, retreat), false);
+  assert.deepEqual(globals.window.__dustSteer.target, anchor);
+  Object.assign(state.player, anchor);
+  assert.equal(evaluate(interactionRetreatFrame, retreat).reason, "returned");
 });
 
 test("a 20 HP drop triggers a cover pause", () => {
@@ -2055,10 +2128,14 @@ test("a pending telegraph replan yields to parley reached after the monitor samp
   };
   const latch = { simTime: 55.431, hp: 73, gap: 0.052 };
   const replans = [];
+  let installed = false;
   const page = {
     locator: () => ({ evaluate: async () => true }),
     evaluate: async (read, payload) => {
-      if (read === pageSteeringInstall) return { active: true, captured: true };
+      if (read === pageSteeringInstall) {
+        installed = true;
+        return { active: true, captured: true };
+      }
       if (read === pageSteeringReplan) {
         replans.push(payload);
         throw Error("A stale replan reached the page");
@@ -2066,6 +2143,7 @@ test("a pending telegraph replan yields to parley reached after the monitor samp
       if (read === pageSteeringStop) return { trace: [] };
       if (read === movementFieldsOf) return read(state);
       if (read === pageSteeringStatus) {
+        if (!installed) return { stopReason: "missing" };
         // The monitor already sampled movement, but the next planning read
         // will see the latch and mode produced by the page controller.
         state.mode = "parley";
@@ -2101,6 +2179,7 @@ test("the monitor plans an exit when the player is inside the inflated stuck box
         return { active: true, captured: true };
       }
       if (read === pageSteeringStatus) {
+        if (!originalRoute) return { stopReason: "missing" };
         if (backtrackRoute)
           return { arrived: true, arrivalLatch: { simTime: 8, hp: 100, gap: 0 } };
         if (replannedRoute) return {
@@ -2674,6 +2753,7 @@ function fakeInteractionPage({
   const held = new Set();
   let focused = true;
   const context = {
+    window: {},
     dustDiagnostics: () => structuredClone(d),
     document: {
       body: { classList: { contains: () => false } },
@@ -2719,7 +2799,7 @@ function fakeInteractionPage({
       } else if (fn === supplyModeReadyFrame) {
         assert.equal(evaluate(fn, config), false);
         onSupplyMode(d);
-      } else {
+      } else if (fn !== interactionRetreatFrame) {
         assert.equal(fn, supplyAppliedFrame);
       }
       const decision = evaluate(fn, config);
@@ -2986,16 +3066,67 @@ test("walk-start supply tracing records unavailable supplies only below threshol
   }]);
 });
 
-test("an unmatched clue prompt aborts at two simulation seconds or a 20 HP drop", () => {
+test("an unmatched clue prompt aborts at two simulation seconds or a 15 HP drop", () => {
   const start = { simTime: 10, hp: 70 };
   const expected = ["clue"];
-  const state = { simTime: 11.99, hp: 51, mode: "playing", matched: false };
+  const state = { simTime: 11.99, hp: 56, mode: "playing", matched: false };
   assert.equal(cluePromptWaitDecision(state, start, expected), false);
   assert.equal(cluePromptWaitDecision({ ...state, simTime: 12 }, start, expected), "watchdog");
-  assert.equal(cluePromptWaitDecision({ ...state, hp: 50, matched: true }, start, expected), "watchdog");
+  assert.equal(cluePromptWaitDecision({ ...state, hp: 55, matched: true }, start, expected), "watchdog");
   assert.equal(cluePromptWaitDecision({ ...state, matched: true }, start, expected), "matched");
   assert.equal(cluePromptWaitDecision({ ...state, mode: "clue" }, start, expected), "arrived");
   assert.equal(cluePromptWaitDecision({ ...state, hp: 0 }, start, expected), "dead");
+});
+
+test("interaction retreat decides when to steer, wait, return, or abort", () => {
+  const config = {
+    expected: ["field"], coverPoint: { x: 1, z: 0 }, anchor: { x: 0, z: 0 }, radius: 0.1,
+  };
+  const state = { mode: "playing", hp: 50, pos: config.anchor, simTime: 10 };
+  const runtime = { phase: "retreat", startedSim: 10 };
+  assert.equal(interactionRetreatDecision({ ...state, mode: "dead" }, runtime, config), "dead");
+  assert.equal(interactionRetreatDecision({ ...state, hp: 0 }, runtime, config), "dead");
+  assert.equal(interactionRetreatDecision({ ...state, mode: "field" }, runtime, config), "field");
+  assert.equal(interactionRetreatDecision(state, runtime, config), "steer-cover");
+  runtime.steered = true;
+  assert.equal(interactionRetreatDecision(state, runtime, config), false);
+  const atCover = { ...state, pos: config.coverPoint };
+  assert.equal(interactionRetreatDecision(atCover, runtime, config), "steer-anchor");
+  runtime.phase = "approach";
+  assert.equal(interactionRetreatDecision(atCover, { ...runtime, steered: false }, config), "steer-anchor");
+  assert.equal(interactionRetreatDecision(atCover, runtime, config), false);
+  assert.equal(interactionRetreatDecision({ ...state, pos: { x: 0.08, z: 0 } }, runtime, config), "returned");
+  assert.equal(interactionRetreatDecision({ ...atCover, simTime: 40 }, runtime, config), "timeout");
+});
+
+test("the serialized interaction retreat frame steers to cover and back", () => {
+  const anchor = { x: 0, z: 0 };
+  const coverPoint = { x: 1, z: 0 };
+  const routes = [];
+  const d = { mode: "playing", player: { ...anchor, hp: 50 }, challenge: { activeSeconds: 3 } };
+  const window = {
+    __dustSteer: {
+      walkId: 7,
+      setPath(command, installed) {
+        assert.equal(command.walkId, 7);
+        assert.equal(command.reinstall, true);
+        assert.equal(command.arrivalTol, 0.06);
+        assert.equal(installed, false);
+        routes.push(structuredClone(command.route));
+        Object.assign(d.player, command.target);
+      },
+    },
+  };
+  const frame = runInNewContext(`(${interactionRetreatFrame})`, { window, dustDiagnostics: () => d });
+  const config = { expected: ["field"], anchor, coverPoint, radius: 0.05,
+    decisionSource: interactionRetreatDecision.toString() };
+  const retreat = { ...config };
+  assert.equal(frame(retreat), false);
+  assert.equal(frame(retreat), false);
+  assert.equal(frame(retreat).reason, "returned");
+  assert.deepEqual(routes, [[anchor, coverPoint], [coverPoint, anchor]]);
+  delete window.__dustSteer;
+  assert.equal(frame({ ...config }).reason, "no-steer");
 });
 
 test("critical HP without supply accepts a longer detour for even a small exposure reduction", () => {
