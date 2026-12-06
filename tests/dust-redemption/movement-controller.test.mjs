@@ -17,7 +17,6 @@ import {
   waitForProgress,
   walkStartRow,
   pageSteeringMonitorReady,
-  pageSteeringCaptured,
   supplyAppliedFrame,
   useSupplyIfNeeded,
   needsSupply,
@@ -36,6 +35,8 @@ import {
 import {
   arrivalBeforeDeath,
   arrivalLatchAccepted,
+  boundedPromise,
+  pageSupplyDue,
   pressureWatchdogDue,
   EscortWait,
   escortFollowers,
@@ -595,72 +596,106 @@ test("the pressure watchdog requires two simulation seconds without pressure", (
   }
 });
 
-test("the pressure watchdog releases page steering and completes the walk over CDP", async () => {
-  let sim = 0, x = 0, pointerX = 50, polls = 0, fallback = false;
-  const input = [];
-  let resolveInstall;
-  const install = new Promise((resolve) => { resolveInstall = resolve; });
-  const page = {
-    locator: () => ({
-      evaluate: async () => true,
-      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
-    }),
-    mouse: {
-      move: async (nextX) => { pointerX = nextX; },
-      down: async () => { input.push("down"); },
-      up: async () => { input.push("up"); },
-    },
-    waitForFunction: async () => ({ dispose: async () => {} }),
-    waitForTimeout: async () => {},
-    evaluate: async (read, payload) => {
-      if (read === pageSteeringInstall) return install;
-      if (read === pageSteeringStatus)
-        return { stopReason: "missing" };
-      if (read === pageSteeringStop) {
-        assert.equal(payload, "watchdog");
-        assert.equal(sim, 2);
-        input.push(payload);
-        fallback = true;
-        resolveInstall({ active: true, captured: false, simTime: sim, hp: 100, pos: { x, z: 0 } });
-        return { trace: [] };
-      }
-      if (read === movementFieldsOf) {
-        assert.ok(++polls <= 24);
-        if (fallback) {
-          const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
-          sim += 0.7;
-          x += pressure * 4 * 0.7;
-        } else {
-          sim++;
-        }
-      }
-      const state = {
-        mode: "playing",
-        player: { x, z: 0, hp: 100 },
-        challenge: { activeSeconds: sim },
-        field: {},
-        stats: { itemsUsed: 0 },
-        camera: 0,
-        colliders: [],
-      };
-      return read === movementFieldsOf ? read(state) : state;
-    },
-  };
-  await walk(page, { x: 0.75, z: 0 }, 0);
-  assert.ok(Math.abs(x - 0.75) < 0.06);
-  assert.deepEqual(input, ["watchdog", "down", "up"]);
-  const traces = {};
-  attachCampaignWalkTraces(page, traces);
-  const watchdogs = traces.campaignPageTrace.filter((row) => row.event === "pressureWatchdog");
-  assert.deepEqual(watchdogs.map((row) => row.simTime), [2]);
-  const command = traces.campaignPageTrace.find((row) => row.event === "walkCommand");
-  const ack = traces.campaignPageTrace.find((row) => row.event === "walkCommandAck");
-  assert.equal(command.simTime, 0);
-  assert.equal(command.commandAckWallMs, null);
-  assert.equal(ack.simTime, 2);
-  assert.equal(ack.commandSentWallMs, command.commandSentWallMs);
-  assert.ok(Number.isFinite(ack.commandAckWallMs));
+test("bounded promises return settled values and time out pending work", async () => {
+  assert.equal(await boundedPromise(Promise.resolve("ready"), 100), "ready");
+  assert.equal(await boundedPromise(new Promise(() => {}), 5), undefined);
+  await assert.rejects(boundedPromise(Promise.reject(Error("failed")), 100), /failed/);
 });
+
+test("page supply requires low HP, an unused item, and an available compatible medkit", () => {
+  const ready = {
+    mode: "playing", player: { hp: 49 }, stats: { itemsUsed: 0 },
+    profile: { inventory: { medkit: 1 }, equipment: { item: "medkit" } },
+  };
+  assert.equal(pageSupplyDue(ready), true);
+  assert.equal(pageSupplyDue({ ...ready, profile: { inventory: { medkit: 1 } } }), true);
+  for (const overrides of [
+    { mode: "dead" },
+    { player: { hp: 50 } },
+    { stats: { itemsUsed: 1 } },
+    { profile: { inventory: { medkit: 0 } } },
+    { profile: { equipment: { item: "medkit" } } },
+    { profile: { inventory: { medkit: 1 }, equipment: { item: "medicine" } } },
+  ]) assert.equal(pageSupplyDue({ ...ready, ...overrides }), false);
+});
+
+for (const stalledPoll of [false, true]) {
+  test(
+    stalledPoll
+      ? "the page watchdog completes the walk over CDP with a stalled poll"
+      : "the pressure watchdog releases page steering and completes the walk over CDP",
+    async () => {
+      let sim = 0, x = 0, pointerX = 50, polls = 0, fallback = false;
+      const input = [];
+      let resolveInstall;
+      const install = new Promise((resolve) => { resolveInstall = resolve; });
+      const page = {
+        locator: () => ({
+          evaluate: async () => true,
+          boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+        }),
+        mouse: {
+          move: async (nextX) => { pointerX = nextX; },
+          down: async () => { input.push("down"); },
+          up: async () => { input.push("up"); },
+        },
+        waitForFunction: async () => ({ dispose: async () => {} }),
+        waitForTimeout: async () => {},
+        evaluate: async (read, payload) => {
+          if (read === pageSteeringInstall) return install;
+          if (read === pageSteeringStatus)
+            return stalledPoll ? { watchdogDue: true, simTime: 2 } : { stopReason: "missing" };
+          if (read === pageSteeringStop) {
+            assert.equal(payload, "watchdog");
+            assert.equal(sim, 2);
+            input.push(payload);
+            fallback = true;
+            resolveInstall({ active: true, captured: false, simTime: sim, hp: 100, pos: { x, z: 0 } });
+            return { trace: [] };
+          }
+          if (read === movementFieldsOf) {
+            assert.ok(++polls <= 24);
+            if (stalledPoll && !fallback) {
+              sim = 2;
+              return new Promise(() => {});
+            }
+            if (fallback) {
+              const pressure = (pointerX - 50) / (38 * Math.cos(Math.PI / 4));
+              sim += 0.7;
+              x += pressure * 4 * 0.7;
+            } else {
+              sim++;
+            }
+          }
+          const state = {
+            mode: "playing",
+            player: { x, z: 0, hp: 100 },
+            challenge: { activeSeconds: sim },
+            field: {},
+            stats: { itemsUsed: 0 },
+            camera: 0,
+            colliders: [],
+          };
+          return read === movementFieldsOf ? read(state) : state;
+        },
+      };
+      await walk(page, { x: 0.75, z: 0 }, 0);
+      assert.ok(Math.abs(x - 0.75) < 0.06);
+      assert.deepEqual(input, ["watchdog", "down", "up"]);
+      const traces = {};
+      attachCampaignWalkTraces(page, traces);
+      const watchdogs = traces.campaignPageTrace.filter((row) => row.event === "pressureWatchdog");
+      assert.deepEqual(watchdogs.map((row) => row.simTime), [2]);
+      const command = traces.campaignPageTrace.find((row) => row.event === "walkCommand");
+      const ack = traces.campaignPageTrace.find((row) => row.event === "walkCommandAck");
+      assert.equal(command.simTime, 0);
+      assert.equal(command.commandAckWallMs, null);
+      assert.equal(ack.simTime, 2);
+      assert.equal(ack.commandSentWallMs, command.commandSentWallMs);
+      assert.ok(Number.isFinite(ack.commandAckWallMs));
+    },
+  );
+}
 
 function declinedPageSteering(read) {
   if (read === pageSteeringInstall)
@@ -1070,10 +1105,6 @@ test("analog walks reuse captured steering and reinstall once after a page reset
       up: async () => { captured = false; events.push("up"); },
     },
     waitForFunction: async (predicate, arg, options) => {
-      if (predicate === pageSteeringCaptured) {
-        assert.equal(captured, true);
-        return { dispose: async () => {} };
-      }
       assert.equal(predicate, pageSteeringMonitorReady);
       assert.equal(arg.interval, 1000);
       assert.equal(options.polling, "raf");
@@ -1157,6 +1188,8 @@ test("analog walks reuse captured steering and reinstall once after a page reset
     [1, 3],
   );
   const commands = traces.campaignPageTrace.filter((row) => row.event === "walkCommand");
+  const retries = traces.campaignPageTrace.filter((row) => row.event === "captureRetry");
+  assert.deepEqual(retries.map((row) => row.walkId), [1, 3]);
   assert.deepEqual(commands.map((row) => row.target.x), [10, 12, 14]);
   for (const row of commands) {
     assert.ok(Number.isFinite(row.simTime));
@@ -1248,12 +1281,18 @@ test("serialized page controller steers the trusted pointer and guards escort re
   const events = [];
   const listeners = new Map();
   let tick, intervalCount = 0, capturedId = null;
+  let recapturableId = null;
+  const keys = [];
   const pad = {
     addEventListener(type, listener) {
       assert.equal(listeners.has(type), false);
       listeners.set(type, listener);
     },
     hasPointerCapture: (id) => id === capturedId,
+    setPointerCapture(id) {
+      if (id !== recapturableId) throw Error("inactive pointer");
+      capturedId = id;
+    },
     getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 50 }),
     dispatchEvent: (event) => events.push(event),
   };
@@ -1264,10 +1303,15 @@ test("serialized page controller steers the trusted pointer and guards escort re
     challenge: { activeSeconds: 0 },
   };
   const globals = {
-    window: {},
+    window: { dispatchEvent: (event) => keys.push(event) },
     document: { querySelector: () => pad },
     dustDiagnostics: () => state,
     PointerEvent: class {
+      constructor(type, options) {
+        Object.assign(this, { type, ...options });
+      }
+    },
+    KeyboardEvent: class {
       constructor(type, options) {
         Object.assign(this, { type, ...options });
       }
@@ -1294,6 +1338,8 @@ test("serialized page controller steers the trusted pointer and guards escort re
     escortPaceSource: escortPace.toString(),
     escortPaceScaleSource: escortPaceScale.toString(),
     escortTraceSource: escortTraceFields.toString(),
+    pressureWatchdogSource: pressureWatchdogDue.toString(),
+    pageSupplySource: pageSupplyDue.toString(),
     tickMs: 50,
   };
   const installed = evaluate(pageSteeringInstall, config);
@@ -1426,11 +1472,56 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(evaluate(pageSteeringInstall, config).captured, false);
   assert.equal(intervalCount, 1);
 
-  globals.window = {};
+  globals.window = { dispatchEvent: (event) => keys.push(event) };
   listeners.clear();
   assert.equal(evaluate(pageSteeringInstall, config).installed, true);
   assert.equal(evaluate(pageSteeringInstall, config).installed, false);
   assert.equal(intervalCount, 2);
+
+  state.challenge.activeSeconds = 0;
+  state.player = { x: 0, z: 0, hp: 50 };
+  state.stats = { itemsUsed: 0 };
+  state.profile = { inventory: { medkit: 1 }, equipment: { item: "medkit" } };
+  const supplyWalk = { ...config, walkId: 1 };
+  evaluate(pageSteeringInstall, supplyWalk);
+  state.challenge.activeSeconds = 1.99;
+  tick();
+  assert.equal(evaluate(pageSteeringStatus).watchdogDue, false);
+  assert.deepEqual(keys, []);
+  state.player.hp = 49;
+  state.challenge.activeSeconds = 2;
+  tick();
+  tick();
+  assert.equal(evaluate(pageSteeringStatus).watchdogDue, true);
+  assert.deepEqual(keys.map(({ type, code }) => [type, code]), [
+    ["keydown", "KeyF"], ["keyup", "KeyF"],
+  ]);
+  const supplyRows = evaluate(pageSteeringStop, "released").trace
+    .filter((row) => row.event === "supplyUse");
+  assert.equal(supplyRows.length, 1);
+  assert.deepEqual({ ...supplyRows[0], pos: { ...supplyRows[0].pos } }, {
+    event: "supplyUse", simTime: 2, hp: 49, pos: { x: 0, z: 0 }, medkit: 1, itemsUsed: 0,
+  });
+  evaluate(pageSteeringInstall, supplyWalk);
+  tick();
+  assert.equal(keys.length, 2);
+
+  state.player.hp = 100;
+  evaluate(pageSteeringInstall, config);
+  capturedId = recapturableId = 10;
+  listeners.get("pointerdown")({ isTrusted: true, pointerId: 10, pointerType: "pen" });
+  capturedId = null;
+  listeners.get("lostpointercapture")({ pointerId: 10 });
+  assert.equal(evaluate(pageSteeringInstall, config).captured, true);
+  assert.equal(events.at(-1).pointerType, "pen");
+  capturedId = null;
+  listeners.get("lostpointercapture")({ pointerId: 10 });
+  tick();
+  assert.equal(evaluate(pageSteeringStatus).pointerId, 10);
+  assert.equal(events.at(-1).type, "pointermove");
+  const captureRows = evaluate(pageSteeringStop, "released").trace
+    .filter((row) => row.event === "captureReacquired");
+  assert.deepEqual(Array.from(captureRows, (row) => row.pointerId), [10, 10]);
 });
 
 test("a 20 HP drop triggers a cover pause", () => {

@@ -567,6 +567,24 @@ export function arrivalBeforeDeath(trace, arrivalTol) {
   return false;
 }
 
+export async function boundedPromise(promise, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function pageSupplyDue({ mode, player, stats, profile }) {
+  const item = profile?.equipment?.item;
+  return mode === "playing" && player?.hp < 50 && stats?.itemsUsed === 0 &&
+    profile?.inventory?.medkit > 0 && (item == null || item === "medkit");
+}
+
 export function pressureWatchdogDue(commandedAtSim, simTime, pressuredTicks) {
   return Number.isFinite(commandedAtSim) && Number.isFinite(simTime) &&
     pressuredTicks === 0 && simTime - commandedAtSim >= 2;

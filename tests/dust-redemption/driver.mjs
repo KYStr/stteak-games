@@ -19,6 +19,8 @@ import {
   shouldPauseForDamage,
   arrivalBeforeDeath,
   arrivalLatchAccepted,
+  boundedPromise,
+  pageSupplyDue,
   pressureWatchdogDue,
   pursuitSteering,
   shouldFallbackPageSteering,
@@ -579,6 +581,7 @@ function reachedSheet(d, target) {
 export class NoReachableRouteError extends Error {}
 
 export function pageSteeringInstall({
+  walkId,
   route,
   target,
   arrivalTol,
@@ -592,6 +595,8 @@ export function pageSteeringInstall({
   escortPaceSource,
   escortPaceScaleSource,
   escortTraceSource,
+  pressureWatchdogSource,
+  pageSupplySource,
   escortDecision,
   recoveryRoute,
   coverPoints,
@@ -607,7 +612,7 @@ export function pageSteeringInstall({
     };
 
   const command = {
-    route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
+    walkId, route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
     coverPoints,
   };
   if (window.__dustSteer) return window.__dustSteer.setPath(command, false);
@@ -620,6 +625,8 @@ export function pageSteeringInstall({
   const escortPaceScale = escortPaceScaleSource && eval(`(${escortPaceScaleSource})`);
   const paceFor = escortPaceSource && eval(`(${escortPaceSource})`);
   const traceEscort = escortTraceSource && eval(`(${escortTraceSource})`);
+  const watchdogDue = pressureWatchdogSource && eval(`(${pressureWatchdogSource})`);
+  const supplyDue = pageSupplySource && eval(`(${pageSupplySource})`);
 
   function escortFields(diagnostics) {
     const followers = followersOf?.(diagnostics) ?? [];
@@ -647,6 +654,8 @@ export function pageSteeringInstall({
     active: false,
     pointerId: null,
     pointerType: "mouse",
+    lastPointerId: null,
+    lastPointerType: "mouse",
     setPath(command, installed) {
       const { player, challenge } = dustDiagnostics();
       const sample = {
@@ -654,8 +663,6 @@ export function pageSteeringInstall({
         hp: player.hp,
         pos: { x: player.x, z: player.z },
       };
-      if (state.pointerId !== null && !pad.hasPointerCapture(state.pointerId))
-        state.pointerId = null;
       Object.assign(state, {
         active: true,
         path: command.recoveryRoute ?? command.route,
@@ -663,6 +670,10 @@ export function pageSteeringInstall({
         arrivalTol: command.arrivalTol,
         pushing: command.pushing,
         trace: [],
+        commandedAtSim: sample.simTime,
+        watchdogDue: false,
+        walkId: command.walkId,
+        supplyUsed: command.walkId != null && command.walkId === state.walkId && state.supplyUsed,
         lastSim: null,
         ema: null,
         stopReason: null,
@@ -680,6 +691,7 @@ export function pageSteeringInstall({
         pressuredTicks: 0,
         lastGap: null,
       });
+      reacquireCapture(sample.simTime);
       if (state.pointerId !== null) tick();
       return { active: true, installed, captured: state.pointerId !== null, ...sample };
     },
@@ -715,8 +727,10 @@ export function pageSteeringInstall({
   };
 
   function capture(event) {
-    if (!event.isTrusted || !state.active || !pad.hasPointerCapture(event.pointerId))
-      return;
+    if (!event.isTrusted || !state.active) return;
+    state.lastPointerId = event.pointerId;
+    state.lastPointerType = event.pointerType;
+    if (!pad.hasPointerCapture(event.pointerId)) return;
     state.pointerId = event.pointerId;
     state.pointerType = event.pointerType;
     tick();
@@ -727,18 +741,44 @@ export function pageSteeringInstall({
       state.pointerId = null;
   }
 
-  function dispatch(type, x = 0, y = 0) {
-    if (state.pointerId === null) return;
+  function reacquireCapture(simTime) {
+    if (state.pointerId !== null && pad.hasPointerCapture(state.pointerId)) return;
+    state.pointerId = null;
+    const { lastPointerId, lastPointerType } = state;
+    if (lastPointerId === null) return;
+    // Reinitialize the game's pad listener as well as native capture.
+    try {
+      if (typeof PointerEvent === "function")
+        dispatch("pointerdown", 0, 0, lastPointerId, lastPointerType);
+      if (!pad.hasPointerCapture(lastPointerId)) pad.setPointerCapture?.(lastPointerId);
+    } catch {
+      // The browser may have already ended this pointer.
+    }
+    if (!pad.hasPointerCapture(lastPointerId)) return;
+    state.pointerId = lastPointerId;
+    state.pointerType = lastPointerType;
+    state.trace.push({ event: "captureReacquired", simTime, pointerId: lastPointerId });
+  }
+
+  function endPointer(event) {
+    if (!event.isTrusted || event.pointerId !== state.lastPointerId) return;
+    state.lastPointerId = null;
+    state.pointerId = null;
+  }
+
+  function dispatch(type, x = 0, y = 0, pointerId = state.pointerId,
+    pointerType = state.pointerType) {
+    if (pointerId === null) return;
     const rect = pad.getBoundingClientRect();
     pad.dispatchEvent(
       new PointerEvent(type, {
         bubbles: true,
         cancelable: true,
-        pointerId: state.pointerId,
-        pointerType: state.pointerType,
+        pointerId,
+        pointerType,
         clientX: rect.left + rect.width / 2 + x * rect.width * 0.38,
         clientY: rect.top + rect.height / 2 + y * rect.height * 0.38,
-        buttons: type === "pointermove" ? 1 : 0,
+        buttons: 1,
         isPrimary: true,
       }),
     );
@@ -751,6 +791,19 @@ export function pageSteeringInstall({
       const diagnostics = dustDiagnostics();
       const { mode, player, camera, challenge, field, enemies } = diagnostics;
       const simTime = challenge.activeSeconds;
+      if (mode === "playing" || mode === "town-walk") reacquireCapture(simTime);
+      if (!state.supplyUsed && supplyDue?.(diagnostics) &&
+          typeof KeyboardEvent === "function" && typeof window.dispatchEvent === "function") {
+        const keys = { code: "KeyF", key: "f", bubbles: true, cancelable: true };
+        const supply = {
+          event: "supplyUse", simTime, hp: player.hp, pos: { x: player.x, z: player.z },
+          medkit: diagnostics.profile.inventory.medkit, itemsUsed: diagnostics.stats.itemsUsed,
+        };
+        state.supplyUsed = true;
+        window.dispatchEvent(new KeyboardEvent("keydown", keys));
+        window.dispatchEvent(new KeyboardEvent("keyup", keys));
+        state.trace.push(supply);
+      }
       if (state.lastSim !== null && simTime > state.lastSim) {
         const delta = simTime - state.lastSim;
         state.ema = state.ema === null ? delta : 0.5 * (state.ema + delta);
@@ -854,6 +907,7 @@ export function pageSteeringInstall({
           }
         }
       } finally {
+        state.watchdogDue = watchdogDue?.(state.commandedAtSim, simTime, state.pressuredTicks) ?? false;
         state.trace.push({
           simTime,
           gap,
@@ -883,6 +937,8 @@ export function pageSteeringInstall({
   // The game's pad listener runs first and establishes native capture.
   pad.addEventListener("pointerdown", capture);
   pad.addEventListener("lostpointercapture", release);
+  window.addEventListener?.("pointerup", endPointer, true);
+  window.addEventListener?.("pointercancel", endPointer, true);
   setInterval(tick, tickMs);
   return state.setPath(command, true);
 }
@@ -899,6 +955,7 @@ export function pageSteeringMonitorReady(wait) {
   wait.started ??= performance.now();
   const state = window.__dustSteer;
   if (!state?.active) return true;
+  if (state.watchdogDue) return true;
   if (performance.now() - wait.started >= wait.interval) return true;
   // Wake the monitor as soon as the pressure watchdog is due or the player
   // takes meaningful damage, instead of waiting out the fixed interval.
@@ -912,20 +969,18 @@ export function pageSteeringMonitorReady(wait) {
     wait.referenceHp - d.player?.hp >= 10;
 }
 
-export function pageSteeringCaptured() {
-  return window.__dustSteer?.pointerId != null;
-}
-
 export function pageSteeringStatus() {
   const {
     ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap, coverPause,
-    damageReplans, referenceHp,
+    damageReplans, referenceHp, watchdogDue, lastSim,
   } = window.__dustSteer ?? { stopReason: "missing" };
   return {
     ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap,
     coverPaused: Boolean(coverPause),
     damageReplans: damageReplans ?? 0,
     damageReferenceHp: referenceHp ?? null,
+    watchdogDue: Boolean(watchdogDue),
+    simTime: lastSim,
   };
 }
 
@@ -1099,9 +1154,11 @@ async function walkRoute(
       state.player && pursuitSteering(
         route, state.player, simCycleWorst, state.field?.traversal?.type === "push",
       );
-    const poll = async () => {
+    const poll = async (timeoutMs) => {
       const started = Date.now();
-      const state = await sample(p);
+      const pending = sample(p);
+      const state = await (timeoutMs === undefined ? pending : boundedPromise(pending, timeoutMs));
+      if (state === undefined) return;
       const finished = Date.now(),
         sim = state.challenge?.activeSeconds;
       const lastSimCycle =
@@ -1355,11 +1412,13 @@ async function walkRoute(
     const runPageSteering = async () => {
       traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
+      const monitorTimeoutMs = 1500;
       let commandedAtSim, lastInterventionSim, recordedPressure;
       let firstMonitor = true, pageDamageSeen = 0;
       let ack, captureHandled;
       const commandPath = () => {
         const config = {
+          walkId,
           route,
           target: route.at(-1),
           arrivalTol,
@@ -1372,6 +1431,8 @@ async function walkRoute(
           escortPaceSource: escortPace.toString(),
           escortPaceScaleSource: escortPaceScale.toString(),
           escortTraceSource: escortTraceFields.toString(),
+          pressureWatchdogSource: pressureWatchdogDue.toString(),
+          pageSupplySource: pageSupplyDue.toString(),
           escortDecision,
           recoveryRoute,
           coverPoints: walkCoverPoints,
@@ -1422,6 +1483,7 @@ async function walkRoute(
         if (!ack.captured && !captureHandled) {
           captureHandled = true;
           const { simTime, hp, pos } = ack;
+          traces.page.append(walkId, [{ event: "captureRetry", simTime, hp, pos }]);
           // Panels can clear game capture while CDP still holds the button.
           // Reuse cached pad geometry; a bounding-box round trip under load
           // leaves the player stationary in the open.
@@ -1430,25 +1492,13 @@ async function walkRoute(
           await center();
           steeringMouseHeld.add(p);
           await p.mouse.down();
-          const captured = typeof p.waitForFunction !== "function" ||
-            await p.waitForFunction(
-              pageSteeringCaptured, null, { polling: "raf", timeout: 3000 },
-            ).then(() => true, () => false);
-          if (!captured) {
-            traces.page.append(walkId, [{
-              event: "captureRetry", simTime, hp, pos,
-            }]);
-            await p.mouse.up();
-            await center();
-            await p.mouse.down();
-          }
         }
       };
       commandPath();
 
       const checkArrivalLatch = async (status) => {
-        status ??= await p.evaluate(pageSteeringStatus);
-        if (!arrivalLatchAccepted(status.arrivalLatch)) return false;
+        status ??= await boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs);
+        if (!arrivalLatchAccepted(status?.arrivalLatch)) return false;
         await stopPage("terminal");
         return true;
       };
@@ -1457,17 +1507,37 @@ async function walkRoute(
       const budgetFor = segmentBudget();
       let monitorCycles = 0,
         steeringFrom = from;
+      const fallbackForPressure = async (simTime) => {
+        traces.page.append(walkId, [{
+          event: "pressureWatchdog",
+          simTime,
+          hp: d.player.hp,
+          pos: { x: d.player.x, z: d.player.z },
+        }]);
+        await stopPage("watchdog");
+        await releaseSteeringMouse(p);
+        return "fallback";
+      };
       const readMonitor = async () => {
         // Let already-resolved acks run without waiting for an outstanding install.
         const ackResult = await Promise.resolve().then(handleAck);
         if (ackResult) return { result: ackResult };
-        const reading = await poll();
-        d = reading.state;
+        const [reading, status] = await Promise.all([
+          poll(monitorTimeoutMs),
+          boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs),
+        ]);
+        if (reading) d = reading.state;
         if (ack && !ack.active) return { result: await handleAck() };
-        const status = await p.evaluate(pageSteeringStatus);
-        if (await checkArrivalLatch(status)) return { result: "arrived" };
+        if (status && await checkArrivalLatch(status)) return { result: "arrived" };
         const lateAckResult = await handleAck();
         if (lateAckResult) return { result: lateAckResult };
+        if (!reading) {
+          if (status?.watchdogDue && !status.stopReason && !status.coverPaused &&
+              !["wait", "backtrack", "circle"].includes(escortDecision?.escortAction))
+            return { result: await fallbackForPressure(status.simTime ?? d.challenge.activeSeconds) };
+          return {};
+        }
+        if (!status) return reading;
         if (!recordedPressure && status.pressuredTicks > 0) {
           recordedPressure = true;
           traces.page.append(walkId, [{
@@ -1525,6 +1595,7 @@ async function walkRoute(
       while (firstMonitor || route.length > 1) {
         let reading = await readMonitor();
         if (reading.result) return reading.result;
+        if (!reading.state) continue;
         const intervened = onSample && (await onSample(d));
         const simTime = d.challenge.activeSeconds;
         if (
@@ -1543,6 +1614,7 @@ async function walkRoute(
           monitorCycles = 0;
           reading = await readMonitor();
           if (reading.result) return reading.result;
+          if (!reading.state) continue;
         }
         if (needsSupply(d)) {
           await p.evaluate(blurActiveElement);
@@ -1550,6 +1622,7 @@ async function walkRoute(
         }
 
         const { steering, status } = reading;
+        if (!status) continue;
         // Page-side damage handling already replanned; sync the monitor's
         // reference so it does not override the cover route with a replan.
         if (status.damageReplans > pageDamageSeen) {
@@ -1609,7 +1682,7 @@ async function walkRoute(
               const coverReading = await readMonitor();
               if (coverReading.result) return coverReading.result;
               clock.observe(d);
-              if (!coverReading.status.coverPaused) break;
+              if (coverReading.status && !coverReading.status.coverPaused) break;
               await p.waitForTimeout(50);
             }
           }
@@ -1630,17 +1703,12 @@ async function walkRoute(
           !suspended && !status.coverPaused &&
           previous?.escortAction !== "wait" && previous?.escortAction !== "backtrack" &&
           previous?.escortAction !== "circle" &&
-          pressureWatchdogDue(commandedAtSim, d.challenge?.activeSeconds, status.pressuredTicks ?? 0)
+          (status.watchdogDue ||
+            pressureWatchdogDue(commandedAtSim, d.challenge?.activeSeconds, status.pressuredTicks ?? 0))
         ) {
-          await stopPage("watchdog");
-          traces.page.append(walkId, [{
-            event: "pressureWatchdog",
-            simTime: d.challenge.activeSeconds,
-            hp: d.player.hp,
-            pos: { x: d.player.x, z: d.player.z },
-          }]);
-          await releaseSteeringMouse(p);
-          return "fallback";
+          return fallbackForPressure(
+            (status.watchdogDue ? status.simTime : null) ?? d.challenge.activeSeconds,
+          );
         }
         const stalled = progress.observe(
           Math.max(nearest.remainingDistance, distToArrival),
@@ -1680,12 +1748,14 @@ async function walkRoute(
           await retrace(nearest);
           return "retry";
         }
-        const ready = await p.waitForFunction(
+        const ready = p.waitForFunction(
           pageSteeringMonitorReady,
           { interval: suspended ? 180 : 1000, commandedAtSim, referenceHp },
-          { polling: "raf", timeout: 180000 },
-        );
-        await ready.dispose();
+          { polling: "raf", timeout: monitorTimeoutMs },
+        ).then((handle) => handle.dispose(), (error) => {
+          if (error.name !== "TimeoutError") throw error;
+        });
+        await boundedPromise(ready, monitorTimeoutMs);
       }
       return "arrived";
     };
