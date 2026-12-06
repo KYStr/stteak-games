@@ -38,6 +38,7 @@ import {
   captureReadinessDecision,
   captureVerificationDecision,
   keyboardKeysForVector,
+  keyboardCalibrationDecision,
   keyboardBurstMs,
   updateKeyboardMsPerMeter,
   keyboardWaypointObservation,
@@ -79,6 +80,42 @@ export async function snapshot(p) {
 
 // Playwright runs this self-contained function with an undefined argument.
 // Passing diagnostics explicitly lets unit tests exercise the same projection.
+export async function pageKeyboardBurst({ keys, maxSimSeconds, maxDisplacement }) {
+  if (typeof dustDiagnostics !== "function") return null;
+  const initial = dustDiagnostics();
+  if (!initial?.player) return null;
+  const before = { x: initial.player.x, z: initial.player.z };
+  const startSim = initial.challenge?.activeSeconds;
+  if (!Number.isFinite(startSim)) return null;
+  const dispatch = (type, key) => window.dispatchEvent(
+    new KeyboardEvent(type, { code: key, key, bubbles: true, cancelable: true }),
+  );
+  try {
+    if (initial.mode === "playing") for (const key of keys) dispatch("keydown", key);
+    let state = initial;
+    while (state?.player) {
+      const after = { x: state.player.x, z: state.player.z };
+      const simDelta = state.challenge?.activeSeconds - startSim;
+      const displacement = Math.hypot(after.x - before.x, after.z - before.z);
+      if (state.mode !== "playing" || simDelta >= maxSimSeconds || displacement >= maxDisplacement)
+        return { before, after, simDelta, displacement, mode: state.mode };
+      if (!Number.isFinite(simDelta)) return null;
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      state = dustDiagnostics();
+    }
+    return null;
+  } finally {
+    for (const key of keys) dispatch("keyup", key);
+  }
+}
+
+export function pageKeyboardFocus() {
+  document.activeElement?.blur?.();
+  document.querySelector("canvas")?.focus?.();
+  window.focus?.();
+  return document.activeElement?.tagName ?? null;
+}
+
 export function movementFieldsOf(d = dustDiagnostics()) {
   const { mode, player, camera, challenge, stats, profile, field, nightFlow } =
     d;
@@ -2055,9 +2092,51 @@ async function walkRoute(
     let keyGap = null;
     let keyboardMsPerMeter = 45;
     let lastKeyboardBurst = null;
-    const traceKeys = () => traces.page.append(walkId, [{
-      event: "fallbackKeyState", simTime: d.challenge?.activeSeconds,
-      gap: keyGap, keys: [...heldKeys], heldMs: lastKeyboardBurst?.heldMs ?? null,
+    let keyboardCalibrated = false;
+    let keyboardSectorOffset = 0;
+    let keyboardRefocusPending = false;
+    let keyboardRefocused = false;
+    let calibrationProbes = 0;
+    const resetKeyboardCalibration = () => {
+      keyboardCalibrated = false;
+      calibrationProbes = 0;
+    };
+    const traceCalibration = (decision, fields, simTime = d.challenge?.activeSeconds) =>
+      traces.page.append(walkId, [{
+        event: "keyboardCalibration", decision, sectorOffset: keyboardSectorOffset, simTime, ...fields,
+      }]);
+    const calibrateKeyboard = (player = d.player, simTime = d.challenge?.activeSeconds) => {
+      if (!lastKeyboardBurst || !player) return;
+      const { pos, target, heldMs, calibration, pageBounded } = lastKeyboardBurst;
+      lastKeyboardBurst = null;
+      const observed = { dx: player.x - pos.x, dz: player.z - pos.z };
+      if (!pageBounded) {
+        keyboardMsPerMeter = updateKeyboardMsPerMeter(
+          keyboardMsPerMeter, Math.hypot(observed.dx, observed.dz), heldMs,
+        );
+      }
+      if (!calibration) return;
+      const desired = { dx: target.x - pos.x, dz: target.z - pos.z };
+      const { decision, sectorOffsetDelta, progress, displacement } = keyboardCalibrationDecision({
+        desired, observed,
+        gapBefore: Math.hypot(desired.dx, desired.dz),
+        gapAfter: Math.hypot(target.x - player.x, target.z - player.z),
+      });
+      if (decision === "no-displacement" && !keyboardRefocused && calibrationProbes < 4) {
+        keyboardRefocusPending = true;
+        return;
+      }
+      if (decision === "recalibrate")
+        keyboardSectorOffset = (keyboardSectorOffset + sectorOffsetDelta + 8) % 8;
+      keyboardCalibrated = decision !== "recalibrate" || calibrationProbes >= 4;
+      traceCalibration(decision, {
+        progress, displacement,
+        ...(decision === "recalibrate" && { sectorOffsetDelta, probeLimitReached: keyboardCalibrated }),
+      }, simTime);
+    };
+    const traceKeys = (keys = [...heldKeys], simTime = d.challenge?.activeSeconds) => traces.page.append(walkId, [{
+      event: "fallbackKeyState", simTime,
+      gap: keyGap, keys, heldMs: lastKeyboardBurst?.heldMs ?? null,
       msPerMeter: keyboardMsPerMeter,
     }]);
     const releaseKeys = async () => {
@@ -2071,25 +2150,59 @@ async function walkRoute(
       if (failed) throw failed.reason;
     };
     const keyBurst = async (point, maxMs = 120, pace = 1, supply = false) => {
+      if (lastKeyboardBurst?.calibration) return;
       const dx = point.x - d.player.x;
       const dz = point.z - d.player.z;
       keyGap = Math.hypot(dx, dz);
-      const keys = pace > 0 ? keyboardKeysForVector(dx, dz, d.camera) : [];
+      const keys = pace > 0 ? keyboardKeysForVector(dx, dz, d.camera, keyboardSectorOffset) : [];
+      const calibration = keys.length > 0 && !keyboardCalibrated;
+      if (calibration && keyboardRefocusPending) {
+        keyboardRefocusPending = false;
+        keyboardRefocused = true;
+        const activeTag = await p.evaluate(pageKeyboardFocus).catch(() => null);
+        traceCalibration("refocus", { activeTag });
+      }
+      if (calibration) calibrationProbes++;
       const heldMs = keys.length
         ? Math.max(8, keyboardBurstMs(keyGap, keyboardMsPerMeter, maxMs) * pace)
         : maxMs;
       lastKeyboardBurst = keys.length
-        ? { pos: { x: d.player.x, z: d.player.z }, heldMs, target: { x: point.x, z: point.z } }
+        ? { pos: { x: d.player.x, z: d.player.z }, heldMs, target: { x: point.x, z: point.z }, calibration }
         : null;
-      try {
-        for (const key of keys) {
-          heldKeys.add(key);
-          await p.keyboard.down(key);
+      let burst;
+      if (keys.length) {
+        try {
+          burst = await p.evaluate(pageKeyboardBurst, {
+            keys,
+            maxSimSeconds: calibration ? 0.3 : Math.max(0.05, Math.min(0.6, keyGap / 5 * 0.8)) * pace,
+            maxDisplacement: calibration ? 0.35 : Math.max(0.1, keyGap * 0.8),
+          });
+        } catch {
+          // Fall back to Playwright input if the page burst is unavailable.
         }
-        if (heldKeys.size) traceKeys();
-        await p.waitForTimeout(heldMs);
-      } finally {
-        await releaseKeys();
+      }
+      if (Number.isFinite(burst?.displacement) && Number.isFinite(burst.after?.x) &&
+          Number.isFinite(burst.after?.z) && Number.isFinite(burst.simDelta)) {
+        const simTime = d.challenge?.activeSeconds;
+        const endSim = simTime + burst.simDelta;
+        Object.assign(lastKeyboardBurst, {
+          pos: burst.before ?? lastKeyboardBurst.pos, after: burst.after,
+          heldMs: Math.round(burst.simDelta * 1000), pageBounded: true,
+        });
+        traceKeys(keys, simTime);
+        traceKeys([], endSim);
+        calibrateKeyboard(lastKeyboardBurst.after, endSim);
+      } else {
+        try {
+          for (const key of keys) {
+            heldKeys.add(key);
+            await p.keyboard.down(key);
+          }
+          if (heldKeys.size) traceKeys();
+          await p.waitForTimeout(heldMs);
+        } finally {
+          await releaseKeys();
+        }
       }
       if (supply && moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
     };
@@ -2118,17 +2231,6 @@ async function walkRoute(
         overshooting = false,
         neutralizedForOvershoot = false;
       let keyboardWaypointState;
-      const calibrateKeyboard = () => {
-        if (!lastKeyboardBurst || !d.player) return;
-        const displacement = Math.hypot(
-          d.player.x - lastKeyboardBurst.pos.x,
-          d.player.z - lastKeyboardBurst.pos.z,
-        );
-        keyboardMsPerMeter = updateKeyboardMsPerMeter(
-          keyboardMsPerMeter, displacement, lastKeyboardBurst.heldMs,
-        );
-        lastKeyboardBurst = null;
-      };
       const keyboardRecoveryTarget = (lookahead) => {
         if (!recoveryKeyboard || !d.player) return null;
         const pos = { x: d.player.x, z: d.player.z };
@@ -2205,7 +2307,7 @@ async function walkRoute(
           ? { decision: "hold", state: keyboardWaypointState }
           : keyboardWaypointObservation(keyboardWaypointState, {
             segment: nearest.segment, gap: waypointGap,
-            simTime: d.challenge.activeSeconds,
+            simTime: d.challenge.activeSeconds, crossTrack: nearest.distance,
           });
         keyboardWaypointState = observation.state;
         const stalled = observation.decision === "stall";
@@ -2227,6 +2329,28 @@ async function walkRoute(
           overshooting = neutralizedForOvershoot = false;
           keyboardWaypointState = undefined;
           continue;
+        }
+        if (observation.decision === "recalibrate") {
+          await releaseKeys();
+          traces.page.append(walkId, [{
+            event: "keyboardRecovery", decision: "cross-track", crossTrack: nearest.distance,
+            segment: nearest.segment, waypointGap, remainingDistance: remaining,
+            simTime: d.challenge.activeSeconds, pos: { x: d.player.x, z: d.player.z },
+          }]);
+          resetKeyboardCalibration();
+          keyboardWaypointState = undefined;
+          if (canReplanWalk(replans)) {
+            replans++;
+            if (await replanOriginal("keyboard-cross-track")) return "complete";
+            bestRemaining = Infinity;
+            overshooting = neutralizedForOvershoot = false;
+            continue;
+          }
+          if (!canReplanWalk(replans - 1))
+            throw withTrace(Error("Keyboard movement exceeded the cross-track limit after retry"));
+          await retrace(nearest);
+          retry = true;
+          break;
         }
         bestRemaining = Math.min(bestRemaining, remaining);
         const regressed = remaining > bestRemaining + 0.5;
@@ -2260,6 +2384,7 @@ async function walkRoute(
           (nearest.distance > 0.5 ? lookahead : activeWaypoint);
         if (observation.decision === "oscillation") {
           await releaseKeys();
+          resetKeyboardCalibration();
           const skipped = route[nearest.segment + 2] ?? activeWaypoint;
           traces.page.append(walkId, [{
             event: "keyboardRecovery", decision: "oscillation", segment: nearest.segment,
@@ -2795,7 +2920,12 @@ async function walkRoute(
           if (ackResult) return { result: ackResult };
           if (generation !== commandGeneration) return {};
 
-          await keyBurst(steerFor(d, 5).lookahead);
+          const steering = steerFor(d, 5);
+          if (steering.nearest.distance > 3) {
+            await stopPage("fallback");
+            return { result: "fallback" };
+          }
+          await keyBurst(steering.lookahead);
           const attemptsBeforePoll = captureAttempts;
           const sample = await Promise.race([
             Promise.all([
@@ -2807,7 +2937,10 @@ async function walkRoute(
           if (!sample || captureFailure) return { result: await handleAck() };
           if (generation !== commandGeneration) return {};
           const [reading, status] = sample;
-          if (reading) d = reading.state;
+          if (reading) {
+            d = reading.state;
+            calibrateKeyboard();
+          }
           if (d.mode !== "playing") {
             ackOverdue = false;
             return processMonitor(reading, status ?? {}, generation, attemptsBeforePoll);

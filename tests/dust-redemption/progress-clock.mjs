@@ -630,18 +630,34 @@ export function pageTraceStalled(previous, current) {
     current.ticks === previous.ticks && current.simTime - previous.simTime >= 2;
 }
 
-export function keyboardKeysForVector(dx, dz, camera) {
+export function keyboardKeysForVector(dx, dz, camera, sectorOffset = 0) {
   if (dx === 0 && dz === 0) return [];
   const a = Math.PI / 4 + (camera * Math.PI) / 2;
   const x = dx * Math.cos(a) - dz * Math.sin(a);
   const z = dx * Math.sin(a) + dz * Math.cos(a);
-  const sector = Math.round(Math.atan2(z, x) / (Math.PI / 4));
+  const sector = ((Math.round(Math.atan2(z, x) / (Math.PI / 4)) + sectorOffset) % 8 + 8) % 8;
   const sx = Math.round(Math.cos((sector * Math.PI) / 4));
   const sz = Math.round(Math.sin((sector * Math.PI) / 4));
   return [
     ...(sx ? [sx > 0 ? "ArrowRight" : "ArrowLeft"] : []),
     ...(sz ? [sz > 0 ? "ArrowDown" : "ArrowUp"] : []),
   ];
+}
+
+export function keyboardCalibrationDecision({ desired, observed, gapBefore, gapAfter }) {
+  const displacement = Math.hypot(observed.dx, observed.dz);
+  const desiredLength = Math.hypot(desired.dx, desired.dz);
+  const progress = desiredLength
+    ? (observed.dx * desired.dx + observed.dz * desired.dz) / desiredLength
+    : 0;
+  if (displacement < 0.05)
+    return { decision: "no-displacement", sectorOffsetDelta: 0, progress, displacement, angleError: 0 };
+  const angle = Math.atan2(desired.dz, desired.dx) - Math.atan2(observed.dz, observed.dx);
+  const angleError = Math.atan2(Math.sin(angle), Math.cos(angle));
+  const sectorOffsetDelta = Math.round(angleError / (Math.PI / 4)) || 0;
+  const decision = sectorOffsetDelta === 0 && progress > 0 &&
+    (gapAfter === undefined || gapAfter <= gapBefore + 0.05) ? "calibrated" : "recalibrate";
+  return { decision, sectorOffsetDelta, progress, displacement, angleError };
 }
 
 export function captureReadinessDecision(surface) {
@@ -689,10 +705,16 @@ export function updateKeyboardMsPerMeter(current, displacement, heldMs) {
   return Math.max(8, Math.min(200, observed));
 }
 
-export function keyboardWaypointObservation(state, { segment, gap, simTime } = {}) {
+export function keyboardWaypointObservation(state, { segment, gap, simTime, crossTrack } = {}) {
   const safeGap = Number.isFinite(gap) ? gap : Infinity;
   const safeSegment = Number.isFinite(segment) ? segment : 0;
   const safeSim = Number.isFinite(simTime) ? simTime : 0;
+  if (Number.isFinite(crossTrack) && crossTrack > 3) {
+    return {
+      decision: "recalibrate",
+      state: state ?? { segment: safeSegment, bestGap: safeGap, regressions: 0, lastImprovementSim: safeSim },
+    };
+  }
   if (!state || safeSegment > state.segment) {
     return {
       decision: state ? "advance" : "progress",

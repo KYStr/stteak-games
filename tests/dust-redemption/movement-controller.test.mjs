@@ -55,6 +55,7 @@ import {
   captureReadinessDecision,
   captureVerificationDecision,
   keyboardKeysForVector,
+  keyboardCalibrationDecision,
   keyboardBurstMs,
   updateKeyboardMsPerMeter,
   keyboardWaypointObservation,
@@ -829,6 +830,46 @@ function fakeFallbackKeyboard(move) {
     },
   };
 }
+
+test("keyboard sector offsets rotate in either direction and wrap around", () => {
+  assert.deepEqual(keyboardKeysForVector(1, 0, 0, 1), ["ArrowDown"]);
+  assert.deepEqual(keyboardKeysForVector(1, 0, 0, -2), ["ArrowRight", "ArrowUp"]);
+  assert.deepEqual(keyboardKeysForVector(1, 0, 0, 9), ["ArrowDown"]);
+});
+
+test("keyboard calibration checks projected progress, heading, and gap", () => {
+  const desired = { dx: 1, dz: 0 };
+  const calibrate = (dx, dz, gapAfter) => keyboardCalibrationDecision({
+    desired, observed: { dx, dz }, gapBefore: 1, gapAfter,
+  });
+  assert.deepEqual(calibrate(0.25, 0, 0.75), {
+    decision: "calibrated", sectorOffsetDelta: 0, progress: 0.25,
+    displacement: 0.25, angleError: 0,
+  });
+  assert.equal(calibrate(0.25, 0).decision, "calibrated");
+  assert.equal(calibrate(0.25, 0, 1.06).decision, "recalibrate");
+  const diagonal = calibrate(0.2, 0.2);
+  assert.equal(diagonal.decision, "recalibrate");
+  assert.equal(diagonal.sectorOffsetDelta, -1);
+  assert.equal(diagonal.angleError, -Math.PI / 4);
+  const reversed = calibrate(-0.25, 0);
+  assert.equal(reversed.decision, "recalibrate");
+  assert.equal(Math.abs(reversed.sectorOffsetDelta), 4);
+  assert.equal(reversed.progress, -0.25);
+  assert.equal(calibrate(0.049, 0).decision, "no-displacement");
+  assert.equal(keyboardCalibrationDecision({
+    desired: { dx: 0, dz: 0 }, observed: { dx: 0.25, dz: 0 },
+  }).decision, "recalibrate");
+});
+
+test("keyboard waypoint observations request recalibration beyond three metres cross-track", () => {
+  const initial = { segment: 0, gap: 1, simTime: 0 };
+  const { state } = keyboardWaypointObservation(undefined, initial);
+  assert.deepEqual(keyboardWaypointObservation(state, { ...initial, crossTrack: 3.01 }), {
+    decision: "recalibrate", state,
+  });
+  assert.equal(keyboardWaypointObservation(state, { ...initial, crossTrack: 3 }).decision, "hold");
+});
 
 test("keyboard directions rotate with the camera and quantize to eight directions", () => {
   assert.deepEqual(keyboardKeysForVector(0, 0, 0), []);
