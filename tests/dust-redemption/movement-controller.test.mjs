@@ -44,6 +44,10 @@ import {
   pageTraceStalled,
   telegraphCoverDue,
   pressureWatchdogDue,
+  captureFailureDue,
+  pressureWatchdogSuppressed,
+  stuckDecision,
+  slideDirection,
   EscortWait,
   escortFollowers,
   escortPace,
@@ -89,6 +93,37 @@ function escortObservation(tracker, sim, x = -6, player = { x: 0, z: 0 }) {
   });
   return tracker.observe({ sim, player, followers, target: { x: 1, z: 0 } });
 }
+
+test("capture failure requires a negative acknowledgement and a missing pointer", () => {
+  for (const ackCaptured of [false, true, undefined]) {
+    for (const pointerId of [null, undefined, 0, 7]) {
+      const failed = ackCaptured === false && pointerId == null;
+      assert.equal(captureFailureDue(ackCaptured, pointerId), failed);
+      assert.equal(pressureWatchdogSuppressed(ackCaptured, pointerId, 1), !failed);
+      assert.equal(pressureWatchdogSuppressed(ackCaptured, pointerId, 0), false);
+    }
+  }
+});
+
+test("stuck recovery requires sustained pressure without movement and is bounded", () => {
+  const anchor = { x: 0, z: 0, simTime: 10 };
+  const nearby = { x: 0.049, z: 0 };
+  assert.equal(stuckDecision(anchor, nearby, 12, 0.501, 0), "slide");
+  assert.equal(stuckDecision(anchor, nearby, 12, 0.5, 0), null);
+  assert.equal(stuckDecision(anchor, { x: 0, z: 0.05 }, 12, 1, 0), null);
+  assert.equal(stuckDecision(anchor, nearby, 11.999, 1, 0), null);
+  assert.equal(stuckDecision(null, nearby, 12, 1, 0), null);
+  assert.equal(stuckDecision(anchor, nearby, 12, 1, 2), "slide");
+  assert.equal(stuckDecision(anchor, nearby, 12, 1, 3), "exhausted");
+});
+
+test("wall slide follows the selected path segment tangent", () => {
+  const route = [{ x: 0, z: 0 }, { x: 3, z: 4 }, { x: 3, z: 2 }, { x: 3, z: 2 }];
+  assert.deepEqual(slideDirection(route, 0), { x: 0.6, z: 0.8 });
+  assert.deepEqual(slideDirection(route, 1), { x: 0, z: -1 });
+  assert.equal(slideDirection(route, 2), null);
+  assert.equal(slideDirection(route, 3), null);
+});
 
 test("escort pace tapers from full pressure at 3m to zero at 6m", () => {
   for (const [distance, scale] of [
@@ -749,6 +784,66 @@ for (const stalledPoll of [false, true]) {
     },
   );
 }
+
+test("a failed capture retries and falls back while a monitor poll is pending", async () => {
+  let sim = 0, x = 0, pointerX = 50, fallback = false;
+  let resolveInstall, resolvePoll;
+  const pendingInstall = new Promise((resolve) => { resolveInstall = resolve; });
+  const pendingPoll = new Promise((resolve) => { resolvePoll = resolve; });
+  const commands = [];
+  const input = [];
+  const failedAck = { active: true, captured: false, simTime: 0, hp: 100, pos: { x: 0, z: 0 } };
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: {
+      move: async (nextX) => { pointerX = nextX; },
+      down: async () => { input.push("down"); },
+      up: async () => { input.push("up"); },
+    },
+    waitForTimeout: async () => {},
+    evaluate: async (read, payload) => {
+      if (read === pageSteeringInstall) {
+        commands.push(payload.reinstall);
+        return payload.reinstall ? failedAck : pendingInstall;
+      }
+      if (read === pageSteeringStatus)
+        return { pointerId: null, pressuredTicks: 1, watchdogDue: true };
+      if (read === pageSteeringStop) {
+        assert.equal(payload, "fallback");
+        fallback = true;
+        resolvePoll();
+        return { trace: [] };
+      }
+      if (read === movementFieldsOf) {
+        if (!fallback) {
+          resolveInstall(failedAck);
+          return pendingPoll;
+        }
+        sim += 0.7;
+        x += ((pointerX - 50) / (38 * Math.cos(Math.PI / 4))) * 4 * 0.7;
+        assert.ok(sim < 20);
+      }
+      const state = {
+        mode: "playing", player: { x, z: 0, hp: 100 },
+        challenge: { activeSeconds: sim }, field: {}, camera: 0, stats: { itemsUsed: 0 },
+        colliders: [],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+
+  await walk(page, { x: 0.75, z: 0 }, 0);
+  assert.ok(Math.abs(x - 0.75) < 0.06);
+  assert.deepEqual(commands, [false, true]);
+  assert.deepEqual(input, ["down", "up", "down", "up"]);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  assert.equal(traces.campaignPageTrace.filter((row) => row.event === "captureRetry").length, 1);
+  assert.equal(traces.campaignPageTrace.some((row) => row.event === "pressureWatchdogSuppressed"), false);
+});
 
 function declinedPageSteering(read) {
   if (read === pageSteeringInstall)
@@ -1704,68 +1799,83 @@ test("cover waypoints require every enemy shot line blocked at chest height", ()
   assert.deepEqual(coverWaypoints(route, [], tall), []);
 });
 
-test("the page controller replans to a cover waypoint on a 20 HP drop", () => {
-  const listeners = new Map();
-  const events = [];
-  let capturedId = null, tick;
-  const pad = {
-    addEventListener: (type, fn) => listeners.set(type, fn),
-    hasPointerCapture: (id) => id === capturedId,
-    getBoundingClientRect: () => ({ left: 22, top: 26, width: 100, height: 50 }),
-    dispatchEvent: (event) => events.push(event),
-  };
-  const state = {
-    mode: "playing",
-    player: { x: 0, z: 0, hp: 100 },
-    camera: 0,
-    challenge: { activeSeconds: 0 },
-    field: {},
-    enemies: [{ shotLineClear: true, state: "telegraph", windup: 0.5 }],
-  };
-  const globals = {
-    window: {},
-    document: { querySelector: () => pad },
-    dustDiagnostics: () => state,
-    PointerEvent: class {
-      constructor(type, options) { Object.assign(this, { type, ...options }); }
-    },
-    setInterval: (callback, ms) => { if (ms === 50) tick = callback; },
-  };
-  const evaluate = (fn, arg) =>
-    runInNewContext(`(${fn.toString()})(arg)`, { ...globals, arg });
-  const end = { x: 6, z: 0 };
-  evaluate(pageSteeringInstall, {
-    route: [state.player, { x: 3, z: 0 }, end],
-    target: end,
-    arrivalTol: 0.06,
-    pushing: false,
-    steeringSource: steeringDecision.toString(),
-    coverExposureSource: coverExposure.toString(),
-    coverPauseSource: canHoldCoverPause.toString(),
-    telegraphsClearSource: enemyTelegraphsClear.toString(),
-    escortFollowersSource: escortFollowers.toString(),
-    escortPaceSource: escortPace.toString(),
-    escortPaceScaleSource: escortPaceScale.toString(),
-    escortTraceSource: escortTraceFields.toString(),
-    coverPoints: [{ x: 3, z: 0, routeIndex: 1 }],
-    tickMs: 50,
+for (const hasCover of [true, false]) {
+  const name = hasCover
+    ? "the page controller replans to a cover waypoint on a 20 HP drop"
+    : "the page controller requests a damage replan when cover has no route";
+  test(name, () => {
+    const listeners = new Map();
+    const events = [];
+    let capturedId = null, tick;
+    const pad = {
+      addEventListener: (type, fn) => listeners.set(type, fn),
+      hasPointerCapture: (id) => id === capturedId,
+      getBoundingClientRect: () => ({ left: 22, top: 26, width: 100, height: 50 }),
+      dispatchEvent: (event) => events.push(event),
+    };
+    const state = {
+      mode: "playing",
+      player: { x: 0, z: 0, hp: 100 },
+      camera: 0,
+      challenge: { activeSeconds: 0 },
+      field: {},
+      enemies: [{ shotLineClear: true, state: "telegraph", windup: 0.5 }],
+    };
+    const globals = {
+      window: {},
+      document: { querySelector: () => pad },
+      dustDiagnostics: () => state,
+      PointerEvent: class {
+        constructor(type, options) { Object.assign(this, { type, ...options }); }
+      },
+      setInterval: (callback, ms) => { if (ms === 50) tick = callback; },
+    };
+    const evaluate = (fn, arg) =>
+      runInNewContext(`(${fn.toString()})(arg)`, { ...globals, arg });
+    const end = { x: 6, z: 0 };
+    evaluate(pageSteeringInstall, {
+      route: [state.player, { x: 3, z: 0 }, end],
+      target: end,
+      arrivalTol: 0.06,
+      pushing: false,
+      steeringSource: steeringDecision.toString(),
+      coverExposureSource: coverExposure.toString(),
+      coverPauseSource: canHoldCoverPause.toString(),
+      telegraphsClearSource: enemyTelegraphsClear.toString(),
+      escortFollowersSource: escortFollowers.toString(),
+      escortPaceSource: escortPace.toString(),
+      escortPaceScaleSource: escortPaceScale.toString(),
+      escortTraceSource: escortTraceFields.toString(),
+      coverPoints: hasCover ? [{ x: 3, z: 0, routeIndex: 1 }] : [],
+      tickMs: 50,
+    });
+    capturedId = 7;
+    listeners.get("pointerdown")({ isTrusted: true, pointerId: 7, pointerType: "mouse" });
+    assert.equal(evaluate(pageSteeringStatus).damageReplans, 0);
+    state.player.hp = 80;
+    state.challenge.activeSeconds = 0.1;
+    tick();
+    const status = evaluate(pageSteeringStatus);
+    assert.equal(status.damageReplans, 1);
+    assert.equal(status.damageReferenceHp, 80);
+    assert.equal(status.coverPaused, false);
+    assert.equal(status.damageCoverDue, !hasCover);
+    if (!hasCover) {
+      evaluate(pageSteeringReplan, [state.player, end]);
+      assert.equal(evaluate(pageSteeringStatus).damageCoverDue, false);
+    }
+    const stopped = evaluate(pageSteeringStop, "released");
+    const damage = Array.from(stopped.trace).filter((row) => row.event === "damageCover");
+    assert.equal(damage.length, 1);
+    if (hasCover) {
+      assert.equal(damage[0].action, "cover-route");
+      assert.equal(damage[0].coverPoint.routeIndex, 1);
+      assert.ok(stopped.trace.some((row) => row.event === "replan" && row.reason === "damage"));
+    } else {
+      assert.equal(damage[0].action, "no-route-fallback");
+    }
   });
-  capturedId = 7;
-  listeners.get("pointerdown")({ isTrusted: true, pointerId: 7, pointerType: "mouse" });
-  assert.equal(evaluate(pageSteeringStatus).damageReplans, 0);
-  state.player.hp = 80;
-  state.challenge.activeSeconds = 0.1;
-  tick();
-  const status = evaluate(pageSteeringStatus);
-  assert.equal(status.damageReplans, 1);
-  assert.equal(status.damageReferenceHp, 80);
-  assert.equal(status.coverPaused, false);
-  const stopped = evaluate(pageSteeringStop, "released");
-  const damage = Array.from(stopped.trace).filter((row) => row.event === "damageCover");
-  assert.equal(damage.length, 1);
-  assert.equal(damage[0].action, "cover-route");
-  assert.equal(damage[0].coverPoint.routeIndex, 1);
-});
+}
 
 test("the monitor wakes early on watchdog due or HP drop", () => {
   const state = {
@@ -1847,6 +1957,45 @@ test("a pending telegraph replan yields to parley reached after the monitor samp
   const cancelled = trace.find((row) => row.event === "walkPlanCancelled");
   assert.equal(cancelled?.reason, "telegraph");
   assert.equal(cancelled?.decision, "arrived-latch");
+});
+
+test("the monitor plans an exit when the player is inside the inflated stuck box", async () => {
+  let player = { x: 0, z: 0, hp: 100 };
+  let replannedRoute;
+  const stuckPoint = { x: 0, z: 0 };
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    evaluate: async (read, payload) => {
+      if (read === pageSteeringInstall) return { active: true, captured: true };
+      if (read === pageSteeringStatus) {
+        if (replannedRoute)
+          return { arrived: true, arrivalLatch: { simTime: 6, hp: 100, gap: 0 } };
+        return { ticks: 100, pressuredTicks: 99, stuckDue: true, stuckPoint, stuckRecoveries: 1 };
+      }
+      if (read === pageSteeringReplan) {
+        replannedRoute = payload.route;
+        player = { ...player, ...replannedRoute.at(-1) };
+        return;
+      }
+      if (read === pageSteeringStop) return { trace: [] };
+      const state = {
+        mode: "playing", player, camera: 0, challenge: { activeSeconds: 5 },
+        field: {}, stats: { itemsUsed: 0 }, colliders: [],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+
+  await walk(page, { x: 6, z: 0 }, 0);
+  assert.deepEqual(replannedRoute[0], stuckPoint);
+  assert.deepEqual(replannedRoute.at(-1), { x: 6, z: 0 });
+  assert.ok(replannedRoute.some(({ z }) => Math.abs(z) > 0.9));
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  assert.deepEqual(traces.campaignPageTrace.find((row) => row.event === "stuckReplan")?.stuckPoint, stuckPoint);
 });
 
 test("the walk monitor replans on exposed damage while steering stays armed", async () => {

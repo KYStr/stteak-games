@@ -623,6 +623,29 @@ export function pageTraceStalled(previous, current) {
     current.ticks === previous.ticks && current.simTime - previous.simTime >= 2;
 }
 
+export function captureFailureDue(ackCaptured, pointerId) {
+  return ackCaptured === false && pointerId == null;
+}
+
+export function pressureWatchdogSuppressed(ackCaptured, pointerId, pressuredTicks) {
+  return pressuredTicks > 0 && !captureFailureDue(ackCaptured, pointerId);
+}
+
+export function stuckDecision(anchor, player, simTime, pressure, recoveries) {
+  if (pressure <= 0.5 || !anchor ||
+      Math.hypot(player.x - anchor.x, player.z - anchor.z) >= 0.05 ||
+      simTime - anchor.simTime < 2) return null;
+  return recoveries < 3 ? "slide" : "exhausted";
+}
+
+export function slideDirection(path, segment) {
+  const a = path[segment], b = path[segment + 1];
+  if (!a || !b) return null;
+  const dx = b.x - a.x, dz = b.z - a.z;
+  const length = Math.hypot(dx, dz);
+  return length > 0 ? { x: dx / length, z: dz / length } : null;
+}
+
 export function pressureWatchdogDue(commandedAtSim, simTime, pressuredTicks) {
   return Number.isFinite(commandedAtSim) && Number.isFinite(simTime) &&
     pressuredTicks === 0 && simTime - commandedAtSim >= 2;
