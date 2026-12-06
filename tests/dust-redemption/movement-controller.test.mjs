@@ -36,6 +36,7 @@ import {
   pageSteeringSetEscort,
   pageSteeringStatus,
   pageCaptureSurfaceStatus,
+  pageKeyboardFocus,
   pageSteeringStop,
   walk,
   releaseSteeringMouse,
@@ -59,6 +60,8 @@ import {
   keyboardKeysForVector,
   keyboardCalibrationDecision,
   keyboardBurstMs,
+  keyboardBurstEscalation,
+  keyboardAssistAbortDecision,
   updateKeyboardMsPerMeter,
   keyboardWaypointObservation,
   ackLatencyFailureDue,
@@ -789,6 +792,26 @@ test("keyboard assist switches back after acknowledgement and verified movement 
   assert.equal(keyboardAssistDecision({ ...acknowledged, displacement: 0.05 }), "none");
 });
 
+test("keyboard assist aborts on uncaptured input or no movement under exposure", () => {
+  const exposed = { hp: 23, previousHp: 23, displacement: 0 };
+  assert.equal(keyboardAssistAbortDecision(exposed), "exposure");
+  assert.equal(keyboardAssistAbortDecision({ ...exposed, displacement: 0.1 }), null);
+  assert.equal(keyboardAssistAbortDecision({ ...exposed, hp: 72, previousHp: 73 }), "exposure");
+  assert.equal(keyboardAssistAbortDecision({ ...exposed, hp: 35, previousHp: 35 }), null);
+  assert.equal(keyboardAssistAbortDecision({ ack: { installed: false, captured: false } }), "uncaptured");
+  assert.equal(keyboardAssistAbortDecision({ ack: { installed: true, captured: false } }), null);
+});
+
+test("keyboard bursts escalate on zero simulation time, stalled frames, or failed refocus", () => {
+  const burst = { after: { x: 1, z: 0 }, simDelta: 0.1, displacement: 0.1, frames: 2 };
+  assert.equal(keyboardBurstEscalation(burst), null);
+  assert.equal(keyboardBurstEscalation({ ...burst, simDelta: 0 }), "page-burst-no-tick");
+  assert.equal(keyboardBurstEscalation({ ...burst, frames: 0 }), "page-burst-no-tick");
+  assert.equal(keyboardBurstEscalation({ ...burst, stalled: true }), "page-burst-stalled");
+  assert.equal(keyboardBurstEscalation({ ...burst, displacement: 0 }), null);
+  assert.equal(keyboardBurstEscalation({ ...burst, displacement: 0 }, true), "page-burst-no-displacement");
+});
+
 test("bounded promises return settled values and time out pending work", async () => {
   assert.equal(await boundedPromise(Promise.resolve("ready"), 100), "ready");
   assert.equal(await boundedPromise(new Promise(() => {}), 5), undefined);
@@ -958,6 +981,7 @@ for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
         waitForFunction: async () => ({ dispose: async () => {} }),
         waitForTimeout: keys.waitForTimeout,
         evaluate: async (read, payload) => {
+          if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
           if (read === pageSteeringInstall) return install;
           if (read === pageSteeringStatus)
             return stalledPoll ? { watchdogDue: !lateAck, simTime: deadline } : { stopReason: "missing" };
@@ -1039,6 +1063,7 @@ for (const outcome of ["capture", "fallback"]) {
         return { dispose: async () => {} };
       },
       async evaluate(read, arg) {
+        if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
         if (read === pageSteeringInstall) {
           installed = true;
           commands.push(arg.reinstall);
@@ -3309,6 +3334,23 @@ test("a reachable anchor with a matching prompt still plans an approach outside 
 
 test("a reachable anchor accepts a matching prompt within tolerance", () => {
   assert.equal(walkReplanDecision({ ...reachablePrompt, gap: 0.05 }), "arrived-prompt");
+});
+
+test("low HP or exposure accepts a matching prompt within interaction range", () => {
+  const lowHp = { ...reachablePrompt, hp: 23, gap: 1.6 };
+  assert.equal(walkReplanDecision(lowHp), "arrived-prompt");
+  assert.equal(walkReplanDecision({ ...reachablePrompt, exposed: true }), "arrived-prompt");
+  assert.equal(walkReplanDecision({ ...lowHp, gap: 1.601, radius: 2 }), "plan");
+  assert.equal(walkReplanDecision({ ...lowHp, interactionRadius: 1.2 }), "plan");
+  assert.equal(initialPlanRedispatchDecision({
+    decision: walkReplanDecision(lowHp), gap: lowHp.gap, radius: lowHp.radius,
+  }), "complete");
+});
+
+test("low HP still plans an approach when the in-range prompt is stale", () => {
+  assert.equal(walkReplanDecision({
+    ...reachablePrompt, hp: 23, prompt: "E　Search crate",
+  }), "plan");
 });
 
 test("a stale prompt title does not cancel planning within tolerance", () => {

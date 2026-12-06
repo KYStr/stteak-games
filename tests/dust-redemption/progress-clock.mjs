@@ -562,8 +562,17 @@ export function arrivalLatchAccepted(latch) {
   return latch != null && Number.isFinite(latch.simTime) && latch.hp > 0;
 }
 
+export function promptApproachInRange({
+  hp, exposed = false, gap, radius, interactionRadius = 1.6, unreachable = false,
+}) {
+  return (gap === undefined || gap <= interactionRadius) &&
+    (unreachable || hp < 35 || exposed || gap === undefined || radius === undefined ||
+      gap <= Math.max(radius, 0.06));
+}
+
 export function walkReplanDecision({
   hp, mode, latch, expected, prompt = "", gap, radius, unreachable = false, ignorePrompt = false,
+  interactionRadius = 1.6, exposed = false,
 }) {
   if (mode === "dead" || hp <= 0) return "dead";
   if (hp > 0) {
@@ -571,7 +580,7 @@ export function walkReplanDecision({
       gap === undefined || radius === undefined || gap <= Math.max(radius, 0.06);
     if (arrivalLatchAccepted(latch) && arrivalGapOk) return "arrived-latch";
     if (expected?.modes.includes(mode)) return "arrived-mode";
-    if (!ignorePrompt && (unreachable || arrivalGapOk) &&
+    if (!ignorePrompt && promptApproachInRange({ hp, exposed, gap, radius, interactionRadius, unreachable }) &&
         arrivalInteractDecision(expected, prompt, 0, mode) === "fire")
       return "arrived-prompt";
     if (unreachable && expected && gap <= radius) return "arrived-radius";
@@ -583,6 +592,7 @@ export function initialPlanRedispatchDecision({
   decision, gap, radius, attempt = 0, maxAttempts = 3,
 }) {
   if (decision === "plan") return "plan";
+  if (decision === "arrived-prompt") return "complete";
   if (!decision?.startsWith("arrived")) return "complete";
   if (gap === undefined || radius === undefined || gap <= Math.max(radius, 0.06))
     return "complete";
@@ -716,6 +726,22 @@ export function keyboardBurstMs(gap, msPerMeter = 45, maxMs = 120) {
   const rate = Number.isFinite(msPerMeter) && msPerMeter > 0 ? msPerMeter : 45;
   const cap = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : 120;
   return Math.max(8, Math.min(cap, gap * rate * 0.8));
+}
+
+export function keyboardBurstEscalation(burst, refocused = false) {
+  if (!Number.isFinite(burst?.simDelta) || !Number.isFinite(burst.displacement) ||
+      !Number.isFinite(burst.after?.x) || !Number.isFinite(burst.after?.z))
+    return "page-burst-unavailable";
+  if (burst.stalled) return "page-burst-stalled";
+  if (burst.simDelta <= 0.001 || !(burst.frames > 0)) return "page-burst-no-tick";
+  if (refocused && burst.displacement < 0.05) return "page-burst-no-displacement";
+  return null;
+}
+
+export function keyboardAssistAbortDecision({ ack, hp, previousHp, displacement }) {
+  if (ack?.installed === false && ack.captured === false) return "uncaptured";
+  if (displacement < 0.05 && (hp < 35 || hp < previousHp)) return "exposure";
+  return null;
 }
 
 export function updateKeyboardMsPerMeter(current, displacement, heldMs) {

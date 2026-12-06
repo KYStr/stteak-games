@@ -26,6 +26,7 @@ import {
   shouldPauseForDamage,
   arrivalBeforeDeath,
   arrivalLatchAccepted,
+  promptApproachInRange,
   walkReplanDecision,
   initialPlanRedispatchDecision,
   boundedPromise,
@@ -41,6 +42,8 @@ import {
   keyboardKeysForVector,
   keyboardCalibrationDecision,
   keyboardBurstMs,
+  keyboardBurstEscalation,
+  keyboardAssistAbortDecision,
   updateKeyboardMsPerMeter,
   keyboardWaypointObservation,
   ackLatencyFailureDue,
@@ -87,24 +90,42 @@ export async function pageKeyboardBurst({ keys, maxSimSeconds, maxDisplacement }
   if (!initial?.player) return null;
   const before = { x: initial.player.x, z: initial.player.z };
   const startSim = initial.challenge?.activeSeconds;
-  if (!Number.isFinite(startSim)) return null;
+  if (!Number.isFinite(startSim) || initial.mode !== "playing") return null;
   const dispatch = (type, key) => window.dispatchEvent(
     new KeyboardEvent(type, { code: key, key, bubbles: true, cancelable: true }),
   );
+  let frame, timer, frames = 0;
   try {
-    if (initial.mode === "playing") for (const key of keys) dispatch("keydown", key);
-    let state = initial;
-    while (state?.player) {
+    for (const key of keys) dispatch("keydown", key);
+    const deadline = performance.now() + 500;
+    while (true) {
+      const advanced = await new Promise((resolve) => {
+        frame = requestAnimationFrame(() => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+        timer = setTimeout(() => {
+          cancelAnimationFrame(frame);
+          resolve(false);
+        }, Math.max(0, deadline - performance.now()));
+      });
+      if (advanced) frames++;
+      const state = dustDiagnostics();
+      if (!state?.player) return null;
       const after = { x: state.player.x, z: state.player.z };
       const simDelta = state.challenge?.activeSeconds - startSim;
       const displacement = Math.hypot(after.x - before.x, after.z - before.z);
-      if (state.mode !== "playing" || simDelta >= maxSimSeconds || displacement >= maxDisplacement)
-        return { before, after, simDelta, displacement, mode: state.mode };
       if (!Number.isFinite(simDelta)) return null;
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      state = dustDiagnostics();
+      const timedOut = !advanced || performance.now() >= deadline;
+      if (timedOut || state.mode !== "playing" ||
+          (simDelta > 0.001 && (simDelta >= maxSimSeconds || displacement >= maxDisplacement))) {
+        return {
+          before, after, startSim, simDelta, displacement, mode: state.mode, frames,
+          stalled: !frames || simDelta <= 0.001 ||
+            (timedOut && simDelta < maxSimSeconds && displacement < maxDisplacement),
+        };
+      }
     }
-    return null;
   } finally {
     for (const key of keys) dispatch("keyup", key);
   }
@@ -114,7 +135,11 @@ export function pageKeyboardFocus() {
   document.activeElement?.blur?.();
   document.querySelector("canvas")?.focus?.();
   window.focus?.();
-  return document.activeElement?.tagName ?? null;
+  const active = document.activeElement;
+  return {
+    activeTag: active?.tagName ?? null,
+    focused: document.hasFocus() && !active?.matches("input, textarea, select, button, [contenteditable]:not([contenteditable=false])"),
+  };
 }
 
 export function movementFieldsOf(d = dustDiagnostics()) {
@@ -1010,6 +1035,7 @@ export function pageSteeringInstall({
   commandedAtSim,
   expectInteraction,
   arrivalInteractSource,
+  promptApproachSource,
   guardZone,
 }) {
   if (checkTouch && !document.body.classList.contains("touch"))
@@ -1044,6 +1070,7 @@ export function pageSteeringInstall({
   const supplyDue = pageSupplySource && eval(`(${pageSupplySource})`);
 
   const decideArrival = arrivalInteractSource && eval(`(${arrivalInteractSource})`);
+  const promptInRange = promptApproachSource && eval(`(${promptApproachSource})`);
 
   function pressKey(code, key) {
     const keys = { code, key, bubbles: true, cancelable: true };
@@ -1061,7 +1088,8 @@ export function pageSteeringInstall({
       const { mode, player, challenge } = diagnostics;
       const simTime = challenge.activeSeconds;
       const prompt = document.querySelector("#context")?.textContent ?? "";
-      const decision = decideArrival(
+      const gap = expected.anchor && Math.hypot(expected.anchor.x - player.x, expected.anchor.z - player.z);
+      const decision = gap > expected.interactionRadius ? "fallback" : decideArrival(
         expected, prompt, simTime - state.arrivalLatch.simTime, player.hp > 0 ? mode : "dead",
       );
       if (decision === "wait") return;
@@ -1070,6 +1098,7 @@ export function pageSteeringInstall({
       state.trace.push({
         event: "arrivalInteract", simTime, hp: player.hp, prompt,
         id: expected.id, expectedModes: expected.modes, decision, actualMode,
+        gap, radius: expected.radius, interactionRadius: expected.interactionRadius,
       });
     }
     state.arrived = true;
@@ -1342,6 +1371,17 @@ export function pageSteeringInstall({
       if (state.arrivalLatch) {
         finishArrival(diagnostics);
         return;
+      }
+      const expected = state.expectInteraction;
+      if (mode === "playing" && player.hp > 0 && expected?.anchor && promptInRange && decideArrival) {
+        const gap = Math.hypot(expected.anchor.x - player.x, expected.anchor.z - player.z);
+        const exposed = enemies?.some((enemy) => enemy.shotLineClear === true && (enemy.hp ?? 1) > 0);
+        if (promptInRange({ ...expected, gap, hp: player.hp, exposed }) &&
+            decideArrival(expected, document.querySelector("#context")?.textContent ?? "", 0, mode) === "fire") {
+          state.arrivalLatch = { simTime, hp: player.hp, gap };
+          finishArrival(diagnostics);
+          return;
+        }
       }
       if (mode === "playing" || mode === "town-walk") reacquireCapture(simTime);
       if (!state.interactionRetreat && !state.supplyUsed && supplyDue?.(diagnostics) &&
@@ -1883,11 +1923,13 @@ async function walkRoute(
   const startRow = { ...walkStartRow(d, target), wallMs };
   traces.poll.append(walkId, [startRow]);
   const anchorGap = (state) => Math.hypot(state.player.x - target.x, state.player.z - target.z);
+  const interactionRadius = expectInteraction?.interactionRadius ?? 1.6;
   const planningDecision = (state, unreachable = false, ignorePrompt = false) => {
     const decision = walkReplanDecision({
       hp: state.player?.hp, mode: state.mode, latch: state.walkArrivalLatch,
       expected: expectInteraction, prompt: state.walkPrompt,
-      gap: state.player ? anchorGap(state) : undefined, radius, unreachable, ignorePrompt,
+      gap: state.player ? anchorGap(state) : undefined, radius, interactionRadius, unreachable, ignorePrompt,
+      exposed: state.enemies?.some((enemy) => enemy.shotLineClear === true && (enemy.hp ?? 1) > 0),
     });
     assert.notEqual(decision, "dead", "Walking interrupted: dead");
     return decision;
@@ -1897,8 +1939,11 @@ async function walkRoute(
       event, reason, simTime: state.challenge?.activeSeconds, hp: state.player?.hp,
       pos: state.player, target,
       gap: state.player ? anchorGap(state) : undefined,
-      radius,
+      radius, interactionRadius,
       prompt: state.walkPrompt ?? "",
+      promptIdentity: expectInteraction?.id ?? null,
+      expectedPromptTitles: expectInteraction?.promptTitles ?? [],
+      decision: "plan",
       callSite: "planToAnchor",
       planId: walkId,
       supersedingPlanId: null,
@@ -2011,8 +2056,10 @@ async function walkRoute(
     let escortDecision;
     let recoveryRoute, recoveryKeyboard;
     const isCoverFallback = () => coverRoute.reason === "unreachable-anchor";
-    const pageInteraction = () => !isCoverFallback() &&
-      expectInteraction?.autoFire !== false ? expectInteraction : undefined;
+    const pageInteraction = () => !isCoverFallback() && expectInteraction &&
+      expectInteraction.autoFire !== false
+      ? { ...expectInteraction, anchor: target, radius, interactionRadius }
+      : undefined;
     const pageRouteOptions = () => ({ expected: pageInteraction(), coverFallback: isCoverFallback() });
     const sendPageReplan = (route, coverPoints, recovery) => p.evaluate(pageSteeringReplan,
       coverPoints || expectInteraction || isCoverFallback() || recovery
@@ -2134,6 +2181,7 @@ async function walkRoute(
     let keyboardSectorOffset = 0;
     let keyboardRefocusPending = false;
     let keyboardRefocused = false;
+    let playwrightKeyboard = false;
     let calibrationProbes = 0;
     const resetKeyboardCalibration = () => {
       keyboardCalibrated = false;
@@ -2187,8 +2235,18 @@ async function walkRoute(
       const failed = releases.find((result) => result.status === "rejected");
       if (failed) throw failed.reason;
     };
+    const refocusKeyboard = async () => {
+      let focus = await p.evaluate(pageKeyboardFocus);
+      if (!focus?.focused) {
+        await p.bringToFront();
+        focus = await p.evaluate(pageKeyboardFocus);
+      }
+      assert.equal(focus?.focused, true, "Movement keyboard focus could not be verified");
+      return focus;
+    };
     const keyBurst = async (point, maxMs = 120, pace = 1, supply = false) => {
-      if (lastKeyboardBurst?.calibration) return;
+      const before = d.player;
+      const startSim = d.challenge?.activeSeconds;
       const dx = point.x - d.player.x;
       const dz = point.z - d.player.z;
       keyGap = Math.hypot(dx, dz);
@@ -2197,8 +2255,8 @@ async function walkRoute(
       if (calibration && keyboardRefocusPending) {
         keyboardRefocusPending = false;
         keyboardRefocused = true;
-        const activeTag = await p.evaluate(pageKeyboardFocus).catch(() => null);
-        traceCalibration("refocus", { activeTag });
+        const focus = await refocusKeyboard();
+        traceCalibration("refocus", { activeTag: focus?.activeTag, focused: focus?.focused });
       }
       if (calibration) calibrationProbes++;
       const heldMs = keys.length
@@ -2208,7 +2266,7 @@ async function walkRoute(
         ? { pos: { x: d.player.x, z: d.player.z }, heldMs, target: { x: point.x, z: point.z }, calibration }
         : null;
       let burst;
-      if (keys.length) {
+      if (keys.length && !playwrightKeyboard) {
         try {
           burst = await p.evaluate(pageKeyboardBurst, {
             keys,
@@ -2219,30 +2277,54 @@ async function walkRoute(
           // Fall back to Playwright input if the page burst is unavailable.
         }
       }
-      if (Number.isFinite(burst?.displacement) && Number.isFinite(burst.after?.x) &&
-          Number.isFinite(burst.after?.z) && Number.isFinite(burst.simDelta)) {
-        const simTime = d.challenge?.activeSeconds;
-        const endSim = simTime + burst.simDelta;
+      const escalation = keys.length && !playwrightKeyboard
+        ? keyboardBurstEscalation(burst, keyboardRefocused) : null;
+      let burstEndSim;
+      if (burst && !escalation) {
+        const simTime = burst.startSim ?? startSim;
+        burstEndSim = simTime + burst.simDelta;
         Object.assign(lastKeyboardBurst, {
           pos: burst.before ?? lastKeyboardBurst.pos, after: burst.after,
           heldMs: Math.round(burst.simDelta * 1000), pageBounded: true,
         });
         traceKeys(keys, simTime);
-        traceKeys([], endSim);
-        calibrateKeyboard(lastKeyboardBurst.after, endSim);
-      } else {
+        traceKeys([], burstEndSim);
+      } else if (!burst?.mode || burst.mode === "playing") {
+        let holdMs = heldMs;
+        if (escalation || calibration) {
+          holdMs = Math.max(32, heldMs);
+          lastKeyboardBurst.heldMs = holdMs;
+        }
+        if (escalation) {
+          const focus = await refocusKeyboard();
+          playwrightKeyboard = true;
+          traces.page.append(walkId, [{
+            event: "keyboardBurstEscalation", reason: escalation,
+            simTime: startSim, simDelta: burst?.simDelta,
+            frames: burst?.frames, stalled: burst?.stalled, displacement: burst?.displacement,
+            activeTag: focus.activeTag, focused: focus.focused, heldMs: holdMs,
+          }]);
+        }
         try {
           for (const key of keys) {
             heldKeys.add(key);
             await p.keyboard.down(key);
           }
           if (heldKeys.size) traceKeys();
-          await p.waitForTimeout(heldMs);
+          await p.waitForTimeout(holdMs);
         } finally {
           await releaseKeys();
         }
       }
-      if (supply && moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
+      d = await (expectInteraction ? readPlanningState() : sample(p));
+      calibrateKeyboard(lastKeyboardBurst?.after ?? d.player,
+        burstEndSim ?? d.challenge?.activeSeconds);
+      const arrived = expectInteraction && planningDecision(d) !== "plan";
+      if (!arrived && supply && moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
+      return {
+        arrived,
+        displacement: d.player ? Math.hypot(d.player.x - before.x, d.player.z - before.z) : 0,
+      };
     };
     const retrace = async (nearest) => {
       const previous = route[nearest.segment];
@@ -2357,7 +2439,7 @@ async function walkRoute(
         if (escortRecovery) {
           const [x, z] = decision.follower.position;
           const recoveryTarget = decision.circleTarget ?? { x, z };
-          await keyBurst(recoveryTarget);
+          if ((await keyBurst(recoveryTarget)).arrived) return "complete";
           continue;
         }
         if (action === "resume") {
@@ -2436,8 +2518,9 @@ async function walkRoute(
             lastImprovementSim: d.challenge.activeSeconds,
           };
         }
-        await keyBurst(steeringTarget, 120,
+        const burst = await keyBurst(steeringTarget, 120,
           recoveryTarget ? 1 : decision?.paceScale ?? 1, true);
+        if (burst.arrived) return "complete";
       }
     };
     const runPageSteering = async () => {
@@ -2578,6 +2661,7 @@ async function walkRoute(
           pressureWatchdogSource: pressureWatchdogDue.toString(),
           pageSupplySource: pageSupplyDue.toString(),
           arrivalInteractSource: arrivalInteractDecision.toString(),
+          promptApproachSource: promptApproachInRange.toString(),
           expectInteraction: pageInteraction(),
           guardZone: coverRoute.routed,
           escortDecision,
@@ -2651,6 +2735,12 @@ async function walkRoute(
             traces.page.append(walkId, [{ event: "controllerInstall", simTime, hp, pos }]);
           if (generation !== commandGeneration) return;
           ack = command;
+          const abort = keyboardAssistAbortDecision({ ack });
+          if (abort) {
+            traces.page.append(walkId, [{ event: "captureFailure", reason: abort, simTime, hp, pos }]);
+            markCaptureFailure();
+            return;
+          }
           if (!active || captured === true) {
             capturePending = false;
             return;
@@ -2953,6 +3043,17 @@ async function walkRoute(
           event: "keyboardAssist", reason: "ack-overdue-no-pressure",
           wallElapsedMs: ackOverdueElapsedMs,
         }]);
+        const abortForExposure = async (previousHp, displacement) => {
+          const hp = d.player?.hp;
+          const reason = keyboardAssistAbortDecision({ hp, previousHp, displacement });
+          if (!reason || d.mode !== "playing" || hp <= 0) return;
+          traces.page.append(walkId, [{
+            event: "keyboardAssistEnd", reason, hp, previousHp, displacement,
+            simTime: d.challenge?.activeSeconds,
+          }]);
+          await stopPage("fallback");
+          return { result: "exposure-fallback" };
+        };
         for (let i = 0; i < 60; i++) {
           const ackResult = await handleAck();
           if (ackResult) return { result: ackResult };
@@ -2963,7 +3064,12 @@ async function walkRoute(
             await stopPage("fallback");
             return { result: "fallback" };
           }
-          await keyBurst(steering.lookahead);
+          const before = d.player;
+          const previousHp = before.hp;
+          const burst = await keyBurst(steering.lookahead);
+          if (burst.arrived) return { result: "complete" };
+          const burstAbort = await abortForExposure(previousHp, burst.displacement);
+          if (burstAbort) return burstAbort;
           const attemptsBeforePoll = captureAttempts;
           const sample = await Promise.race([
             Promise.all([
@@ -2987,6 +3093,9 @@ async function walkRoute(
           checkAckLatency(generation, status?.simTime);
           const lateAckResult = await handleAck();
           if (lateAckResult) return { result: lateAckResult };
+          const sampleAbort = await abortForExposure(previousHp,
+            Math.hypot(d.player.x - before.x, d.player.z - before.z));
+          if (sampleAbort) return sampleAbort;
           if (!reading) {
             const watchdog = await handleMonitorWatchdog(status);
             if (watchdog) return watchdog;
@@ -3203,10 +3312,14 @@ async function walkRoute(
     try {
       result = await runPageSteering();
       if (result === "complete") return;
-      if (result === "fallback") {
+      if (result === "fallback" || result === "exposure-fallback") {
         pageFallback = true;
         await releaseSteeringMouse(p);
         lastPollSim = simCycleEMA = undefined;
+        if (result === "exposure-fallback") {
+          if (await replanOriginal("keyboard-assist-exposure")) return;
+          budgetRoute = route;
+        }
         if ((await runKeyboardSteering()) === "complete") return;
       }
       if (result === "retry") retry = true;
