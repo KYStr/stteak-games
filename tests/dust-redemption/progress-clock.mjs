@@ -66,10 +66,10 @@ export function updatePollInterval(previous, sample) {
   return previous === undefined ? sample : 0.5 * previous + 0.5 * sample;
 }
 
-export function pollAwarePressure(gap, pushing, pollSeconds) {
+export function pollAwarePressure(brakeDistance, pushing, pollSeconds) {
   return Math.min(
-    stickPressure(gap, pushing),
-    gap / (5 * Math.max(0.12, pollSeconds || 0)),
+    stickPressure(brakeDistance, pushing),
+    brakeDistance / (5 * Math.max(0.12, pollSeconds || 0)),
   );
 }
 
@@ -91,6 +91,55 @@ export function subdividePath(path, maxStep = 0.75) {
     if (n > 0) route.push({ x: b.x, z: b.z });
   }
   return route;
+}
+
+const arrivalTolerance = 0.06;
+const turnCosine = Math.cos(Math.PI / 6);
+const cornerMargin = 0.3;
+
+// The route includes its start at index 0. Keep the final point as the steering
+// target even after passing it so arrival still requires closing its gap.
+export function remainingPath(points, player, index = 1) {
+  const last = points.length - 1;
+  for (; index < last; index++) {
+    const from = points[index - 1],
+      to = points[index],
+      dx = player.x - to.x,
+      dz = player.z - to.z;
+    const passed = dx * (to.x - from.x) + dz * (to.z - from.z) >= 0;
+    if (!passed && Math.hypot(dx, dz) >= arrivalTolerance) break;
+  }
+
+  const waypoint = points[index];
+  const gap = Math.hypot(waypoint.x - player.x, waypoint.z - player.z);
+  let remaining = gap,
+    brakeDistance;
+  for (let i = index; i < last; i++) {
+    const from = points[i - 1],
+      turn = points[i],
+      to = points[i + 1];
+    const incomingX = turn.x - from.x,
+      incomingZ = turn.z - from.z,
+      outgoingX = to.x - turn.x,
+      outgoingZ = to.z - turn.z;
+    const incomingLength = Math.hypot(incomingX, incomingZ),
+      outgoingLength = Math.hypot(outgoingX, outgoingZ);
+    if (
+      brakeDistance === undefined &&
+      incomingX * outgoingX + incomingZ * outgoingZ <
+        incomingLength * outgoingLength * turnCosine
+    )
+      brakeDistance = remaining + cornerMargin;
+    remaining += outgoingLength;
+  }
+  return {
+    index,
+    waypoint,
+    gap,
+    remaining,
+    brakeDistance: Math.min(brakeDistance ?? remaining, remaining),
+    arrived: index === last && gap < arrivalTolerance,
+  };
 }
 
 export class WaypointProgress {

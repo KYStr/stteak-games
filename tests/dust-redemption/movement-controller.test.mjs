@@ -4,6 +4,7 @@ import { movementFieldsOf, walk } from "./driver.mjs";
 import {
   overshootRecovery,
   pollAwarePressure,
+  remainingPath,
   stickPressure,
   subdividePath,
   updatePollInterval,
@@ -98,6 +99,88 @@ test("path subdivision limits each step and preserves exact endpoints", () => {
   }
   const near = { x: 0.25, z: 0.25 };
   assert.deepEqual(subdividePath([start, near]), [near]);
+});
+
+function simulateRoute(path, speed = 5) {
+  const route = [path[0], ...subdividePath(path)];
+  const cycle = 1.95;
+  const progress = new WaypointProgress();
+  const samples = [];
+  let player = path[0],
+    index = 1,
+    previousRemaining;
+  for (let step = 0; step * cycle <= 68; step++) {
+    const state = remainingPath(route, player, index);
+    const { waypoint, gap, remaining, brakeDistance, arrived } = state;
+    const sim = step * cycle;
+    index = state.index;
+    samples.push({ player, remaining });
+    if (arrived) return { sim, samples };
+    assert.equal(progress.observe(remaining, sim), false, "route stalled");
+    if (overshootRecovery(previousRemaining, remaining)) {
+      previousRemaining = undefined;
+      continue;
+    }
+    previousRemaining = remaining;
+    const travel =
+      speed * pollAwarePressure(brakeDistance, false, cycle) * cycle;
+    player = {
+      x: player.x + ((waypoint.x - player.x) / gap) * travel,
+      z: player.z + ((waypoint.z - player.z) / gap) * travel,
+    };
+  }
+  assert.fail("route did not arrive within 68 simulated seconds");
+}
+
+test("straight 26m route cruises across subdivisions within the simulation budget", () => {
+  const { sim, samples } = simulateRoute(
+    [
+      { x: 0, z: 0 },
+      { x: 26, z: 0 },
+    ],
+    4,
+  );
+  assert.ok(sim <= 68);
+  assert.ok(samples.at(-1).player.x / sim > 1);
+});
+
+test("a material turn limits overshoot to 0.3m without stalling", () => {
+  const turn = { x: 8, z: 0 };
+  const { samples } = simulateRoute([{ x: 0, z: 0 }, turn, { x: 8, z: 8 }]);
+  assert.ok(Math.max(...samples.map(({ player }) => player.x)) <= turn.x + 0.3);
+  assert.ok(samples.at(-1).remaining < 0.06);
+});
+
+test("the final approach closes the arrival gap monotonically", () => {
+  const { samples } = simulateRoute(
+    [
+      { x: 0, z: 0 },
+      { x: 1, z: 0 },
+    ],
+    4,
+  );
+  for (let i = 1; i < samples.length; i++)
+    assert.ok(samples[i].remaining < samples[i - 1].remaining);
+  assert.ok(samples.at(-1).remaining < 0.06);
+});
+
+test("braking distance targets the next material turn or final arrival", () => {
+  const start = { x: 0, z: 0 },
+    turn = { x: 2, z: 0 },
+    end = { x: 2, z: 2 };
+  const straight = [start, ...subdividePath([start, turn])];
+  assert.equal(remainingPath(straight, { x: 0.5, z: 0 }).brakeDistance, 1.5);
+
+  const corner = [start, ...subdividePath([start, turn, end])];
+  assert.equal(remainingPath(corner, { x: 1.75, z: 0 }).brakeDistance, 0.55);
+  const nearArrival = { x: 2, z: 1.875 };
+  assert.equal(
+    remainingPath(corner, nearArrival, corner.length - 1).brakeDistance,
+    0.125,
+  );
+
+  const shortLeg = [start, turn, { x: 2, z: 0.125 }];
+  assert.equal(remainingPath(shortLeg, { x: 1.75, z: 0 }).brakeDistance, 0.375);
 });
 
 test("a 2.5-second feedback interval settles an analog route with bounded overshoot", () => {
@@ -280,6 +363,40 @@ test("analog driver keeps the stick deflected through slow snapshots", async (t)
   assert.ok(activePolls.slice(1).every((pressure) => pressure > 0));
   assert.ok(Math.abs(x - 0.75) < 0.06);
   assert.equal(pointerX, 50);
+});
+
+test("an analog movement budget error includes the last 200 polls", async () => {
+  let polls = 0;
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: { move: async () => {}, down: async () => {}, up: async () => {} },
+    waitForTimeout: async () => {},
+    evaluate: async (read) => {
+      const movement = read === movementFieldsOf;
+      const state = {
+        mode: "playing",
+        player: { x: 0, z: 0, hp: 100 },
+        challenge: { activeSeconds: movement ? ++polls / 8 : 0 },
+        field: {
+          onward: { following: true, members: [{ position: [-5, 0] }] },
+        },
+        stats: { itemsUsed: 0 },
+        camera: 0,
+        colliders: [],
+      };
+      return movement ? read(state) : state;
+    },
+  };
+  await assert.rejects(walk(page, { x: 0.75, z: 0 }, 0), (error) => {
+    assert.match(error.message, /analog movement: simulation budget exceeded/);
+    assert.ok(polls > 200);
+    assert.equal(error.pollTrace.length, 200);
+    assert.ok(error.message.includes(JSON.stringify(error.pollTrace)));
+    return true;
+  });
 });
 
 test("stationary and circular-orbit gaps stall after two simulated seconds", () => {
