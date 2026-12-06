@@ -24,6 +24,9 @@ import {
   arrivalLatchAccepted,
   boundedPromise,
   pageSupplyDue,
+  controllerHeartbeatDue,
+  pageTraceStalled,
+  telegraphCoverDue,
   pressureWatchdogDue,
   pursuitSteering,
   shouldFallbackPageSteering,
@@ -606,6 +609,9 @@ export function pageSteeringInstall({
   escortPaceScaleSource,
   escortTraceSource,
   pressureWatchdogSource,
+  controllerHeartbeatSource,
+  telegraphCoverSource,
+  reinstall,
   pageSupplySource,
   escortDecision,
   recoveryRoute,
@@ -626,7 +632,7 @@ export function pageSteeringInstall({
 
   const command = {
     walkId, route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
-    coverPoints, expectInteraction, guardZone,
+    coverPoints, expectInteraction, guardZone, reinstall,
   };
   if (window.__dustSteer) return window.__dustSteer.setPath(command, false);
 
@@ -639,6 +645,8 @@ export function pageSteeringInstall({
   const paceFor = escortPaceSource && eval(`(${escortPaceSource})`);
   const traceEscort = escortTraceSource && eval(`(${escortTraceSource})`);
   const watchdogDue = pressureWatchdogSource && eval(`(${pressureWatchdogSource})`);
+  const heartbeatDue = controllerHeartbeatSource && eval(`(${controllerHeartbeatSource})`);
+  const telegraphDue = telegraphCoverSource && eval(`(${telegraphCoverSource})`);
   const supplyDue = pageSupplySource && eval(`(${pageSupplySource})`);
 
   const decideArrival = arrivalInteractSource && eval(`(${arrivalInteractSource})`);
@@ -705,13 +713,15 @@ export function pageSteeringInstall({
         hp: player.hp,
         pos: { x: player.x, z: player.z },
       };
+      const sameWalk = command.walkId != null && command.walkId === state.walkId;
       Object.assign(state, {
         active: true,
-        path: command.recoveryRoute ?? command.route,
-        target: command.recoveryRoute?.at(-1) ?? command.target,
+        path: command.reinstall ? state.path : command.recoveryRoute ?? command.route,
+        target: command.reinstall ? state.target : command.recoveryRoute?.at(-1) ?? command.target,
         arrivalTol: command.arrivalTol,
         pushing: command.pushing,
-        trace: [],
+        trace: command.reinstall ? state.trace : [],
+        lastTickWallMs: Date.now(),
         commandedAtSim: sample.simTime,
         watchdogDue: false,
         walkId: command.walkId,
@@ -722,12 +732,14 @@ export function pageSteeringInstall({
         arrived: false,
         arrivalLatch: null,
         expectInteraction: command.expectInteraction,
-        guardZone: Boolean(command.guardZone),
+        guardZone: Boolean(command.guardZone || (sameWalk && state.guardZone)),
+        telegraphCoverDue: Boolean(sameWalk && state.telegraphCoverDue),
+        telegraphCoverRouted: Boolean(sameWalk && state.telegraphCoverRouted),
         paused: command.escortDecision?.escortAction === "wait",
         escortDecision: command.escortDecision,
         coverPause: null,
-        routeFull: command.route,
-        coverPoints: command.coverPoints ?? [],
+        routeFull: command.reinstall ? state.routeFull : command.route,
+        coverPoints: command.reinstall ? state.coverPoints : command.coverPoints ?? [],
         referenceHp: player.hp,
         damageReplans: 0,
         paceCapped: false,
@@ -735,6 +747,7 @@ export function pageSteeringInstall({
         pressuredTicks: 0,
         lastGap: null,
       });
+      if (installed || command.reinstall) restartTickTimer();
       reacquireCapture(sample.simTime);
       if (state.pointerId !== null) tick();
       return { active: true, installed, captured: state.pointerId !== null, ...sample };
@@ -828,8 +841,28 @@ export function pageSteeringInstall({
     );
   }
 
+  function routeToNearestCover(player) {
+    let point = state.coverPoints[0];
+    for (const candidate of state.coverPoints)
+      if (Math.hypot(candidate.x - player.x, candidate.z - player.z) <
+          Math.hypot(point.x - player.x, point.z - player.z))
+        point = candidate;
+    state.path = [
+      { x: player.x, z: player.z },
+      ...state.routeFull.slice(point.routeIndex),
+    ];
+    return point;
+  }
+
+  let tickTimer;
+  function restartTickTimer() {
+    if (tickTimer !== undefined) clearInterval(tickTimer);
+    tickTimer = setInterval(tick, tickMs);
+  }
+
   function tick() {
     if (!state.active) return;
+    state.lastTickWallMs = Date.now();
     state.ticks++;
     try {
       const diagnostics = dustDiagnostics();
@@ -865,6 +898,24 @@ export function pageSteeringInstall({
           endCoverPause(sample);
         else state.coverPause.hp = sample.hp;
       }
+      if (mode === "playing" && !state.telegraphCoverDue &&
+          telegraphDue?.(enemies, {
+            guardZone: state.guardZone,
+            alreadyRouted: state.telegraphCoverRouted,
+          })) {
+        const sample = coverSample(diagnostics);
+        if (state.coverPoints.length) {
+          const point = routeToNearestCover(player);
+          state.guardZone = true;
+          state.telegraphCoverRouted = true;
+          state.trace.push({
+            event: "telegraphCover", action: "cover-route", ...sample, coverPoint: point,
+          });
+        } else {
+          state.telegraphCoverDue = true;
+          state.trace.push({ event: "telegraphCover", action: "replan-due", ...sample });
+        }
+      }
       // Damage handling runs page-side so a slow monitor poll cannot leave
       // the player exposed while the driver is still fetching a snapshot.
       if (!state.coverPause && state.damageReplans < 2 &&
@@ -878,15 +929,7 @@ export function pageSteeringInstall({
           state.trace.push({ event: "damageCover", action: "pause", ...sample });
           dispatch("pointermove");
         } else if (state.coverPoints.length) {
-          let point = state.coverPoints[0];
-          for (const candidate of state.coverPoints)
-            if (Math.hypot(candidate.x - player.x, candidate.z - player.z) <
-                Math.hypot(point.x - player.x, point.z - player.z))
-              point = candidate;
-          state.path = [
-            { x: player.x, z: player.z },
-            ...state.routeFull.slice(point.routeIndex),
-          ];
+          const point = routeToNearestCover(player);
           state.trace.push({
             event: "damageCover", action: "cover-route", ...sample,
             coverPoint: point,
@@ -989,7 +1032,12 @@ export function pageSteeringInstall({
   pad.addEventListener("lostpointercapture", release);
   window.addEventListener?.("pointerup", endPointer, true);
   window.addEventListener?.("pointercancel", endPointer, true);
-  setInterval(tick, tickMs);
+  setInterval(() => {
+    if (!heartbeatDue?.(state.lastTickWallMs, Date.now(), state.active)) return;
+    state.trace.push({ event: "controllerHeartbeatRestart", simTime: state.lastSim });
+    restartTickTimer();
+    tick();
+  }, 100);
   return state.setPath(command, true);
 }
 
@@ -1023,7 +1071,7 @@ export function pageSteeringMonitorReady(wait) {
 export function pageSteeringStatus() {
   const {
     ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap, coverPause,
-    damageReplans, referenceHp, watchdogDue, lastSim,
+    damageReplans, referenceHp, watchdogDue, lastSim, lastTickWallMs, telegraphCoverDue,
   } = window.__dustSteer ?? { stopReason: "missing" };
   return {
     ticks, pressuredTicks, pointerId, stopReason, arrived,
@@ -1033,7 +1081,12 @@ export function pageSteeringStatus() {
     damageReplans: damageReplans ?? 0,
     damageReferenceHp: referenceHp ?? null,
     watchdogDue: Boolean(watchdogDue),
-    simTime: lastSim,
+    simTime: typeof dustDiagnostics === "function"
+      ? dustDiagnostics().challenge?.activeSeconds ?? lastSim
+      : lastSim,
+    lastTickWallMs,
+    tickAgeMs: Number.isFinite(lastTickWallMs) ? Date.now() - lastTickWallMs : null,
+    telegraphCoverDue: Boolean(telegraphCoverDue),
   };
 }
 
@@ -1055,7 +1108,11 @@ export function pageSteeringStartCoverPause() {
 }
 
 export function pageSteeringReplan(route) {
-  window.__dustSteer.replan(route);
+  const state = window.__dustSteer;
+  state.replan(route);
+  state.telegraphCoverDue = false;
+  state.telegraphCoverRouted = true;
+  state.guardZone = true;
 }
 
 const walkTraces = new WeakMap();
@@ -1506,7 +1563,10 @@ async function walkRoute(
       let commandedAtSim, lastInterventionSim, recordedPressure;
       let firstMonitor = true, pageDamageSeen = 0;
       let ack, captureHandled;
-      const commandPath = () => {
+      let stallBaseline, reinstalledForStall = false;
+      const commandPath = (reinstall = false) => {
+        stallBaseline = undefined;
+        if (!reinstall) reinstalledForStall = false;
         const config = {
           walkId,
           route,
@@ -1521,6 +1581,9 @@ async function walkRoute(
           escortPaceSource: escortPace.toString(),
           escortPaceScaleSource: escortPaceScale.toString(),
           escortTraceSource: escortTraceFields.toString(),
+          reinstall,
+          controllerHeartbeatSource: controllerHeartbeatDue.toString(),
+          telegraphCoverSource: telegraphCoverDue.toString(),
           pressureWatchdogSource: pressureWatchdogDue.toString(),
           pageSupplySource: pageSupplyDue.toString(),
           arrivalInteractSource: arrivalInteractDecision.toString(),
@@ -1601,12 +1664,16 @@ async function walkRoute(
       let monitorCycles = 0,
         steeringFrom = from;
       const fallbackForPressure = async (simTime) => {
+        const fresh = await boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs);
+        if (!fresh) return null;
+        const recovered = fresh.pressuredTicks > 0;
         traces.page.append(walkId, [{
-          event: "pressureWatchdog",
+          event: recovered ? "pressureWatchdogSuppressed" : "pressureWatchdog",
           simTime,
           hp: d.player.hp,
           pos: { x: d.player.x, z: d.player.z },
         }]);
+        if (recovered) return null;
         await stopPage("watchdog");
         await releaseSteeringMouse(p);
         return "fallback";
@@ -1632,6 +1699,25 @@ async function walkRoute(
           });
           await boundedPromise(ready, monitorTimeoutMs);
           return {};
+        }
+        if (Number.isFinite(status?.ticks) && Number.isFinite(status.simTime)) {
+          if (stallBaseline && status.ticks > stallBaseline.ticks) reinstalledForStall = false;
+          // Keep the first sample at this tick count across short monitor polls.
+          if (status.ticks !== stallBaseline?.ticks) stallBaseline = status;
+          if (!reinstalledForStall && !status.stopReason && !status.arrived &&
+              d.mode === "playing" && pageTraceStalled(stallBaseline, status)) {
+            traces.page.append(walkId, [{
+              event: "controllerReinstall", simTime: status.simTime, ticks: status.ticks,
+              hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
+            }]);
+            reinstalledForStall = true;
+            pageDamageSeen = 0;
+            commandPath(true);
+            monitorCycles = 0;
+            progress = new WaypointProgress();
+            steeringFrom = d.player;
+            return {};
+          }
         }
         if (!reading) {
           if (status?.watchdogDue && !status.stopReason && !status.coverPaused &&
@@ -1674,7 +1760,7 @@ async function walkRoute(
           throw Error(`Page steering stopped: ${status.stopReason ?? "arrived"}`);
         if (firstMonitor) {
           firstMonitor = false;
-          if (Math.hypot(d.player.x - from.x, d.player.z - from.z) > 0.5) {
+          if (!status.telegraphCoverDue && Math.hypot(d.player.x - from.x, d.player.z - from.z) > 0.5) {
             if (!onSample) {
               d = await snapshot(p);
               if (await checkArrivalLatch()) return { result: "arrived" };
@@ -1775,6 +1861,20 @@ async function walkRoute(
         )
           await p.evaluate(pageSteeringSetEscort, { decision, route: pageRoute });
 
+        if (status.telegraphCoverDue && canReplanWalk(replans)) {
+          replanOriginal(d);
+          await p.evaluate(pageSteeringReplan, route);
+          traces.page.append(walkId, [{
+            event: "coverReplan", reason: "telegraph", simTime: d.challenge.activeSeconds,
+            hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
+          }]);
+          replans++;
+          monitorCycles = 0;
+          progress = new WaypointProgress();
+          steeringFrom = d.player;
+          continue;
+        }
+
         if (shouldPauseForDamage(referenceHp, d.player.hp, replans)) {
           referenceHp = d.player.hp;
           replans++;
@@ -1808,9 +1908,11 @@ async function walkRoute(
           (status.watchdogDue ||
             pressureWatchdogDue(commandedAtSim, d.challenge?.activeSeconds, status.pressuredTicks ?? 0))
         ) {
-          return fallbackForPressure(
+          const fallback = await fallbackForPressure(
             (status.watchdogDue ? status.simTime : null) ?? d.challenge.activeSeconds,
           );
+          if (fallback) return fallback;
+          continue;
         }
         const stalled = progress.observe(
           Math.max(nearest.remainingDistance, distToArrival),

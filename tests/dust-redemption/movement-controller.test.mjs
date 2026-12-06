@@ -37,6 +37,9 @@ import {
   arrivalLatchAccepted,
   boundedPromise,
   pageSupplyDue,
+  controllerHeartbeatDue,
+  pageTraceStalled,
+  telegraphCoverDue,
   pressureWatchdogDue,
   EscortWait,
   escortFollowers,
@@ -305,6 +308,49 @@ test("path subdivision limits each step and preserves exact endpoints", () => {
   }
   const near = { x: 0.25, z: 0.25 };
   assert.deepEqual(subdividePath([start, near]), [near]);
+});
+
+test("analog pursuit floors stale-cycle pressure until the final two meters", () => {
+  const path = [{ x: 0, z: 0 }, { x: 16, z: 0 }];
+  for (const pushing of [false, true]) {
+    const far = pursuitSteering(path, path[0], 23.528, pushing);
+    assert.ok(far.pressure >= 0.3);
+    if (pushing) assert.ok(far.pressure <= 0.4);
+    const near = pursuitSteering(path, { x: 14, z: 0 }, 23.528, pushing);
+    assert.equal(near.nearest.remainingDistance, 2);
+    assert.ok(near.pressure < 0.3);
+  }
+});
+
+test("controller heartbeat requires an active controller and over 500 ms without a tick", () => {
+  assert.equal(controllerHeartbeatDue(100, 601, true), true);
+  assert.equal(controllerHeartbeatDue(100, 600, true), false);
+  assert.equal(controllerHeartbeatDue(100, 601, false), false);
+  assert.equal(controllerHeartbeatDue(NaN, 601, true), false);
+  assert.equal(controllerHeartbeatDue(100, Infinity, true), false);
+});
+
+test("page trace stalls only when simulation advances two seconds without a tick", () => {
+  const previous = { simTime: 3, ticks: 8 };
+  assert.equal(pageTraceStalled(previous, { simTime: 5, ticks: 8 }), true);
+  assert.equal(pageTraceStalled(previous, { simTime: 4.99, ticks: 8 }), false);
+  assert.equal(pageTraceStalled(previous, { simTime: 5, ticks: 9 }), false);
+  assert.equal(pageTraceStalled(previous, { simTime: Infinity, ticks: 8 }), false);
+  assert.equal(pageTraceStalled({ simTime: 3 }, { simTime: 5 }), false);
+  assert.equal(pageTraceStalled(null, previous), false);
+});
+
+test("telegraph cover requires an exposed live enemy winding up outside routed cover", () => {
+  const enemy = { state: "telegraph", windup: 0.5, shotLineClear: true };
+  assert.equal(telegraphCoverDue([enemy]), true);
+  assert.equal(telegraphCoverDue([{ ...enemy, hp: 1 }]), true);
+  assert.equal(telegraphCoverDue([enemy], { guardZone: true }), false);
+  assert.equal(telegraphCoverDue([enemy], { alreadyRouted: true }), false);
+  assert.equal(telegraphCoverDue([]), false);
+  for (const change of [{ state: "aim" }, { windup: 0 }, { shotLineClear: false },
+    { shotLineClear: 1 }, { hp: 0 }]) {
+    assert.equal(telegraphCoverDue([{ ...enemy, ...change }]), false);
+  }
 });
 
 function simulateRoute(path, speed = 5, intervals = [1.95]) {
@@ -1283,7 +1329,8 @@ for (const arrival of ["none", "trace", "latch", "snapshot-latch"]) {
 test("serialized page controller steers the trusted pointer and guards escort recovery arrival", () => {
   const events = [];
   const listeners = new Map();
-  let tick, intervalCount = 0, capturedId = null;
+  let tick, heartbeat, intervalCount = 0, capturedId = null;
+  let wallMs = 1000;
   let recapturableId = null;
   const keys = [];
   const pad = {
@@ -1320,10 +1367,17 @@ test("serialized page controller steers the trusted pointer and guards escort re
         Object.assign(this, { type, ...options });
       }
     },
+    Date: { now: () => wallMs },
+    clearInterval: () => {},
     setInterval(callback, ms) {
+      if (ms === 100) {
+        heartbeat = callback;
+        return;
+      }
       assert.equal(ms, 50);
       intervalCount++;
       tick = callback;
+      return intervalCount;
     },
   };
   const evaluate = (fn, arg) =>
@@ -1342,6 +1396,8 @@ test("serialized page controller steers the trusted pointer and guards escort re
     escortPaceSource: escortPace.toString(),
     escortPaceScaleSource: escortPaceScale.toString(),
     escortTraceSource: escortTraceFields.toString(),
+    controllerHeartbeatSource: controllerHeartbeatDue.toString(),
+    telegraphCoverSource: telegraphCoverDue.toString(),
     pressureWatchdogSource: pressureWatchdogDue.toString(),
     pageSupplySource: pageSupplyDue.toString(),
     arrivalInteractSource: arrivalInteractDecision.toString(),
@@ -1349,10 +1405,16 @@ test("serialized page controller steers the trusted pointer and guards escort re
   };
   const installed = evaluate(pageSteeringInstall, config);
   assert.equal(installed.installed, true);
+  assert.equal(typeof heartbeat, "function");
+  assert.equal(evaluate(pageSteeringStatus).lastTickWallMs, 1000);
+  assert.equal(evaluate(pageSteeringStatus).tickAgeMs, 0);
+  wallMs += 100;
+  assert.equal(evaluate(pageSteeringStatus).tickAgeMs, 100);
   const capture = listeners.get("pointerdown");
   capture({ isTrusted: false, pointerId: 8, pointerType: "mouse" });
   tick();
   assert.equal(events.length, 0);
+  assert.equal(evaluate(pageSteeringStatus).lastTickWallMs, wallMs);
 
   capturedId = 9;
   state.challenge.activeSeconds = 0.48;
@@ -1556,6 +1618,23 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(keys.length, 4);
   assert.equal(evaluate(pageSteeringStop, "terminal").trace
     .find((row) => row.event === "arrivalInteract").decision, "fallback");
+
+  wallMs += 501;
+  heartbeat();
+  assert.equal(intervalCount, 2);
+  state.player.x = 0;
+  evaluate(pageSteeringInstall, config);
+  const beforeHeartbeat = evaluate(pageSteeringStatus);
+  wallMs += 501;
+  state.challenge.activeSeconds += 2;
+  assert.equal(evaluate(pageSteeringStatus).simTime, state.challenge.activeSeconds);
+  heartbeat();
+  const afterHeartbeat = evaluate(pageSteeringStatus);
+  assert.equal(intervalCount, 3);
+  assert.equal(afterHeartbeat.ticks, beforeHeartbeat.ticks + 1);
+  assert.equal(afterHeartbeat.tickAgeMs, 0);
+  assert.equal(evaluate(pageSteeringStop, "released").trace
+    .filter((row) => row.event === "controllerHeartbeatRestart").length, 1);
 });
 
 test("a 20 HP drop triggers a cover pause", () => {
@@ -1646,7 +1725,7 @@ test("the page controller replans to a cover waypoint on a 20 HP drop", () => {
     PointerEvent: class {
       constructor(type, options) { Object.assign(this, { type, ...options }); }
     },
-    setInterval: (callback) => { tick = callback; },
+    setInterval: (callback, ms) => { if (ms === 50) tick = callback; },
   };
   const evaluate = (fn, arg) =>
     runInNewContext(`(${fn.toString()})(arg)`, { ...globals, arg });

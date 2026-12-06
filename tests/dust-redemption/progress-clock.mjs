@@ -428,6 +428,10 @@ export function pursuitSteering(path, pos, simCycleWorst, pushing = false) {
       steeringGap / (5 * steeringCycle),
     );
   }
+  // Feedback cycles over 5 seconds can otherwise reduce pressure to nearly zero.
+  if (simCycleWorst > 5 && nearest.remainingDistance > 2) {
+    pressure = Math.max(0.3, pressure);
+  }
   return { nearest, lookahead, distToArrival, pressure };
 }
 
@@ -594,6 +598,17 @@ export function pageSupplyDue({ mode, player, stats, profile }) {
     profile?.inventory?.medkit > 0 && (item == null || item === "medkit");
 }
 
+export function controllerHeartbeatDue(lastTickWallMs, nowMs, active) {
+  return Boolean(active) && Number.isFinite(lastTickWallMs) &&
+    Number.isFinite(nowMs) && nowMs - lastTickWallMs > 500;
+}
+
+export function pageTraceStalled(previous, current) {
+  return Number.isFinite(previous?.simTime) && Number.isFinite(current?.simTime) &&
+    Number.isFinite(previous?.ticks) && Number.isFinite(current?.ticks) &&
+    current.ticks === previous.ticks && current.simTime - previous.simTime >= 2;
+}
+
 export function pressureWatchdogDue(commandedAtSim, simTime, pressuredTicks) {
   return Number.isFinite(commandedAtSim) && Number.isFinite(simTime) &&
     pressuredTicks === 0 && simTime - commandedAtSim >= 2;
@@ -656,6 +671,12 @@ export function overlayWaitDecision({ visible, enabled }, d, referenceHp) {
 
 export function shouldPauseForDamage(referenceHp, hp, replans) {
   return canReplanWalk(replans) && referenceHp - hp >= 20;
+}
+
+export function telegraphCoverDue(enemies = [], { guardZone = false, alreadyRouted = false } = {}) {
+  return !guardZone && !alreadyRouted && enemies.some((enemy) =>
+    enemy.state === "telegraph" && enemy.windup > 0 &&
+    enemy.shotLineClear === true && (enemy.hp ?? 1) > 0);
 }
 
 export function enemyTelegraphsClear(enemies = []) {
