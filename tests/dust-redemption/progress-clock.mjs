@@ -85,24 +85,97 @@ export function isTrailingFollower(follower, player, target) {
       Math.hypot(player.x - target.x, player.z - target.z) + 0.1;
 }
 
+export function escortPaceScale(distance) {
+  if (!Number.isFinite(distance)) return 1;
+  return Math.max(0, Math.min(1, (6 - distance) / 3));
+}
+
+// The page controller serializes this function, then supplies escortPaceScale.
+export function escortPace(followers, player, target) {
+  const playerGap = Math.hypot(player.x - target.x, player.z - target.z);
+  let distance = null;
+  for (const follower of followers) {
+    const [x, z] = follower.position;
+    if (Math.hypot(x - target.x, z - target.z) > playerGap + 0.1)
+      distance = distance === null ? follower.distance : Math.max(distance, follower.distance);
+  }
+  return { scale: escortPaceScale(distance), distance };
+}
+
+const escortRecoveryLimit = 4;
+
 export class EscortWait {
   recoveryCount = 0;
 
   observe({ sim, player, followers, target }) {
-    const action = (escortAction, waitReason = "none", follower) => ({
+    const { scale: paceScale, distance: followerDistance } = escortPace(followers, player, target);
+    const action = (escortAction, waitReason = "none", follower, details) => ({
       escortAction, waitReason, recoveryCount: this.recoveryCount, follower,
+      paceScale, followerDistance, ...details,
     });
+    if (this.circle) {
+      const { circleTarget, start } = this.circle;
+      if (Math.hypot(player.x - circleTarget.x, player.z - circleTarget.z) <= 0.35 ||
+          sim - start >= 5) {
+        this.circle = null;
+        return action("resume");
+      }
+      return action("circle", "static-follower", this.circle.follower, { circleTarget });
+    }
     const backtrack = this.backtrack;
     if (backtrack) {
       const index = backtrack.id === undefined
         ? backtrack.index
         : followers.findIndex(({ id }) => id === backtrack.id);
       const follower = followers[index];
-      if (!follower || follower.distance < 2 || sim - backtrack.start >= 5) {
+      if (!follower || follower.distance < 2) {
         this.backtrack = null;
         return action("resume");
       }
+      if (sim - backtrack.start >= 5) {
+        if (this.recoveryCount >= escortRecoveryLimit) {
+          this.backtrack = null;
+          this.wait = { released: true };
+          return action("continue");
+        }
+        this.recoveryCount++;
+        Object.assign(backtrack, { start: sim, reason: "reengage" });
+        return action("backtrack", "reengage", follower, { event: "reengage" });
+      }
       return action("backtrack", backtrack.reason, follower);
+    }
+
+    if (!this.circled) {
+      const previous = this.nearby;
+      this.nearby = new Map();
+      for (const [index, follower] of followers.entries()) {
+        if (follower.distance > 3) continue;
+        const key = follower.id ?? index;
+        const [x, z] = follower.position;
+        let tracking = previous?.get(key);
+        if (!tracking || Math.hypot(x - tracking.x, z - tracking.z) >= 0.05)
+          tracking = { x, z, start: sim, playerX: player.x, playerZ: player.z };
+        this.nearby.set(key, tracking);
+        if (sim - tracking.start <= 5 ||
+            Math.hypot(player.x - tracking.playerX, player.z - tracking.playerZ) <= 0.5)
+          continue;
+        let dx = player.x - x;
+        let dz = player.z - z;
+        if (Math.hypot(dx, dz) < 0.1) {
+          dx = target.x - player.x;
+          dz = target.z - player.z;
+        }
+        if (Math.hypot(dx, dz) < 0.1) {
+          dx = 1;
+          dz = 0;
+        }
+        const offset = 1.5 / Math.hypot(dx, dz);
+        const circleTarget = { x: x - dz * offset, z: z + dx * offset };
+        this.circle = { start: sim, follower, circleTarget };
+        this.circled = true;
+        if (!this.wait?.released) this.wait = null;
+        return action("circle", "static-follower", follower, { circleTarget, event: "reengage" });
+      }
     }
 
     const trailing = (follower) => isTrailingFollower(follower, player, target);
@@ -135,14 +208,15 @@ export class EscortWait {
         ? "stuck-follower"
         : null;
     if (!reason) return action("wait", "trailing-follower");
-    if (this.recoveryCount >= 2) {
+    if (this.recoveryCount >= escortRecoveryLimit) {
       wait.released = true;
       return action("continue", reason);
     }
     this.recoveryCount++;
     this.wait = null;
+    this.nearby = null;
     this.backtrack = { id: follower.id, index: nextIndex, start: sim, reason };
-    return action("backtrack", reason, follower);
+    return action("backtrack", reason, follower, { event: "reengage" });
   }
 }
 
@@ -481,7 +555,7 @@ export function steeringDecision(path, pos, tickSimDelta, pushing = false) {
 export function arrivalBeforeDeath(trace, arrivalTol) {
   for (const { gap, hp, escortAction } of trace) {
     if (hp <= 0) return false;
-    if (escortAction !== "backtrack" && escortAction !== "wait" &&
+    if (escortAction !== "backtrack" && escortAction !== "circle" && escortAction !== "wait" &&
         gap <= arrivalTol && hp > 0) return true;
   }
   return false;

@@ -32,6 +32,8 @@ import {
   pressureWatchdogDue,
   EscortWait,
   escortFollowers,
+  escortPace,
+  escortPaceScale,
   WalkTrace,
   canIntervene,
   canRetryInteraction,
@@ -57,8 +59,7 @@ import {
   WaypointProgress,
 } from "./progress-clock.mjs";
 
-function escortObservation(tracker, sim, x = -6) {
-  const player = { x: 0, z: 0 };
+function escortObservation(tracker, sim, x = -6, player = { x: 0, z: 0 }) {
   const followers = escortFollowers({
     player,
     field: { onward: { following: true, members: [
@@ -68,6 +69,34 @@ function escortObservation(tracker, sim, x = -6) {
   return tracker.observe({ sim, player, followers, target: { x: 1, z: 0 } });
 }
 
+test("escort pace tapers from full pressure at 3m to zero at 6m", () => {
+  for (const [distance, scale] of [
+    [null, 1], [NaN, 1], [2, 1], [3, 1], [4.5, 0.5], [6, 0], [7, 0],
+  ]) assert.equal(escortPaceScale(distance), scale);
+  const player = { x: 0, z: 0 };
+  const target = { x: 10, z: 0 };
+  assert.deepEqual(escortPace([
+    { position: [8, 0], distance: 8 },
+    { position: [-3, 0], distance: 3 },
+    { position: [-4.5, 0], distance: 4.5 },
+  ], player, target), { scale: 0.5, distance: 4.5 });
+  assert.deepEqual(escortPace([
+    { position: [-0.1, 0], distance: 0.1 },
+  ], player, target), { scale: 1, distance: null });
+});
+
+test("escort decisions report the pacing distance even before waiting", () => {
+  const tracker = new EscortWait();
+  const pacing = escortObservation(tracker, 0, -3.5);
+  assert.equal(pacing.escortAction, "continue");
+  assert.equal(pacing.paceScale, (6 - 3.5) / 3);
+  assert.equal(pacing.followerDistance, 3.5);
+  const waiting = escortObservation(tracker, 1, -7);
+  assert.equal(waiting.escortAction, "wait");
+  assert.equal(waiting.paceScale, 0);
+  assert.equal(waiting.followerDistance, 7);
+});
+
 test("a stuck escort follower triggers backtrack and resumes inside 2m", () => {
   const tracker = new EscortWait();
   assert.equal(escortObservation(tracker, 100).escortAction, "wait");
@@ -75,6 +104,7 @@ test("a stuck escort follower triggers backtrack and resumes inside 2m", () => {
   const recovery = escortObservation(tracker, 105.1);
   assert.equal(recovery.escortAction, "backtrack");
   assert.equal(recovery.waitReason, "stuck-follower");
+  assert.equal(recovery.event, "reengage");
   assert.deepEqual(recovery.follower, {
     id: "porter", state: "following", position: [-6, 0], distance: 6,
   });
@@ -103,25 +133,74 @@ test("escort wait reaches its cap at 15 simulated seconds despite improvement", 
   const decision = escortObservation(tracker, 15, -5.5);
   assert.equal(decision.escortAction, "backtrack");
   assert.equal(decision.waitReason, "escort-wait-cap");
-  assert.equal(escortObservation(tracker, 20).escortAction, "resume");
+  const retry = escortObservation(tracker, 20);
+  assert.equal(retry.escortAction, "backtrack");
+  assert.equal(retry.waitReason, "reengage");
+  assert.equal(retry.event, "reengage");
+  assert.equal(retry.recoveryCount, 2);
+  assert.equal(escortObservation(tracker, 21, -1.9).escortAction, "resume");
 });
 
-test("escort recovery is limited to two attempts even after the follower catches up", () => {
+test("escort backtrack re-engages on repeated timeouts until the follower is inside 2m", () => {
   const tracker = new EscortWait();
-  for (const start of [0, 12]) {
-    assert.equal(escortObservation(tracker, start).escortAction, "wait");
-    assert.equal(escortObservation(tracker, start + 6).escortAction, "backtrack");
-    assert.equal(escortObservation(tracker, start + 11).escortAction, "resume");
+  escortObservation(tracker, 0);
+  escortObservation(tracker, 6);
+  for (const sim of [11, 16]) {
+    const retry = escortObservation(tracker, sim, -2);
+    assert.equal(retry.escortAction, "backtrack");
+    assert.equal(retry.waitReason, "reengage");
+    assert.equal(retry.event, "reengage");
+    assert.equal(escortObservation(tracker, sim + 1, -2).event, undefined);
   }
-  assert.equal(escortObservation(tracker, 24).escortAction, "wait");
-  for (const sim of [30, 31, 50]) {
+  assert.equal(escortObservation(tracker, 18, -1.9).escortAction, "resume");
+});
+
+test("escort recovery is limited to four attempts even after the follower catches up", () => {
+  const tracker = new EscortWait();
+  assert.equal(escortObservation(tracker, 0).escortAction, "wait");
+  assert.equal(escortObservation(tracker, 6).recoveryCount, 1);
+  for (const [sim, recoveryCount] of [[11, 2], [16, 3], [21, 4]]) {
+    const decision = escortObservation(tracker, sim);
+    assert.equal(decision.escortAction, "backtrack");
+    assert.equal(decision.event, "reengage");
+    assert.equal(decision.recoveryCount, recoveryCount);
+  }
+  for (const sim of [26, 27, 50]) {
     const decision = escortObservation(tracker, sim);
     assert.equal(decision.escortAction, "continue");
-    assert.equal(decision.recoveryCount, 2);
+    assert.equal(decision.recoveryCount, 4);
   }
   escortObservation(tracker, 51, -1);
   assert.equal(escortObservation(tracker, 52).escortAction, "wait");
   assert.equal(escortObservation(tracker, 58).escortAction, "continue");
+});
+
+test("escort circles a static nearby follower once and resumes at the circle target", () => {
+  const tracker = new EscortWait();
+  const moved = { x: 0.6, z: 0 };
+  assert.equal(escortObservation(tracker, 0, -1).escortAction, "continue");
+  assert.equal(escortObservation(tracker, 5, -1, moved).escortAction, "continue");
+  const circle = escortObservation(tracker, 5.1, -1, moved);
+  assert.equal(circle.escortAction, "circle");
+  assert.equal(circle.waitReason, "static-follower");
+  assert.equal(circle.event, "reengage");
+  assert.deepEqual(circle.circleTarget, { x: -1, z: 1.5 });
+  assert.equal(escortObservation(tracker, 6, -1, moved).event, undefined);
+  assert.equal(escortObservation(tracker, 7, -1, circle.circleTarget).escortAction, "resume");
+  assert.equal(escortObservation(tracker, 15, -1, moved).escortAction, "continue");
+});
+
+test("escort circles time out and require both follower stillness and player movement", () => {
+  const moved = { x: 0.6, z: 0 };
+  for (const [x, player] of [[-1.1, moved], [-1, { x: 0, z: 0 }]]) {
+    const tracker = new EscortWait();
+    escortObservation(tracker, 0, -1);
+    assert.equal(escortObservation(tracker, 6, x, player).escortAction, "continue");
+  }
+  const tracker = new EscortWait();
+  escortObservation(tracker, 0, -1);
+  assert.equal(escortObservation(tracker, 6, -1, moved).escortAction, "circle");
+  assert.equal(escortObservation(tracker, 11, -1, moved).escortAction, "resume");
 });
 
 function approach(initialError, intervals, pressure) {
@@ -1170,6 +1249,8 @@ test("serialized page controller steers the trusted pointer and guards escort re
     coverPauseSource: canHoldCoverPause.toString(),
     telegraphsClearSource: enemyTelegraphsClear.toString(),
     escortFollowersSource: escortFollowers.toString(),
+    escortPaceSource: escortPace.toString(),
+    escortPaceScaleSource: escortPaceScale.toString(),
     escortTraceSource: escortTraceFields.toString(),
     tickMs: 50,
   };
@@ -1261,6 +1342,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
   tick();
   assert.equal(events.length, idleEvents);
 
+  state.nightFlow.party.members = [];
   const next = { x: 3.25, z: 4 };
   const second = evaluate(pageSteeringInstall, {
     ...config, route: [state.player, next], target: next,
@@ -1272,7 +1354,22 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.ok(events.at(-1).clientX < 60);
   assert.ok(events.at(-1).clientY > 45);
 
-  evaluate(pageSteeringStop, "released");
+  state.nightFlow.party.members = [follower];
+  follower.position = [state.player.x, -6];
+  tick();
+  assert.equal(events.at(-1).clientX, 60);
+  tick();
+  follower.position = [state.player.x, -3];
+  tick();
+  follower.position = [state.player.x, -4.5];
+  tick();
+  const paced = evaluate(pageSteeringStop, "released").trace;
+  assert.deepEqual(Array.from(paced).filter((row) => row.event === "paceCap")
+    .map(({ paceScale, followerDistance }) => [paceScale, followerDistance]), [
+    [0, 6], [0.5, 4.5],
+  ]);
+  assert.equal(paced.at(-1).pressure, paced.at(-3).pressure * 0.5);
+  state.nightFlow.party.members = [];
   capturedId = null;
   listeners.get("lostpointercapture")({ pointerId: 9 });
   assert.equal(evaluate(pageSteeringInstall, config).captured, false);
