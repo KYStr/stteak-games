@@ -58,16 +58,16 @@ test("a completed authored escort waypoint returns before waiting on people ahea
   }
 });
 
-test("medicine upgrades leave medkit and smoke thresholds unchanged", () => {
+test("medicine upgrades do not affect medkit and smoke thresholds", () => {
   const d = {
     profile: { equipment: { item: "medkit" }, supplies: { medicine: 0 } },
     stats: { itemsUsed: 0 },
     player: { hp: 44 },
   };
-  assert.equal(needsSupply(d), true);
+  assert.equal(needsSupply(d), false);
   d.profile.supplies.medicine = 3;
   d.player.hp = 49;
-  assert.equal(needsSupply(d), true);
+  assert.equal(needsSupply(d, true), true);
   d.player.hp = 34;
   assert.equal(needsSupply(d), true);
   d.player.hp = 44;

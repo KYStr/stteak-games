@@ -579,9 +579,18 @@ export async function boundedPromise(promise, timeoutMs) {
   }
 }
 
+export function supplyThresholdMet(hp, medkit, guardZone = false) {
+  return hp > 0 && hp < (medkit ? (guardZone ? 50 : 35) : 45);
+}
+
+export function arrivalInteractDecision(expected, prompt, elapsed, mode = "playing") {
+  if (!expected || elapsed >= 0.5 || mode !== "playing") return "fallback";
+  return expected.promptTitles.includes(prompt.trim().replace(/^E\s+/, "")) ? "fire" : "wait";
+}
+
 export function pageSupplyDue({ mode, player, stats, profile }) {
   const item = profile?.equipment?.item;
-  return mode === "playing" && player?.hp < 50 && stats?.itemsUsed === 0 &&
+  return mode === "playing" && player?.hp < 35 && stats?.itemsUsed === 0 &&
     profile?.inventory?.medkit > 0 && (item == null || item === "medkit");
 }
 
@@ -630,7 +639,7 @@ export function interactionWaitDecision(expected, d, referenceHp) {
   if (expected.includes(d.mode)) return d.mode;
   const drop = referenceHp - d.player?.hp;
   if (drop >= 15) return "watchdog";
-  if (d.mode === "playing" && d.player?.hp < 50 && d.stats?.itemsUsed === 0)
+  if (d.mode === "playing" && d.player?.hp < 35 && d.stats?.itemsUsed === 0)
     return "supply";
   return drop >= 10 ? "hp-drop" : false;
 }
@@ -694,6 +703,32 @@ function shotSegmentBlocked(from, to, colliders) {
     if (intersects && lo < hi && hi > 0 && lo < 1) return true;
   }
   return false;
+}
+
+// Snapshot shot lines end at the current player position. Check for nearby
+// enemies with an open line and sample their visibility along the planned path.
+export function coverRouteDecision(path, enemies = [], colliders) {
+  const threats = enemies.filter((enemy) =>
+    enemy.shotLineClear === true && (enemy.hp ?? 1) > 0 &&
+    nearestPathPoint(path, enemy).distance <= 18);
+  const exposure = (route) => {
+    let previous = route[0];
+    let exposedDistance = 0;
+    for (const point of subdividePath(route)) {
+      if (threats.some((enemy) => !shotSegmentBlocked(enemy, point, colliders)))
+        exposedDistance += Math.hypot(point.x - previous.x, point.z - previous.z);
+      previous = point;
+    }
+    return exposedDistance;
+  };
+  const exposedDistance = exposure(path);
+  return {
+    useCover: exposedDistance > 0,
+    reason: exposedDistance > 0 ? "shot-line-crossing" : "clear-path",
+    threats,
+    exposedDistance,
+    exposure,
+  };
 }
 
 // Route points whose shot line from every enemy is blocked by a collider.

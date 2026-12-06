@@ -12,6 +12,9 @@ import {
   canReplanWalk,
   canHoldCoverPause,
   coverExposure,
+  coverRouteDecision,
+  arrivalInteractDecision,
+  supplyThresholdMet,
   coverWaypoints,
   interactionCoverPoint,
   enemyTelegraphsClear,
@@ -154,9 +157,9 @@ export function completedEscortWaypoint(d, target) {
       Math.hypot(point[0] - target.x, point[1] - target.z) <= 0.01,
   );
 }
-export function needsSupply(d) {
-  const threshold = d.profile?.equipment?.item === "medkit" ? 50 : 45;
-  return d.stats?.itemsUsed === 0 && d.player.hp < threshold;
+export function needsSupply(d, guardZone = false) {
+  return d.stats?.itemsUsed === 0 &&
+    supplyThresholdMet(d.player.hp, d.profile?.equipment?.item === "medkit", guardZone);
 }
 
 function supplyTraceFields(d) {
@@ -234,22 +237,28 @@ async function pressSupply(p) {
   return { applied, state };
 }
 
-// Keep the walk-start threshold and equipment policy.
-export async function useSupplyIfNeeded(p, threshold = 50, known) {
+export async function useSupplyIfNeeded(p, guardZone = false, known) {
   const d = known ?? (await snapshot(p));
-  if (!d.player || d.player.hp >= threshold) return false;
-  if (!needsSupply(d)) {
-    const traces = campaignTraces(p);
+  const hp = d.player?.hp;
+  const { medkit, item } = supplyTraceFields(d);
+  const due = supplyThresholdMet(hp, item === "medkit", guardZone);
+  const available = d.stats?.itemsUsed === 0 && (item !== "medkit" || medkit > 0);
+  const traces = campaignTraces(p);
+  const row = {
+    simTime: d.challenge?.activeSeconds,
+    hp,
+    pos: d.player && { x: d.player.x, z: d.player.z },
+  };
+  let applied = false;
+  if (due && available) applied = (await pressSupply(p)).applied;
+  if (due && !applied)
     traces.poll.append(traces.nextId, [{
-      event: "supplyUnavailable",
-      simTime: d.challenge?.activeSeconds,
-      hp: d.player.hp,
-      pos: { x: d.player.x, z: d.player.z },
-      supplies: supplyTraceFields(d),
+      ...row, event: "supplyUnavailable", supplies: supplyTraceFields(d),
     }]);
-    return false;
-  }
-  return (await pressSupply(p)).applied;
+  traces.poll.append(traces.nextId, [{
+    ...row, event: "supplyDecision", medkit, guardZone, applied,
+  }]);
+  return applied;
 }
 export function trailingFollowers(d, target) {
   return escortFollowers(d).some((follower) =>
@@ -347,7 +356,7 @@ export function interactionWaitFrame(
   if (expected.includes(d.mode)) return d.mode;
   const drop = referenceHp - d.player?.hp;
   if (drop >= 15) return "watchdog";
-  if (allowSupply && d.mode === "playing" && d.player?.hp < 50 && d.stats?.itemsUsed === 0)
+  if (allowSupply && d.mode === "playing" && d.player?.hp < 35 && d.stats?.itemsUsed === 0)
     return "supply";
   return drop >= 10 ? "hp-drop" : false;
 }
@@ -392,7 +401,7 @@ export async function click(p, selector, { anchor, retryKey } = {}) {
       ...state, event: "overlayWatchdog", selector, reason, attempt,
       drop: before.hp - state.hp,
     }]);
-    if (state.mode === "playing" && state.hp < 50 &&
+    if (state.mode === "playing" && state.hp < 35 &&
         state.supplies.itemsUsed === 0 && state.supplies.item) {
       const { state: after } = await pressSupply(p);
       if (after.mode === "dead" || after.hp <= 0) failed("dead");
@@ -468,7 +477,8 @@ export async function interact(p, expected, options = {}) {
   const trace = (event, state, details = {}) => {
     traces.poll.append(traces.nextId, [{ ...state, event, ...details }]);
   };
-  const { target, resolveTarget, radius = 0.05, promptTitle, interactionId } = options;
+  const { target, resolveTarget, radius = 0.05, promptTitle, interactionId, expectInteraction } = options;
+  const approach = (point) => walk(p, point, { radius, expectInteraction });
   const read = (blur = false) =>
     p.evaluate(interactionStateFrame, { promptTitle, interactionId, blur });
 
@@ -486,12 +496,12 @@ export async function interact(p, expected, options = {}) {
       if (state.matched) break;
       assert.ok((target || resolveTarget) && canRetryInteraction(check),
         `Expected interaction prompt ${JSON.stringify(promptTitle)}, got ${JSON.stringify(state.prompt)}`);
-      if (allowSupply && state.hp < 50 && state.supplies.itemsUsed === 0) {
+      if (allowSupply && state.hp < 35 && state.supplies.itemsUsed === 0) {
         checkAlive((await pressSupply(p)).state);
         allowSupply = false;
       }
       if (resolveTarget) anchor = await resolveTarget();
-      await walk(p, anchor, radius);
+      await approach(anchor);
     }
 
     let referenceHp = state.hp;
@@ -530,7 +540,7 @@ export async function interact(p, expected, options = {}) {
         state = await read();
         checkAlive(state);
       }
-      if (canRetryInteraction(attempt) && allowSupply && state.hp < 50 && state.supplies.itemsUsed === 0) {
+      if (canRetryInteraction(attempt) && allowSupply && state.hp < 35 && state.supplies.itemsUsed === 0) {
         checkAlive((await pressSupply(p)).state);
         allowSupply = false;
       }
@@ -538,7 +548,7 @@ export async function interact(p, expected, options = {}) {
     }
     if (!canRetryInteraction(attempt)) assertExpected(state.mode);
     if (resolveTarget) anchor = await resolveTarget();
-    if (target || resolveTarget) await walk(p, anchor, radius);
+    if (target || resolveTarget) await approach(anchor);
   }
 }
 export function fieldStepReadyFrame(step) {
@@ -601,6 +611,9 @@ export function pageSteeringInstall({
   recoveryRoute,
   coverPoints,
   checkTouch,
+  expectInteraction,
+  arrivalInteractSource,
+  guardZone,
 }) {
   if (checkTouch && !document.body.classList.contains("touch"))
     return { active: false, reason: "keyboard" };
@@ -613,7 +626,7 @@ export function pageSteeringInstall({
 
   const command = {
     walkId, route, target, arrivalTol, pushing, escortDecision, recoveryRoute,
-    coverPoints,
+    coverPoints, expectInteraction, guardZone,
   };
   if (window.__dustSteer) return window.__dustSteer.setPath(command, false);
 
@@ -627,6 +640,35 @@ export function pageSteeringInstall({
   const traceEscort = escortTraceSource && eval(`(${escortTraceSource})`);
   const watchdogDue = pressureWatchdogSource && eval(`(${pressureWatchdogSource})`);
   const supplyDue = pageSupplySource && eval(`(${pageSupplySource})`);
+
+  const decideArrival = arrivalInteractSource && eval(`(${arrivalInteractSource})`);
+
+  function pressKey(code, key) {
+    const keys = { code, key, bubbles: true, cancelable: true };
+    window.dispatchEvent(new KeyboardEvent("keydown", keys));
+    window.dispatchEvent(new KeyboardEvent("keyup", keys));
+  }
+
+  function finishArrival(diagnostics) {
+    const expected = state.expectInteraction;
+    if (expected && decideArrival) {
+      const { mode, player, challenge } = diagnostics;
+      const simTime = challenge.activeSeconds;
+      const prompt = document.querySelector("#context")?.textContent ?? "";
+      const decision = decideArrival(
+        expected, prompt, simTime - state.arrivalLatch.simTime, player.hp > 0 ? mode : "dead",
+      );
+      if (decision === "wait") return;
+      if (decision === "fire") pressKey("KeyE", "e");
+      const actualMode = decision === "fire" ? dustDiagnostics().mode : mode;
+      state.trace.push({
+        event: "arrivalInteract", simTime, hp: player.hp, prompt,
+        id: expected.id, expectedModes: expected.modes, decision, actualMode,
+      });
+    }
+    state.arrived = true;
+    state.stop("arrived");
+  }
 
   function escortFields(diagnostics) {
     const followers = followersOf?.(diagnostics) ?? [];
@@ -679,6 +721,8 @@ export function pageSteeringInstall({
         stopReason: null,
         arrived: false,
         arrivalLatch: null,
+        expectInteraction: command.expectInteraction,
+        guardZone: Boolean(command.guardZone),
         paused: command.escortDecision?.escortAction === "wait",
         escortDecision: command.escortDecision,
         coverPause: null,
@@ -791,18 +835,24 @@ export function pageSteeringInstall({
       const diagnostics = dustDiagnostics();
       const { mode, player, camera, challenge, field, enemies } = diagnostics;
       const simTime = challenge.activeSeconds;
+      if (state.arrivalLatch) {
+        finishArrival(diagnostics);
+        return;
+      }
       if (mode === "playing" || mode === "town-walk") reacquireCapture(simTime);
       if (!state.supplyUsed && supplyDue?.(diagnostics) &&
           typeof KeyboardEvent === "function" && typeof window.dispatchEvent === "function") {
-        const keys = { code: "KeyF", key: "f", bubbles: true, cancelable: true };
         const supply = {
           event: "supplyUse", simTime, hp: player.hp, pos: { x: player.x, z: player.z },
           medkit: diagnostics.profile.inventory.medkit, itemsUsed: diagnostics.stats.itemsUsed,
         };
         state.supplyUsed = true;
-        window.dispatchEvent(new KeyboardEvent("keydown", keys));
-        window.dispatchEvent(new KeyboardEvent("keyup", keys));
-        state.trace.push(supply);
+        pressKey("KeyF", "f");
+        const after = dustDiagnostics();
+        state.trace.push(supply, {
+          ...supply, event: "supplyDecision", guardZone: state.guardZone,
+          applied: after.player.hp > supply.hp || after.stats.itemsUsed > supply.itemsUsed,
+        });
       }
       if (state.lastSim !== null && simTime > state.lastSim) {
         const delta = simTime - state.lastSim;
@@ -859,13 +909,13 @@ export function pageSteeringInstall({
       try {
         if (!state.paused && !state.coverPause && !recovering &&
             gap <= state.arrivalTol && player.hp > 0) {
-          state.arrived = true;
           state.arrivalLatch = { simTime, hp: player.hp, gap };
           state.trace.push({
             event: "arrivalLatch", ...state.arrivalLatch,
             pos: { x: player.x, z: player.z },
           });
-          stopReason = "arrived";
+          dispatch("pointermove");
+          finishArrival(diagnostics);
         } else if (mode === "dead" || player.hp <= 0) {
           stopReason = "death";
         } else if (mode === "error") {
@@ -955,6 +1005,7 @@ export function pageSteeringMonitorReady(wait) {
   wait.started ??= performance.now();
   const state = window.__dustSteer;
   if (!state?.active) return true;
+  if (state.arrivalLatch) return false;
   if (state.watchdogDue) return true;
   if (performance.now() - wait.started >= wait.interval) return true;
   // Wake the monitor as soon as the pressure watchdog is due or the player
@@ -975,7 +1026,9 @@ export function pageSteeringStatus() {
     damageReplans, referenceHp, watchdogDue, lastSim,
   } = window.__dustSteer ?? { stopReason: "missing" };
   return {
-    ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap,
+    ticks, pressuredTicks, pointerId, stopReason, arrived,
+    arrivalLatch: arrived ? arrivalLatch : null,
+    arrivalPending: Boolean(arrivalLatch && !arrived), lastGap,
     coverPaused: Boolean(coverPause),
     damageReplans: damageReplans ?? 0,
     damageReferenceHp: referenceHp ?? null,
@@ -1029,6 +1082,7 @@ function planWalk(d, target, radius) {
     })),
   ];
   let path = null;
+  let pathRadius;
   for (const bodyRadius of [d.player.handsOccupied ? 0.8 : 0.45, 0.4, 0.34]) {
     for (const to of candidates) {
       const candidate = planTacticalPath({
@@ -1044,6 +1098,7 @@ function planWalk(d, target, radius) {
         // requested tolerance. Re-solving every candidate for a global minimum
         // blocks the Node driver under shared CPU load without improving proof.
         path = candidate;
+        pathRadius = bodyRadius;
         break;
       }
     }
@@ -1054,7 +1109,40 @@ function planWalk(d, target, radius) {
       `No reachable route to ${JSON.stringify(target)}`,
     );
   }
-  return path;
+  const decision = coverRouteDecision(path, d.enemies, d.colliders);
+  const coverRoute = { routed: false, reason: decision.reason };
+  if (!decision.useCover) return { path, coverRoute };
+
+  const end = path.at(-1);
+  const clearance = pathRadius + 0.22;
+  const corners = planningColliders.flatMap((box) => {
+    if (box.min.y > 1.35 || box.max.y < 1.35) return [];
+    return [box.min.x - clearance, box.max.x + clearance].flatMap((x) =>
+      [box.min.z - clearance, box.max.z + clearance].map((z) => ({ x, z })));
+  }).filter((point) => nearestPathPoint(path, point).distance <= 5);
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+  const covered = coverWaypoints(corners, decision.threats, d.colliders)
+    .sort((a, b) => (distance(from, a) + distance(a, end)) -
+      (distance(from, b) + distance(b, end)));
+  const plan = (from, to) => planTacticalPath({
+    from, to, colliders: planningColliders, radius: pathRadius, bounds: 22.5,
+    maxDistance: 120,
+  });
+  let bestExposure = decision.exposedDistance;
+  coverRoute.reason = "no-lower-exposure-route";
+  for (const { x, z } of covered.slice(0, 8)) {
+    const waypoint = { x, z };
+    const approach = plan(from, waypoint);
+    const onward = approach && plan(waypoint, end);
+    if (!onward) continue;
+    const candidate = [...approach, ...onward.slice(1)];
+    const exposure = decision.exposure(candidate);
+    if (exposure + 0.25 >= bestExposure) continue;
+    path = candidate;
+    bestExposure = exposure;
+    Object.assign(coverRoute, { routed: true, reason: decision.reason, waypoint });
+  }
+  return { path, coverRoute };
 }
 
 function campaignTraces(p) {
@@ -1067,11 +1155,13 @@ function campaignTraces(p) {
 }
 
 export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
+  const { expectInteraction } = typeof radius === "object" ? radius : {};
+  if (typeof radius === "object") ({ radius = 1.6 } = radius);
   const traces = campaignTraces(p);
   const walkId = ++traces.nextId;
   try {
     return await walkRoute(
-      p, target, radius, replans, onSample, traces, walkId, new EscortWait(),
+      p, target, radius, replans, onSample, traces, walkId, new EscortWait(), undefined, expectInteraction,
     );
   } catch (error) {
     attachCampaignWalkTraces(p, error);
@@ -1093,7 +1183,7 @@ export function walkStartRow(d, target) {
 }
 
 async function walkRoute(
-  p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp,
+  p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp, expectInteraction,
 ) {
   const wallMs = Date.now();
   const cached = fullSnapshots.get(p);
@@ -1114,8 +1204,11 @@ async function walkRoute(
   }
   const from = d.player;
   referenceHp ??= from.hp;
-  await useSupplyIfNeeded(p, undefined, d);
-  let path = planWalk(d, target, radius);
+  let { path, coverRoute } = planWalk(d, target, radius);
+  traces.poll.append(walkId, [{
+    event: "coverRoute", simTime: d.challenge?.activeSeconds, hp: from.hp, ...coverRoute,
+  }]);
+  await useSupplyIfNeeded(p, coverRoute.routed, d);
   if (!useCache && !pad) {
     const touch = await p.locator("body").evaluate((el) => el.classList.contains("touch"));
     touchPads.set(p, pad = { touch });
@@ -1146,7 +1239,7 @@ async function walkRoute(
     let escortDecision;
     let recoveryRoute;
     const replanOriginal = (state) => {
-      const path = planWalk(state, target, radius);
+      const { path } = planWalk(state, target, radius);
       route = [path[0], ...subdividePath(path)];
       end = route.at(-1);
     };
@@ -1332,10 +1425,7 @@ async function walkRoute(
           if (reachedSheet(d, target)) return "complete";
           assertPlaying(d);
         }
-        if (needsSupply(d)) {
-          await p.evaluate(blurActiveElement);
-          await p.keyboard.press("KeyF");
-        }
+        if (needsSupply(d)) await useSupplyIfNeeded(p);
         const { nearest, lookahead, distToArrival, pressure } =
           reading.steering;
         const remaining = nearest.remainingDistance;
@@ -1433,6 +1523,9 @@ async function walkRoute(
           escortTraceSource: escortTraceFields.toString(),
           pressureWatchdogSource: pressureWatchdogDue.toString(),
           pageSupplySource: pageSupplyDue.toString(),
+          arrivalInteractSource: arrivalInteractDecision.toString(),
+          expectInteraction,
+          guardZone: coverRoute.routed,
           escortDecision,
           recoveryRoute,
           coverPoints: walkCoverPoints,
@@ -1531,6 +1624,15 @@ async function walkRoute(
         if (status && await checkArrivalLatch(status)) return { result: "arrived" };
         const lateAckResult = await handleAck();
         if (lateAckResult) return { result: lateAckResult };
+        if (status?.arrivalPending) {
+          const ready = p.waitForFunction(
+            pageSteeringMonitorReady, { interval: 150 }, { polling: "raf", timeout: monitorTimeoutMs },
+          ).then((handle) => handle.dispose(), (error) => {
+            if (error.name !== "TimeoutError") throw error;
+          });
+          await boundedPromise(ready, monitorTimeoutMs);
+          return {};
+        }
         if (!reading) {
           if (status?.watchdogDue && !status.stopReason && !status.coverPaused &&
               !["wait", "backtrack", "circle"].includes(escortDecision?.escortAction))
@@ -1616,7 +1718,7 @@ async function walkRoute(
           if (reading.result) return reading.result;
           if (!reading.state) continue;
         }
-        if (needsSupply(d)) {
+        if (d.profile?.equipment?.item !== "medkit" && needsSupply(d)) {
           await p.evaluate(blurActiveElement);
           await p.keyboard.press("KeyF");
         }
@@ -1647,7 +1749,7 @@ async function walkRoute(
             escortAction: action,
           }]);
         }
-        if (!suspended && distToArrival <= arrivalTol && d.player.hp > 0)
+        if (!expectInteraction && !suspended && distToArrival <= arrivalTol && d.player.hp > 0)
           return "arrived";
         const clock = budgetFor(
           route === budgetRoute ? nearest : nearestPathPoint(budgetRoute, d.player),
@@ -1797,7 +1899,7 @@ async function walkRoute(
       try {
         return await walkRoute(
           p, target, radius, replans + 1, onSample, traces, walkId, escortWait,
-          referenceHp,
+          referenceHp, expectInteraction,
         );
       } catch (error) {
         throw withTrace(error);
@@ -1810,7 +1912,7 @@ async function walkRoute(
         assertPlaying(d, "completed waypoint cannot hide a death or interruption");
         return;
       }
-      path = planWalk(d, target, radius);
+      ({ path } = planWalk(d, target, radius));
     } else {
       if (retry) return replan();
       const settled = await snapshot(p);
@@ -1874,10 +1976,7 @@ async function walkRoute(
       if (reachedSheet(d, target)) return;
       assert.equal(d.mode, "playing", `Walking interrupted: ${d.mode}`);
       if (onSample && (await onSample(d))) d = await snapshot(p);
-      if (needsSupply(d)) {
-        await p.evaluate(blurActiveElement);
-        await p.keyboard.press("KeyF");
-      }
+      if (needsSupply(d)) await useSupplyIfNeeded(p, false, d);
       if (trailingFollowers(d, waypoint)) {
         clock.observe(d);
         await p.waitForTimeout(500);

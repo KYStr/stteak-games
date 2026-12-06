@@ -46,6 +46,9 @@ import {
   canIntervene,
   canRetryInteraction,
   interactionWaitDecision,
+  coverRouteDecision,
+  supplyThresholdMet,
+  arrivalInteractDecision,
   overlayWaitDecision,
   canReplanWalk,
   canHoldCoverPause,
@@ -604,14 +607,14 @@ test("bounded promises return settled values and time out pending work", async (
 
 test("page supply requires low HP, an unused item, and an available compatible medkit", () => {
   const ready = {
-    mode: "playing", player: { hp: 49 }, stats: { itemsUsed: 0 },
+    mode: "playing", player: { hp: 34 }, stats: { itemsUsed: 0 },
     profile: { inventory: { medkit: 1 }, equipment: { item: "medkit" } },
   };
   assert.equal(pageSupplyDue(ready), true);
   assert.equal(pageSupplyDue({ ...ready, profile: { inventory: { medkit: 1 } } }), true);
   for (const overrides of [
     { mode: "dead" },
-    { player: { hp: 50 } },
+    { player: { hp: 35 } },
     { stats: { itemsUsed: 1 } },
     { profile: { inventory: { medkit: 0 } } },
     { profile: { equipment: { item: "medkit" } } },
@@ -1302,9 +1305,10 @@ test("serialized page controller steers the trusted pointer and guards escort re
     camera: 0,
     challenge: { activeSeconds: 0 },
   };
+  const contextPrompt = { textContent: "" };
   const globals = {
     window: { dispatchEvent: (event) => keys.push(event) },
-    document: { querySelector: () => pad },
+    document: { querySelector: (selector) => selector === "#context" ? contextPrompt : pad },
     dustDiagnostics: () => state,
     PointerEvent: class {
       constructor(type, options) {
@@ -1340,6 +1344,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
     escortTraceSource: escortTraceFields.toString(),
     pressureWatchdogSource: pressureWatchdogDue.toString(),
     pageSupplySource: pageSupplyDue.toString(),
+    arrivalInteractSource: arrivalInteractDecision.toString(),
     tickMs: 50,
   };
   const installed = evaluate(pageSteeringInstall, config);
@@ -1488,7 +1493,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
   tick();
   assert.equal(evaluate(pageSteeringStatus).watchdogDue, false);
   assert.deepEqual(keys, []);
-  state.player.hp = 49;
+  state.player.hp = 34;
   state.challenge.activeSeconds = 2;
   tick();
   tick();
@@ -1500,7 +1505,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
     .filter((row) => row.event === "supplyUse");
   assert.equal(supplyRows.length, 1);
   assert.deepEqual({ ...supplyRows[0], pos: { ...supplyRows[0].pos } }, {
-    event: "supplyUse", simTime: 2, hp: 49, pos: { x: 0, z: 0 }, medkit: 1, itemsUsed: 0,
+    event: "supplyUse", simTime: 2, hp: 34, pos: { x: 0, z: 0 }, medkit: 1, itemsUsed: 0,
   });
   evaluate(pageSteeringInstall, supplyWalk);
   tick();
@@ -1522,6 +1527,35 @@ test("serialized page controller steers the trusted pointer and guards escort re
   const captureRows = evaluate(pageSteeringStop, "released").trace
     .filter((row) => row.event === "captureReacquired");
   assert.deepEqual(Array.from(captureRows, (row) => row.pointerId), [10, 10]);
+
+  const arrivalWalk = {
+    ...config,
+    expectInteraction: { id: "mail-manifest", modes: ["clue"], promptTitles: ["捐贈貨單"] },
+  };
+  state.player.x = end.x;
+  contextPrompt.textContent = "E　空糧袋";
+  evaluate(pageSteeringInstall, arrivalWalk);
+  assert.equal(evaluate(pageSteeringStatus).arrivalPending, true);
+  assert.equal(keys.length, 2);
+  contextPrompt.textContent = "E　捐贈貨單";
+  state.challenge.activeSeconds += 0.1;
+  tick();
+  tick();
+  assert.equal(evaluate(pageSteeringStatus).arrived, true);
+  assert.deepEqual(keys.slice(2).map(({ type, code }) => [type, code]), [
+    ["keydown", "KeyE"], ["keyup", "KeyE"],
+  ]);
+  assert.equal(evaluate(pageSteeringStop, "terminal").trace
+    .find((row) => row.event === "arrivalInteract").decision, "fire");
+
+  contextPrompt.textContent = "E　空糧袋";
+  evaluate(pageSteeringInstall, arrivalWalk);
+  state.challenge.activeSeconds += 0.6;
+  tick();
+  assert.equal(evaluate(pageSteeringStatus).arrived, true);
+  assert.equal(keys.length, 4);
+  assert.equal(evaluate(pageSteeringStop, "terminal").trace
+    .find((row) => row.event === "arrivalInteract").decision, "fallback");
 });
 
 test("a 20 HP drop triggers a cover pause", () => {
@@ -1791,7 +1825,8 @@ test("interaction waits match the panel, detect damage and death, or keep waitin
     ["dead", 80, "dead"],
     ["playing", 0, "dead"],
     ["playing", 49, "watchdog", 0, 64],
-    ["playing", 49, "supply", 0, 60],
+    ["playing", 34, "supply", 0, 45],
+    ["playing", 49, "hp-drop", 0, 60],
     ["playing", 49, false, 1, 50],
     ["playing", 50, "hp-drop", 0, 60],
     ["field-other", 49, false, 0, 50],
@@ -2013,7 +2048,7 @@ test("interaction repositions to fresh anchors on prompt mismatch and retry", as
     .map((row) => row.target), movedAnchors);
 });
 
-test("walk-start supply uses an equipped medkit at 37 HP with no medicine upgrades", async () => {
+test("walk-start supply uses an equipped medkit before a guard-zone walk at 37 HP with no medicine upgrades", async () => {
   const { page, keys } = fakeInteractionPage({
     hp: 37,
     profile: {
@@ -2022,7 +2057,7 @@ test("walk-start supply uses an equipped medkit at 37 HP with no medicine upgrad
       supplies: { medicine: 0 },
     },
   });
-  assert.equal(await useSupplyIfNeeded(page), true);
+  assert.equal(await useSupplyIfNeeded(page, true), true);
   assert.deepEqual(keys, ["KeyF"]);
   const [row] = interactionTrace(page).filter((entry) => entry.event === "supplyUse");
   assert.equal(row.supplies.medkit, 1);
@@ -2033,16 +2068,16 @@ test("walk-start supply uses an equipped medkit at 37 HP with no medicine upgrad
 test("interaction supply presses F once and resumes the same E attempt", async () => {
   const references = [];
   const { page, keys } = fakeInteractionPage({
-    hp: 60,
+    hp: 45,
     onWait(d, config) {
       references.push(config.referenceHp);
-      if (references.length === 1) d.player.hp = 49;
+      if (references.length === 1) d.player.hp = 34;
       else d.mode = "clue";
     },
   });
   assert.equal(await interact(page, "clue"), "clue");
   assert.deepEqual(keys, ["KeyE", "KeyF"]);
-  assert.deepEqual(references, [60, 79]);
+  assert.deepEqual(references, [45, 64]);
   const [row] = interactionTrace(page).filter((entry) => entry.event === "supplyUse");
   assert.equal(row.applied, true);
   assert.equal(row.focus, "BUTTON");
@@ -2147,9 +2182,9 @@ test("page movement monitor wakes early when steering stops", () => {
 
 test("supply thresholds use equipment and the once-per-run item flag", () => {
   for (const [item, hp, itemsUsed, expected] of [
-    ["medkit", 46, 0, true],
+    ["medkit", 34, 0, true],
     ["medkit", 50, 0, false],
-    ["medkit", 46, 1, false],
+    ["medkit", 34, 1, false],
     ["smoke", 46, 0, false],
     ["smoke", 44, 0, true],
   ]) {
@@ -2171,12 +2206,12 @@ test("walk-start supply tracing records unavailable supplies only below threshol
     profile: { equipment: { item: "medkit" }, supplies: { medicine: 0 }, inventory: { medkit: 0 } },
     fieldEffects: { healCharges: 0 },
   };
-  assert.equal(await useSupplyIfNeeded(page, 50, d), false);
+  assert.equal(await useSupplyIfNeeded(page, true, d), false);
   d.player.hp = 50;
-  assert.equal(await useSupplyIfNeeded(page, 50, d), false);
+  assert.equal(await useSupplyIfNeeded(page, true, d), false);
   const traces = {};
   attachCampaignWalkTraces(page, traces);
-  assert.deepEqual(traces.campaignPollTrace, [{
+  assert.deepEqual(traces.campaignPollTrace.filter((row) => row.event === "supplyUnavailable"), [{
     event: "supplyUnavailable", simTime: 3, hp: 46, supplies,
     walkId: 0, pos: { x: 0, z: 0 },
   }]);
@@ -2188,4 +2223,28 @@ test("an arrival latch requires a finite simulation time and live arrival HP", (
   assert.equal(arrivalLatchAccepted(null), false);
   assert.equal(arrivalLatchAccepted({ simTime: Infinity, hp: 10 }), false);
   assert.equal(arrivalLatchAccepted({ simTime: NaN, hp: 10 }), false);
+});
+
+test("open shot lines near the middle of a planned route call for cover", () => {
+  const path = [{ x: 0, z: 0 }, { x: 40, z: 0 }];
+  const guard = { x: 20, z: 3, hp: 100, shotLineClear: true };
+  assert.equal(coverRouteDecision(path, [guard]).useCover, true);
+  assert.equal(coverRouteDecision(path, [{ ...guard, shotLineClear: false }]).useCover, false);
+  assert.equal(coverRouteDecision(path, [{ ...guard, z: 25 }]).useCover, false);
+});
+
+test("medkits are saved at 46 HP except before a guard-zone walk", () => {
+  assert.equal(supplyThresholdMet(46, true), false);
+  assert.equal(supplyThresholdMet(46, true, true), true);
+  assert.equal(supplyThresholdMet(30, true), true);
+  assert.equal(supplyThresholdMet(35, true), false);
+  assert.equal(supplyThresholdMet(50, true, true), false);
+});
+
+test("arrival fires the matching prompt and falls back after a bounded mismatch", () => {
+  const expected = { id: "mail-manifest", modes: ["clue"], promptTitles: ["捐贈貨單"] };
+  assert.equal(arrivalInteractDecision(expected, "E　捐贈貨單", 0), "fire");
+  assert.equal(arrivalInteractDecision(expected, "E　空糧袋", 0), "wait");
+  assert.equal(arrivalInteractDecision(expected, "E　空糧袋", 0.5), "fallback");
+  assert.equal(arrivalInteractDecision(undefined, "E　捐贈貨單", 0), "fallback");
 });

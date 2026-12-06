@@ -25,16 +25,25 @@ export async function completeMail(
     stopAfterProbe = false,
   } = {},
 ) {
-  await walk(p, { x: -16, z: 8 });
-  await interact(p, "clue");
+  const sealPrompt = ["核對三缺口鉛封"];
+  const switchPrompt = ["扳動道岔，決定出貨線"];
+  const communicationPrompts = ["通訊接點：傳達／斷線", "通訊已斷：可恢復接點"];
+  const walkAndInteract = async (target, id, modes, promptTitles, options = {}) => {
+    await walk(p, target, { radius: options.walkRadius ?? options.radius, expectInteraction: {
+      id, modes: Array.isArray(modes) ? modes : [modes], promptTitles,
+    } });
+    return interact(p, modes, options);
+  };
+  await walkAndInteract({ x: -16, z: 8 }, "mail-manifest", "clue", ["捐贈貨單"]);
   const receivingBoard = (await snapshot(p)).colliders.find(
     (b) => b.id === "clinic-receiving-board",
   );
   assert.ok(receivingBoard);
   const boardApproach = { x: receivingBoard.x, z: receivingBoard.min.z - 0.5 };
   await action(p, "back-playing");
-  await walk(p, boardApproach, 0.05);
-  await interact(p, "field", { target: boardApproach, radius: 0.05 });
+  await walkAndInteract(boardApproach, "mail-seal", "field", sealPrompt, {
+    target: boardApproach, radius: 0.05,
+  });
   await action(p, "field-adjust", '[data-step="show-back"][data-delta="1"]');
   await action(p, "field-adjust", '[data-step="show-back"][data-delta="1"]');
   await inspect(p, "inspect-seal");
@@ -50,8 +59,9 @@ export async function completeMail(
     const refusal = await p.locator("#overlay").innerText();
     assert.match(refusal, /西側|走近/, "physical receiving-board refusal");
     await action(p, "field-close");
-    await walk(p, boardApproach, 0.05);
-    await p.keyboard.press("KeyE");
+    await walkAndInteract(boardApproach, "mail-seal", "field", sealPrompt, {
+      target: boardApproach, radius: 0.05,
+    });
     await action(
       p,
       "mission-observe",
@@ -70,8 +80,8 @@ export async function completeMail(
   console.log("Mail: medicine verified");
   if (combat) {
     await defeatGuards(p);
-    await walk(p, { x: -13, z: 12.2 }, 0.1);
-    await p.keyboard.press("KeyE");
+    await walkAndInteract({ x: -13, z: 12.2 }, "mail-reclaim", "parley",
+      ["清場後接管同一箱藥的交付"], { radius: 0.1 });
     await action(p, "mission-reclaim");
     assert.equal(
       (await snapshot(p)).missionFlow.status.handoffMethod,
@@ -90,26 +100,28 @@ export async function completeMail(
       radius: 0.3,
       promptTitle: "向哨兵出示核證記錄與分藥提案",
       interactionId: "mail-1-negotiation",
+      expectInteraction: {
+        id: "mail-1-negotiation",
+        modes: ["parley"],
+        promptTitles: ["向哨兵出示核證記錄與分藥提案"],
+      },
     });
     await action(p, "mission-accept");
     assert.equal((await snapshot(p)).missionFlow.status.handoffAccepted, true);
     console.log("Mail: handoff negotiated");
   }
-  await walk(p, { x: 16, z: 4 });
-  await p.keyboard.press("KeyE");
+  await walkAndInteract({ x: 16, z: 4 }, "mail-rations", "clue", ["空糧袋"]);
   await action(p, "back-playing");
   const switchTarget = { x: 6, z: 5 };
   const switchApproach = { x: 7.1, z: 5.4 };
-  await walk(p, switchTarget);
-  const switchMode = await interact(p, ["parley", "field"], {
-    target: switchApproach,
-    radius: 0.05,
-  });
+  const switchMode = await walkAndInteract(switchTarget, "mail-switch-or-communication",
+    ["parley", "field"], [...switchPrompt, ...communicationPrompts], { target: switchApproach, radius: 0.05, walkRadius: 1.6 });
   if (switchMode === "parley") {
     if (!combat && handoff === "mutual-aid") await action(p, "mission-relay");
     await action(p, "mission-close");
-    await walk(p, switchApproach, 0.05);
-    await interact(p, "field", { target: switchApproach, radius: 0.05 });
+    await walkAndInteract(switchApproach, "mail-switch", "field", switchPrompt, {
+      target: switchApproach, radius: 0.05,
+    });
   }
   await inspect(p, "inspect-track");
   await action(
@@ -124,8 +136,8 @@ export async function completeMail(
     handoff === "mutual-aid" &&
     !(await snapshot(p)).missionFlow.status.promiseRelayed
   ) {
-    await walk(p, { x: 7.1, z: 5.4 }, 0.05);
-    await p.keyboard.press("KeyE");
+    await walkAndInteract(switchApproach, "mail-dispatch-line", ["parley", "field"],
+      communicationPrompts, { radius: 0.05 });
     await action(p, "mission-relay");
     const relay = await snapshot(p);
     assert.equal(
@@ -140,8 +152,8 @@ export async function completeMail(
     handoff === "clinic-direct" &&
     (await snapshot(p)).missionFlow.status.communicationConnected
   ) {
-    await walk(p, { x: 7.1, z: 5.4 }, 0.05);
-    await p.keyboard.press("KeyE");
+    await walkAndInteract(switchApproach, "mail-dispatch-line", ["parley", "field"],
+      communicationPrompts, { radius: 0.05 });
     await action(p, "mission-disconnect");
     const cut = await snapshot(p);
     assert.equal(
@@ -155,11 +167,9 @@ export async function completeMail(
     `Mail: route set; ${combat ? "reclaimed custody" : handoff === "mutual-aid" ? "accepted promise relayed" : "clinic-only allocation, communication cut"}`,
   );
 
-  await walk(p, { x: -15, z: -8 });
-  await p.keyboard.press("KeyE");
+  await walkAndInteract({ x: -15, z: -8 }, "mail-letter", "clue", ["未寄出的求醫信"]);
   await action(p, "back-playing");
-  await walk(p, { x: -13, z: 11 });
-  await p.keyboard.press("KeyE");
+  await walkAndInteract({ x: -13, z: 11 }, "mail-unload", "field", ["把藥箱移進卸貨安全區"]);
   await action(p, "field-step", '[data-step="take-crate"]');
   const traversal = (await snapshot(p)).field.traversal;
   assert.equal(traversal.type, "carry");
@@ -192,8 +202,7 @@ export async function completeMail(
   await completeOnward(p, relief);
   assert.equal((await snapshot(p)).secured, true);
   console.log("Mail: receipt secured");
-  await walk(p, { x: -12, z: 17 });
-  await interact(p, "result");
+  await walkAndInteract({ x: -12, z: 17 }, "mail-exit", "result", ["返回暮砂鎮"]);
 }
 import { MISSIONS } from "../../games/dust-redemption/content.js";
 import { WATER_FLOW } from "../../games/dust-redemption/water-flow.js";
