@@ -12,6 +12,8 @@ import {
   interactionStateFrame,
   interactionWaitFrame,
   overlayWaitFrame,
+  overlayClickFrame,
+  click,
   traversalPassed,
   progressWaitFrame,
   waitForProgress,
@@ -53,6 +55,7 @@ import {
   supplyThresholdMet,
   arrivalInteractDecision,
   overlayWaitDecision,
+  overlayClickDecision,
   canReplanWalk,
   canHoldCoverPause,
   coverExposure,
@@ -1954,6 +1957,124 @@ test("overlay waits require a visible enabled control and guard against damage a
     assert.equal(frame({ selector, referenceHp }), expected);
   }
 });
+
+test("overlay click decisions bound DOM attempts before fallback", () => {
+  for (const [attempt, result, expected] of [
+    [1, { clicked: true }, "clicked"],
+    [1, { clicked: false }, "retry"],
+    [2, undefined, "retry"],
+    [3, { clicked: true }, "clicked"],
+    [3, { clicked: false }, "fallback"],
+    [4, { clicked: false }, "fail"],
+  ]) assert.equal(overlayClickDecision(attempt, result), expected);
+});
+
+for (const [name, activate, unobstructed, reason] of [
+  ["ready", undefined, true, "clicked"],
+  ["obstructed", true, false, "obstructed"],
+  ["evidence mode", false, true, "ready"],
+]) {
+  test(`overlay click frame handles ${name}`, () => {
+    const selector = "#overlay button";
+    const child = {};
+    let clicks = 0;
+    let scrolled = false;
+    const button = {
+      getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 30 }),
+      matches: () => false,
+      closest: () => null,
+      scrollIntoView(options) {
+        assert.equal(options.behavior, "instant");
+        scrolled = true;
+      },
+      contains: (hit) => hit === child,
+      click: () => clicks++,
+      outerHTML: "<button>" + "x".repeat(600) + "</button>",
+    };
+    const frame = runInNewContext(`(${overlayClickFrame})`, {
+      document: {
+        querySelectorAll(value) {
+          assert.equal(value, selector);
+          return [
+            { ...button, matches: () => true, click: () => assert.fail("disabled control") },
+            button,
+          ];
+        },
+        elementFromPoint(x, y) {
+          assert.equal(scrolled, true);
+          assert.equal(x, 60);
+          assert.equal(y, 35);
+          return unobstructed ? child : {};
+        },
+      },
+      getComputedStyle: () => ({ visibility: "visible" }),
+    });
+    const result = frame({ selector, activate });
+    assert.equal(result.clicked, reason === "clicked");
+    assert.equal(clicks, Number(result.clicked));
+    assert.equal(result.reason, reason);
+    assert.equal(result.unobstructed, unobstructed);
+    assert.equal(result.width, 100);
+    assert.equal(result.height, 30);
+    assert.equal(result.outerHTML, button.outerHTML.slice(0, 500));
+  });
+}
+
+for (const [name, successAttempt, fallbackFails, expected] of [
+  ["retries the DOM click", 2, false, [15000, 3000, "dom", 3000, "dom"]],
+  ["forces one fallback", null, false, [15000, 3000, "dom", 3000, "dom", 3000, "dom", "force"]],
+  ["captures evidence after fallback fails", null, true,
+    [15000, 3000, "dom", 3000, "dom", 3000, "dom", "force", "evidence"]],
+]) {
+  test(`click() ${name}`, async () => {
+    const selector = "#overlay button";
+    const calls = [];
+    let attempts = 0;
+    const page = {
+      async waitForFunction(frame, config, { timeout }) {
+        assert.equal(frame, overlayWaitFrame);
+        assert.deepEqual(config, { selector, referenceHp: 60 });
+        calls.push(timeout);
+        return { jsonValue: async () => "ready", dispose: async () => {} };
+      },
+      async evaluate(frame, args) {
+        if (frame === interactionStateFrame) return { mode: "title", hp: 60 };
+        assert.equal(frame, overlayClickFrame);
+        assert.equal(args.selector, selector);
+        if (args.activate === false) {
+          calls.push("evidence");
+          return { clicked: false, reason: "obstructed" };
+        }
+        assert.equal(args.activate, true);
+        calls.push("dom");
+        return { clicked: ++attempts === successAttempt };
+      },
+      locator(value) {
+        assert.equal(value, selector);
+        return {
+          filter(options) {
+            assert.deepEqual(options, { visible: true });
+            return {
+              first: () => ({
+                async click(options) {
+                  assert.deepEqual(options, { force: true, timeout: 3000 });
+                  calls.push("force");
+                  if (fallbackFails) throw Error("fallback failed");
+                },
+              }),
+            };
+          },
+        };
+      },
+    };
+    if (fallbackFails) {
+      await assert.rejects(click(page, selector), /#overlay button.*obstructed.*title.*fallback failed/);
+    } else {
+      await click(page, selector);
+    }
+    assert.deepEqual(calls, expected);
+  });
+}
 
 test("interaction retry accepts either switch panel and stops immediately on death", async () => {
   for (const [reasons, expectedPresses] of [[["hp-drop", "parley"], 2], [["dead"], 1]]) {

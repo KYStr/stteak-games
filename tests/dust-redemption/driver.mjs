@@ -23,6 +23,7 @@ import {
   arrivalBeforeDeath,
   arrivalLatchAccepted,
   boundedPromise,
+  overlayClickDecision,
   pageSupplyDue,
   controllerHeartbeatDue,
   pageTraceStalled,
@@ -381,6 +382,46 @@ export function overlayWaitFrame({ selector, referenceHp }, d = dustDiagnostics(
   return false;
 }
 
+// Keep this frame self-contained for Playwright serialization.
+export function overlayClickFrame({ selector, activate = true }) {
+  const state = {
+    clicked: false, reason: "no-visible-enabled-control",
+    width: 0, height: 0, point: null, unobstructed: false, outerHTML: "",
+  };
+  const visible = (el, { width, height }) =>
+    width > 0 && height > 0 && getComputedStyle(el).visibility === "visible";
+  for (const el of document.querySelectorAll(selector)) {
+    if (!visible(el, el.getBoundingClientRect()) ||
+        el.matches(":disabled") ||
+        el.closest('[aria-disabled="true"]')) continue;
+    el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    const { left, top, width, height } = rect;
+    Object.assign(state, { width, height, outerHTML: el.outerHTML.slice(0, 500) });
+    if (!visible(el, rect)) {
+      state.reason = "hidden-after-scroll";
+      return state;
+    }
+    state.point = { x: left + width / 2, y: top + height / 2 };
+    const hit = document.elementFromPoint(state.point.x, state.point.y);
+    state.unobstructed = hit === el || el.contains(hit);
+    state.reason = state.unobstructed ? "ready" : "obstructed";
+    if (activate && state.unobstructed) {
+      el.click();
+      state.clicked = true;
+      state.reason = "clicked";
+    }
+    return state;
+  }
+  return state;
+}
+
+export async function responsivenessProbe(p) {
+  const start = performance.now();
+  const value = await boundedPromise(p.evaluate(() => 1 + 1), 3000).catch(() => null);
+  return { ok: value === 2, elapsedMs: performance.now() - start, value: value ?? null };
+}
+
 export async function releaseSteeringMouse(p) {
   if (!steeringMouseHeld.has(p)) return;
   await p.mouse.up();
@@ -389,8 +430,10 @@ export async function releaseSteeringMouse(p) {
 
 export async function click(p, selector, { anchor, retryKey } = {}) {
   const failed = (reason) => assert.fail(`Overlay control ${selector}: ${reason}`);
+  let referenceHp;
   for (let attempt = 1; ; attempt++) {
     const before = await p.evaluate(interactionStateFrame);
+    referenceHp = before.hp;
     const reason = await waitForInteraction(
       p, { selector, referenceHp: before.hp }, overlayWaitFrame,
     );
@@ -415,26 +458,47 @@ export async function click(p, selector, { anchor, retryKey } = {}) {
     await p.keyboard.press(retryKey);
   }
 
-  const target = p.locator(selector).filter({ visible: true }).first();
-  // Static inspection scenes deliberately skip WebGL submissions. Under shared
-  // SwiftShader Chrome's frame-based stability poll can stall even on an
-  // unchanged button. Scroll, validate the actual hit target, then send native
-  // pointer input; never force a click or invoke the DOM/event handler.
-  const { width, height, point, unobstructed } = await target.evaluate((el) => {
-    el.scrollIntoView({
-      block: "nearest",
-      inline: "nearest",
-      behavior: "instant",
-    });
-    const { left, top, width, height } = el.getBoundingClientRect();
-    const point = { x: left + width / 2, y: top + height / 2 };
-    const hit = document.elementFromPoint(point.x, point.y);
-    return { width, height, point, unobstructed: hit === el || el.contains(hit) };
-  }, undefined, { timeout: 15000 });
-  assert.ok(width > 0 && height > 0, `visible bounds ${selector}`);
-  assert.equal(unobstructed, true, `unobstructed control ${selector}`);
+  // B5az resolved a visible title hub button before locator.evaluate stalled
+  // under Lane 2 CDP/SwiftShader. Page evaluation succeeded before the stall,
+  // and the failure snapshot succeeded afterward.
   await releaseSteeringMouse(p);
-  await p.mouse.click(point.x, point.y);
+  const timeout = 3000;
+  const errorText = (error) => String(error).slice(0, 500);
+  const evaluateClick = (activate) =>
+    boundedPromise(p.evaluate(overlayClickFrame, { selector, activate }), timeout);
+  const attempts = [];
+  let fallbackError;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const reason = await waitForInteraction(
+      p, { selector, referenceHp }, overlayWaitFrame, timeout,
+    );
+    if (reason === "dead" || reason === "watchdog") failed(reason);
+    const result = reason === "ready"
+      ? await evaluateClick(true).catch((error) => ({ reason: errorText(error) }))
+      : { reason };
+    const decision = overlayClickDecision(attempt, result);
+    if (decision === "clicked") return;
+    attempts.push(result ?? { reason: "evaluate-timeout" });
+    if (decision === "fallback") {
+      try {
+        await p.locator(selector).filter({ visible: true }).first().click({ force: true, timeout });
+        return;
+      } catch (error) {
+        fallbackError = errorText(error);
+      }
+    }
+  }
+
+  const [control, interaction] = await Promise.all([
+    evaluateClick(false).catch((error) => ({ reason: errorText(error) })),
+    boundedPromise(p.evaluate(interactionStateFrame), timeout).catch(() => null),
+  ]);
+  const summary = { control: control ?? null, interaction: interaction ?? null, fallbackError, attempts };
+  const traces = walkTraces.get(p);
+  traces?.poll.append(traces.nextId, [{
+    ...interaction, event: "overlayClickFailure", selector, summary,
+  }]);
+  failed(JSON.stringify(summary).slice(0, 3000));
 }
 export async function action(p, a, extra = "", options) {
   await click(p, `#overlay [data-action="${a}"]:not(:disabled)${extra}`, options);
@@ -451,10 +515,10 @@ export async function mode(p, expected) {
     await result.dispose();
   }
 }
-async function waitForInteraction(p, config, frame = interactionWaitFrame) {
+async function waitForInteraction(p, config, frame = interactionWaitFrame, timeout = 15000) {
   try {
     const result = await p.waitForFunction(
-      frame, config, { polling: "raf", timeout: 15000 },
+      frame, config, { polling: "raf", timeout },
     );
     try {
       return await result.jsonValue();

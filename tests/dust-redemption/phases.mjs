@@ -2,7 +2,7 @@ import { prepareNight } from "./campaign.mjs";
 import { coldPerformanceGate } from "./cold-performance.mjs";
 import assert from "node:assert/strict";
 import { readFile, writeFile, copyFile } from "node:fs/promises";
-import { url, action, mode, snapshot } from "./driver.mjs";
+import { url, action, mode, snapshot, responsivenessProbe } from "./driver.mjs";
 import { MISSIONS } from "../../games/dust-redemption/content.js";
 import { campaignFunctions } from "./campaign.mjs";
 import { alternateRoutes } from "./alternatives.mjs";
@@ -41,6 +41,7 @@ export async function runPhase(
   if (phase === "campaign") {
     await page.goto(url + "?touch=1");
     await mode(page, "title");
+    report.responsivenessProbe = await responsivenessProbe(page);
     await action(page, "hub");
     report.campaign = "uninterrupted new profile";
     if (process.env.DUST_CAMPAIGN_RESUME) {

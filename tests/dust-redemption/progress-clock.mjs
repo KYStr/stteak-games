@@ -663,6 +663,12 @@ export function canRetryInteraction(attempt) {
   return attempt < 3;
 }
 
+export function overlayClickDecision(attempt, result) {
+  if (attempt > 3) return "fail";
+  if (result?.clicked) return "clicked";
+  return attempt < 3 ? "retry" : "fallback";
+}
+
 export function overlayWaitDecision({ visible, enabled }, d, referenceHp) {
   if (d.mode === "dead" || d.player?.hp <= 0) return "dead";
   if (referenceHp - d.player?.hp >= 15) return "watchdog";
