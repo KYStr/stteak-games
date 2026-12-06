@@ -727,6 +727,17 @@ export function ackLatencyFailureDue(commandedAtSim, simTime, ackArrived) {
     simTime - commandedAtSim >= 2;
 }
 
+export function ackWallLatencyDue(commandSentWallMs, nowMs, ackArrived, pressured = false, deadlineMs = 1500) {
+  return !ackArrived && !pressured && Number.isFinite(commandSentWallMs) &&
+    Number.isFinite(nowMs) && Number.isFinite(deadlineMs) && nowMs - commandSentWallMs >= deadlineMs;
+}
+
+export function keyboardAssistDecision({ ackOverdue, ackArrived, pressuredTicks, displacement }) {
+  if (ackOverdue && !ackArrived) return "assist";
+  if (ackArrived && (pressuredTicks > 0 || displacement > 0.05)) return "switch-back";
+  return "none";
+}
+
 export function pressureWatchdogSuppressed(ackCaptured, pointerId, pressuredTicks) {
   return pressuredTicks > 0 && !captureFailureDue(ackCaptured, pointerId);
 }

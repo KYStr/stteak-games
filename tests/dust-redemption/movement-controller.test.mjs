@@ -59,6 +59,8 @@ import {
   updateKeyboardMsPerMeter,
   keyboardWaypointObservation,
   ackLatencyFailureDue,
+  ackWallLatencyDue,
+  keyboardAssistDecision,
   pressureWatchdogSuppressed,
   stuckDecision,
   slideDirection,
@@ -757,6 +759,31 @@ test("a missing install acknowledgement fails after two simulation seconds", () 
   assert.equal(ackLatencyFailureDue(10, 13, true), false);
   assert.equal(ackLatencyFailureDue(10, undefined, false), false);
   assert.equal(ackLatencyFailureDue(Infinity, 12, false), false);
+});
+
+test("the wall deadline requires an unacknowledged command without pressure", () => {
+  assert.equal(ackWallLatencyDue(100, 1599, false), false);
+  assert.equal(ackWallLatencyDue(100, 1600, false), true);
+  assert.equal(ackWallLatencyDue(100, 1601, false), true);
+  assert.equal(ackWallLatencyDue(100, 1601, true), false);
+  assert.equal(ackWallLatencyDue(100, 1601, false, true), false);
+  assert.equal(ackWallLatencyDue(100, 200, false, false, 100), true);
+  for (const invalid of [undefined, NaN, Infinity, -Infinity]) {
+    assert.equal(ackWallLatencyDue(invalid, 1601, false), false);
+    assert.equal(ackWallLatencyDue(100, invalid, false), false);
+  }
+  assert.equal(ackWallLatencyDue(100, 1601, false, false, NaN), false);
+});
+
+test("keyboard assist switches back after acknowledgement and verified movement or pressure", () => {
+  const pending = { ackOverdue: false, ackArrived: false, pressuredTicks: 0, displacement: 0 };
+  const overdue = { ...pending, ackOverdue: true };
+  const acknowledged = { ...overdue, ackArrived: true };
+  assert.equal(keyboardAssistDecision(pending), "none");
+  assert.equal(keyboardAssistDecision({ ...overdue, displacement: 0.1 }), "assist");
+  assert.equal(keyboardAssistDecision({ ...acknowledged, pressuredTicks: 1 }), "switch-back");
+  assert.equal(keyboardAssistDecision({ ...acknowledged, displacement: 0.051 }), "switch-back");
+  assert.equal(keyboardAssistDecision({ ...acknowledged, displacement: 0.05 }), "none");
 });
 
 test("bounded promises return settled values and time out pending work", async () => {

@@ -42,6 +42,8 @@ import {
   updateKeyboardMsPerMeter,
   keyboardWaypointObservation,
   ackLatencyFailureDue,
+  ackWallLatencyDue,
+  keyboardAssistDecision,
   pressureWatchdogSuppressed,
   stuckDecision,
   slideDirection,
@@ -2096,9 +2098,10 @@ async function walkRoute(
       if (Math.hypot(previous.x - d.player.x, previous.z - d.player.z) > 0.05)
         await keyBurst(previous, 500);
     };
-    let commandGeneration = 0;
+    let commandGeneration = 0, ackWallTimer;
     const stopPage = async (reason) => {
       commandGeneration++;
+      clearTimeout(ackWallTimer);
       if (!pageInstalled) return;
       // The install was dispatched before this stop, even if its ack is pending.
       const stopped = await p.evaluate(pageSteeringStop, reason);
@@ -2278,7 +2281,9 @@ async function walkRoute(
       traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
       const monitorTimeoutMs = 1500;
+      const ackWallDeadlineMs = 1500;
       let commandedAtSim, lastInterventionSim, recordedPressure;
+      let ackOverdue, ackOverdueSignal, ackOverdueElapsedMs;
       let firstMonitor = true, pageDamageSeen = 0;
       let recoveryBacktrack;
       let ack, captureInput, capturePending, captureFailure;
@@ -2420,6 +2425,28 @@ async function walkRoute(
         };
         const generation = ++commandGeneration;
         const commandSentWallMs = Date.now();
+        ackOverdue = false;
+        const commandSim = commandedAtSim;
+        clearTimeout(ackWallTimer);
+        ackOverdueSignal = new Promise((resolve) => {
+          const checkWallLatency = () => {
+            if (generation !== commandGeneration || ack || recordedPressure) return;
+            const now = Date.now();
+            const wallElapsedMs = now - commandSentWallMs;
+            if (!ackWallLatencyDue(commandSentWallMs, now, Boolean(ack), recordedPressure, ackWallDeadlineMs)) {
+              ackWallTimer = setTimeout(checkWallLatency, Math.min(ackWallDeadlineMs, ackWallDeadlineMs - wallElapsedMs));
+              return;
+            }
+            ackOverdue = true;
+            ackOverdueElapsedMs = wallElapsedMs;
+            traces.page.append(walkId, [{
+              event: "ackLatency", reason: "ack-wall-latency", simTime: commandSim,
+              wallElapsedMs, dispatchQueueDelayMs: wallElapsedMs,
+            }]);
+            resolve({ ackOverdue: true });
+          };
+          ackWallTimer = setTimeout(checkWallLatency, ackWallDeadlineMs);
+        });
         recordedPressure = false;
         ack = null;
         captureInput = undefined;
@@ -2441,16 +2468,19 @@ async function walkRoute(
         }]);
         const install = p.evaluate(pageSteeringInstall, config);
         const pending = boundedPromise(install, 2 * monitorTimeoutMs);
-        void pending.then(async (command) => {
+        void pending.then((command) => {
+          if (generation === commandGeneration) clearTimeout(ackWallTimer);
           if (!command) {
             if (generation === commandGeneration) markCaptureFailure();
             return;
           }
           const commandAckWallMs = Date.now();
+          const ackLatencyWallMs = commandAckWallMs - commandSentWallMs;
           const { simTime, hp, pos, installed, captured, active, reason } = command;
           traces.page.append(walkId, [{
             event: "walkCommandAck", simTime, hp, pos,
-            commandSentWallMs, commandAckWallMs,
+            commandSentWallMs, commandAckWallMs, ackLatencyWallMs,
+            ackLatencySim: simTime - commandSim, dispatchQueueDelayMs: ackLatencyWallMs,
             installed: Boolean(installed), captured: Boolean(captured), active,
             ...(reason === undefined ? {} : { reason }),
           }]);
@@ -2469,6 +2499,7 @@ async function walkRoute(
           }
         }).catch((error) => {
           if (generation !== commandGeneration) return;
+          clearTimeout(ackWallTimer);
           ack = { error };
           markCaptureFailure();
         });
@@ -2528,6 +2559,14 @@ async function walkRoute(
         await releaseSteeringMouse(p);
         return "fallback";
       };
+      const checkAckLatency = (generation, simTime) => {
+        if (generation !== commandGeneration || captureFailure ||
+            !ackLatencyFailureDue(commandedAtSim, simTime, Boolean(ack))) return;
+        traces.page.append(walkId, [{
+          event: "captureFailure", reason: "ack-latency", commandedAtSim, simTime,
+        }]);
+        markCaptureFailure();
+      };
       const readMonitor = async () => {
         // Let already-resolved acks run without waiting for an outstanding install.
         await Promise.resolve();
@@ -2541,29 +2580,50 @@ async function walkRoute(
         if (ackResult) return { result: ackResult };
         const generation = commandGeneration;
         const attemptsBeforePoll = captureAttempts;
-        const checkAckLatency = (simTime) => {
-          if (generation !== commandGeneration || captureFailure ||
-              !ackLatencyFailureDue(commandedAtSim, simTime, Boolean(ack))) return;
-          traces.page.append(walkId, [{
-            event: "captureFailure", reason: "ack-latency", commandedAtSim, simTime,
-          }]);
-          markCaptureFailure();
-        };
+        let latestStatus;
         const monitored = await Promise.race([
           Promise.all([
             poll(monitorTimeoutMs, () => generation === commandGeneration).then((reading) => {
-              checkAckLatency(reading?.state.challenge?.activeSeconds);
+              checkAckLatency(generation, reading?.state.challenge?.activeSeconds);
               return reading;
             }),
             boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs).then((status) => {
-              checkAckLatency(status?.simTime);
+              latestStatus = status;
+              checkAckLatency(generation, status?.simTime);
               return status;
             }),
           ]),
           captureFailed,
+          ...(ackOverdueSignal ? [ackOverdueSignal] : []),
         ]);
         if (!monitored || captureFailure) return { result: await handleAck() };
-        const [reading, status] = monitored;
+        if (monitored.ackOverdue) {
+          // Honor a watchdog already reported while its paired poll was pending.
+          const watchdog = await handleMonitorWatchdog(latestStatus);
+          return watchdog ?? monitored;
+        }
+        return processMonitor(...monitored, generation, attemptsBeforePoll);
+      };
+      const recordPressure = (status) => {
+        if (recordedPressure || !(status?.pressuredTicks > 0)) return;
+        recordedPressure = true;
+        traces.page.append(walkId, [{
+          event: "firstPressure",
+          simTime: d.challenge?.activeSeconds,
+          hp: d.player?.hp ?? null,
+          pos: d.player ? { x: d.player.x, z: d.player.z } : null,
+          wallMs: Date.now(),
+        }]);
+      };
+      const handleMonitorWatchdog = async (status) => {
+        if (!capturePending && status?.watchdogDue && !status.stopReason &&
+            !status.coverPaused && !status.recoveryVerifying &&
+            !["wait", "backtrack", "circle"].includes(escortDecision?.escortAction)) {
+          const result = await fallbackForPressure(status.simTime ?? d.challenge.activeSeconds, status);
+          if (result) return { result };
+        }
+      };
+      const processMonitor = async (reading, status, generation, attemptsBeforePoll) => {
         if (reading) d = reading.state;
         if (ack && !ack.active) return { result: await handleAck() };
         if (status && await checkArrivalLatch(status)) return { result: "arrived" };
@@ -2576,7 +2636,10 @@ async function walkRoute(
           ).then((handle) => handle.dispose(), (error) => {
             if (error.name !== "TimeoutError") throw error;
           });
-          await Promise.race([boundedPromise(ready, monitorTimeoutMs), captureFailed]);
+          await Promise.race([
+            boundedPromise(ready, monitorTimeoutMs), captureFailed,
+            ...(ackOverdueSignal ? [ackOverdueSignal] : []),
+          ]);
           return {};
         }
         // The command can acknowledge and press while a monitor read is in flight.
@@ -2661,23 +2724,9 @@ async function walkRoute(
             return {};
           }
         }
-        if (!reading) {
-          if (!capturePending && status?.watchdogDue && !status.stopReason && !status.coverPaused && !status.recoveryVerifying &&
-              !["wait", "backtrack", "circle"].includes(escortDecision?.escortAction))
-            return { result: await fallbackForPressure(status.simTime ?? d.challenge.activeSeconds, status) };
-          return {};
-        }
+        if (!reading) return (await handleMonitorWatchdog(status)) ?? {};
         if (!status) return reading;
-        if (!recordedPressure && status.pressuredTicks > 0) {
-          recordedPressure = true;
-          traces.page.append(walkId, [{
-            event: "firstPressure",
-            simTime: d.challenge?.activeSeconds,
-            hp: d.player?.hp ?? null,
-            pos: d.player ? { x: d.player.x, z: d.player.z } : null,
-            wallMs: Date.now(),
-          }]);
-        }
+        recordPressure(status);
         const terminal =
           d.mode !== "playing" || status.arrived ||
           (status.stopReason && status.stopReason !== "missing");
@@ -2729,8 +2778,66 @@ async function walkRoute(
         }
         return { ...reading, status };
       };
+      const readSteering = async () => {
+        const reading = await readMonitor();
+        if (reading.result || (!reading.ackOverdue &&
+            (reading.state || !ackOverdue || ack || recordedPressure))) return reading;
+
+        const generation = commandGeneration;
+        const { x, z } = d.player;
+        ackOverdueSignal = undefined;
+        traces.page.append(walkId, [{
+          event: "keyboardAssist", reason: "ack-overdue-no-pressure",
+          wallElapsedMs: ackOverdueElapsedMs,
+        }]);
+        for (let i = 0; i < 60; i++) {
+          const ackResult = await handleAck();
+          if (ackResult) return { result: ackResult };
+          if (generation !== commandGeneration) return {};
+
+          await keyBurst(steerFor(d, 5).lookahead);
+          const attemptsBeforePoll = captureAttempts;
+          const sample = await Promise.race([
+            Promise.all([
+              poll(250, () => generation === commandGeneration),
+              boundedPromise(p.evaluate(pageSteeringStatus), 250),
+            ]),
+            captureFailed,
+          ]);
+          if (!sample || captureFailure) return { result: await handleAck() };
+          if (generation !== commandGeneration) return {};
+          const [reading, status] = sample;
+          if (reading) d = reading.state;
+          if (d.mode !== "playing") {
+            ackOverdue = false;
+            return processMonitor(reading, status ?? {}, generation, attemptsBeforePoll);
+          }
+          checkAckLatency(generation, reading?.state.challenge?.activeSeconds);
+          checkAckLatency(generation, status?.simTime);
+          const lateAckResult = await handleAck();
+          if (lateAckResult) return { result: lateAckResult };
+          if (!reading) {
+            const watchdog = await handleMonitorWatchdog(status);
+            if (watchdog) return watchdog;
+          }
+
+          const pressuredTicks = status?.pressuredTicks;
+          const displacement = Math.hypot(d.player.x - x, d.player.z - z);
+          if (keyboardAssistDecision({ ackOverdue, ackArrived: Boolean(ack), pressuredTicks, displacement }) === "switch-back") {
+            recordPressure(status);
+            traces.page.append(walkId, [{
+              event: "keyboardAssistEnd",
+              reason: pressuredTicks > 0 ? "page-pressure-verified" : "displacement-verified",
+            }]);
+            ackOverdue = false;
+            return processMonitor(reading, status, generation, attemptsBeforePoll);
+          }
+        }
+        await stopPage("fallback");
+        return { result: "fallback" };
+      };
       while (firstMonitor || route.length > 1) {
-        let reading = await readMonitor();
+        let reading = await readSteering();
         if (reading.result) return reading.result;
         if (!reading.state) continue;
         const intervened = onSample && (await onSample(d));
@@ -2749,7 +2856,7 @@ async function walkRoute(
           }]);
           commandPath();
           monitorCycles = 0;
-          reading = await readMonitor();
+          reading = await readSteering();
           if (reading.result) return reading.result;
           if (!reading.state) continue;
         }
@@ -2914,7 +3021,10 @@ async function walkRoute(
         ).then((handle) => handle.dispose(), (error) => {
           if (error.name !== "TimeoutError") throw error;
         });
-        await Promise.race([boundedPromise(ready, monitorTimeoutMs), captureFailed]);
+        await Promise.race([
+          boundedPromise(ready, monitorTimeoutMs), captureFailed,
+          ...(ackOverdueSignal ? [ackOverdueSignal] : []),
+        ]);
       }
       return (await handleAck()) ?? "arrived";
     };
