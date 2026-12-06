@@ -428,3 +428,31 @@ export class WaypointProgress {
     return !suspended && sim - this.lastImprovementSim >= 2;
   }
 }
+
+export function canReplanWalk(replans) {
+  return replans < 2;
+}
+
+export function shouldPauseForDamage(referenceHp, hp, replans) {
+  return canReplanWalk(replans) && referenceHp - hp >= 20;
+}
+
+export function enemyTelegraphsClear(enemies = []) {
+  // An active enemy windup locks onto the player in the game diagnostics.
+  return !enemies.some((enemy) => enemy.state === "telegraph" && enemy.windup > 0);
+}
+
+export class WalkTrace {
+  rows = [];
+
+  append(walkId, samples) {
+    for (const sample of samples)
+      this.rows.push({
+        ...sample,
+        walkId,
+        pos: sample.pos ?? { x: sample.x, z: sample.z },
+      });
+    if (this.rows.length > 2000)
+      this.rows.splice(0, this.rows.length - 2000);
+  }
+}

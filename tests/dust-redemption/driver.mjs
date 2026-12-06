@@ -1,6 +1,11 @@
 import {
   ProgressClock,
   WaypointProgress,
+  WalkTrace,
+  canReplanWalk,
+  enemyTelegraphsClear,
+  nearestPathPoint,
+  shouldPauseForDamage,
   arrivalBeforeDeath,
   pursuitSteering,
   shouldFallbackPageSteering,
@@ -37,6 +42,9 @@ export function movementFieldsOf(d = dustDiagnostics()) {
         }
       : null,
     camera,
+    ...(d.enemies && {
+      enemies: d.enemies.map(({ state, windup }) => ({ state, windup })),
+    }),
     challenge: challenge ? { activeSeconds: challenge.activeSeconds } : null,
     stats: { itemsUsed: stats.itemsUsed },
     profile: profile
@@ -240,6 +248,7 @@ export function pageSteeringInstall({
   pushing,
   steeringSource,
   tickMs,
+  stopAtSim = Infinity,
 }) {
   const pad = document.querySelector("#move-pad");
   if (!pad || typeof dustDiagnostics !== "function")
@@ -335,6 +344,8 @@ export function pageSteeringInstall({
           stopReason = "error";
         } else if (mode !== "playing" && mode !== "town-walk") {
           stopReason = "mode";
+        } else if (simTime >= stopAtSim) {
+          stopReason = "cover-timeout";
         } else if (state.paused) {
           dispatch("pointermove");
         } else {
@@ -373,7 +384,7 @@ export function pageSteeringInstall({
           crossTrack: nearest?.distance ?? null,
           remainingDistance: nearest?.remainingDistance,
         });
-        if (state.trace.length > 200) state.trace.shift();
+        if (state.trace.length > 2000) state.trace.shift();
       }
       if (stopReason) state.stop(stopReason);
     } catch {
@@ -406,19 +417,18 @@ export function pageSteeringSetPaused(paused) {
   if (state?.active) state.paused = paused;
 }
 
-export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
-  let d = await snapshot(p);
-  if (completedEscortWaypoint(d, target)) {
-    assert.equal(
-      d.mode,
-      "playing",
-      "completed waypoint cannot hide a death or interruption",
-    );
-    return;
-  }
-  const from = d.player;
+const walkTraces = new WeakMap();
+
+export function attachCampaignWalkTraces(page, error) {
+  const traces = walkTraces.get(page);
+  if (traces?.poll.rows.length) error.campaignPollTrace = traces.poll.rows.slice();
+  if (traces?.page.rows.length) error.campaignPageTrace = traces.page.rows.slice();
+}
+
+function planWalk(d, target, radius) {
   // The attached cart moves with input. Keep its real collider in the game;
   // omit that one moving body only from this driver's static route search.
+  const from = d.player;
   const planningColliders =
     d.field?.traversal?.type === "push"
       ? d.colliders.filter((b) => b.kind !== "pact-cart")
@@ -456,6 +466,39 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       `No reachable route to ${JSON.stringify(target)}`,
     );
   }
+  return path;
+}
+
+export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
+  let traces = walkTraces.get(p);
+  if (!traces) {
+    traces = { nextId: 0, poll: new WalkTrace(), page: new WalkTrace() };
+    walkTraces.set(p, traces);
+  }
+  const walkId = ++traces.nextId;
+  try {
+    return await walkRoute(p, target, radius, replans, onSample, traces, walkId);
+  } catch (error) {
+    attachCampaignWalkTraces(p, error);
+    throw error;
+  }
+}
+
+async function walkRoute(
+  p, target, radius, replans, onSample, traces, walkId, referenceHp,
+) {
+  let d = await snapshot(p);
+  if (completedEscortWaypoint(d, target)) {
+    assert.equal(
+      d.mode,
+      "playing",
+      "completed waypoint cannot hide a death or interruption",
+    );
+    return;
+  }
+  const from = d.player;
+  referenceHp ??= from.hp;
+  let path = planWalk(d, target, radius);
   if (
     await p.locator("body").evaluate((el) => el.classList.contains("touch"))
   ) {
@@ -477,8 +520,9 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     };
     // The onward corner callback reads colliders, so onSample walks use full polls.
     const sample = onSample ? snapshot : movementSnapshot;
-    const route = [path[0], ...subdividePath(path)];
-    const end = route.at(-1);
+    let route = [path[0], ...subdividePath(path)];
+    let end = route.at(-1);
+    const budgetRoute = route;
     const poll = async () => {
       const started = Date.now();
       const state = await sample(p);
@@ -499,7 +543,9 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           simCycleWorst,
           state.field?.traversal?.type === "push",
         );
-      pollTrace.push({
+      const row = {
+        simTime: sim,
+        pos: state.player ? { x: state.player.x, z: state.player.z } : null,
         wallMs: finished - started,
         simGapBefore: lastSimCycle,
         simCycleEMA: simCycleEMA ?? null,
@@ -511,7 +557,9 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         hp: state.player?.hp ?? null,
         pressure: heldPressure,
         nextPressure: 0,
-      });
+      };
+      traces.poll.append(walkId, [row]);
+      pollTrace.push(row);
       if (pollTrace.length > 200) pollTrace.shift();
       lastPollSim = sim;
       return { state, steering };
@@ -542,7 +590,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         // Keep the existing per-segment budget, renewing only on forward progress.
         if (nearest.segment > budgetSegment) {
           budgetSegment = nearest.segment;
-          const waypoint = route[budgetSegment + 1] ?? end;
+          const waypoint = budgetRoute[budgetSegment + 1] ?? budgetRoute.at(-1);
           clock = new ProgressClock({
             label: "analog movement",
             simulationBudget:
@@ -577,8 +625,11 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       if (!pageInstalled) return;
       const stopped = await p.evaluate(pageSteeringStop, reason);
       pageInstalled = false;
-      if (stopped?.trace)
+      if (stopped?.trace) {
+        traces.page.append(walkId, stopped.trace);
         pageTrace = [...(pageTrace ?? []), ...stopped.trace].slice(-200);
+      }
+      return stopped;
     };
     const runCdpSteering = async () => {
       await center();
@@ -651,7 +702,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         }
         if (stalled && !recovering) {
           await center();
-          if (replans >= 2) {
+          if (!canReplanWalk(replans)) {
             const full = await snapshot(p);
             throw withTrace(
               Error(
@@ -674,6 +725,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           );
           heldPressure = pressure;
           pollTrace.at(-1).nextPressure = pressure;
+          traces.poll.rows.at(-1).nextPressure = pressure;
         } else {
           await center();
         }
@@ -682,10 +734,11 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     };
     const runPageSteering = async () => {
       const arrivalTol = 0.06;
-      const install = async () => {
+      const install = async (steeringRoute = route, stopAtSim) => {
         const installed = await p.evaluate(pageSteeringInstall, {
-          route,
-          target: end,
+          route: steeringRoute,
+          target: steeringRoute.at(-1),
+          stopAtSim,
           arrivalTol,
           pushing: d.field?.traversal?.type === "push",
           steeringSource: steeringDecision.toString(),
@@ -699,10 +752,11 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       };
       if (!(await install())) return "fallback";
 
-      const progress = new WaypointProgress();
+      let progress = new WaypointProgress();
       const budgetFor = segmentBudget();
       let monitorCycles = 0,
-        paused = false;
+        paused = false,
+        steeringFrom = from;
       const readMonitor = async () => {
         const { state, steering } = await poll();
         d = state;
@@ -710,8 +764,8 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         const terminal =
           d.mode !== "playing" || status.arrived || status.stopReason;
         if (terminal) {
-          await stopPage("terminal");
-          if (arrivalBeforeDeath(pageTrace ?? [], arrivalTol))
+          const stopped = await stopPage("terminal");
+          if (arrivalBeforeDeath(stopped?.trace ?? [], arrivalTol))
             return { result: "arrived" };
           if (d.mode === "playing" && status.stopReason === "death")
             d = await sample(p);
@@ -751,13 +805,83 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
           paused = waiting;
         }
         if (!waiting && distToArrival <= arrivalTol && d.player.hp > 0) return "arrived";
-        budgetFor(nearest).observe(d);
+        const clock = budgetFor(
+          route === budgetRoute ? nearest : nearestPathPoint(budgetRoute, d.player),
+        );
+        clock.observe(d);
+        if (shouldPauseForDamage(referenceHp, d.player.hp, replans)) {
+          referenceHp = d.player.hp;
+          replans++;
+          const deadline = d.challenge.activeSeconds + 10;
+          await stopPage("damage");
+          await center();
+          await p.mouse.up();
+
+          const full = await snapshot(p);
+          // Interior planner points route around collider corners. Subdivided
+          // steering points and the destination are not cover waypoints.
+          const cover = path.slice(1, -1).reduce((closest, point) => {
+            const gap = Math.hypot(point.x - full.player.x, point.z - full.player.z);
+            return gap <= 2 && (!closest || gap < closest.gap)
+              ? { point, gap }
+              : closest;
+          }, null);
+          let coverRoute;
+          if (full.mode === "playing" && cover?.gap > arrivalTol) {
+            try {
+              coverRoute = planWalk(full, cover.point, 0);
+            } catch (error) {
+              if (!(error instanceof NoReachableRouteError)) throw error;
+            }
+          }
+          let movingToCover =
+            coverRoute && full.challenge.activeSeconds < deadline &&
+            (await install(coverRoute, deadline));
+          while (true) {
+            d = (await poll()).state;
+            if (reachedSheet(d, target)) return "complete";
+            assertPlaying(d);
+            clock.observe(d);
+            const sim = d.challenge.activeSeconds;
+            if (movingToCover) {
+              const coverStatus = await p.evaluate(pageSteeringStatus);
+              if (coverStatus.stopReason || sim >= deadline) {
+                await stopPage("cover");
+                await center();
+                await p.mouse.up();
+                movingToCover = false;
+              }
+            }
+            if (
+              sim >= deadline ||
+              (!movingToCover && enemyTelegraphsClear(d.enemies))
+            ) break;
+            await p.waitForTimeout(50);
+          }
+
+          d = await snapshot(p);
+          if (reachedSheet(d, target)) return "complete";
+          assertPlaying(d);
+          clock.observe(d);
+          path = planWalk(d, target, radius);
+          route = [path[0], ...subdividePath(path)];
+          end = route.at(-1);
+          if (!(await install())) return "fallback";
+          monitorCycles = 0;
+          paused = false;
+          progress = new WaypointProgress();
+          steeringFrom = d.player;
+          continue;
+        }
         const stalled = progress.observe(
           Math.max(nearest.remainingDistance, distToArrival),
           d.challenge.activeSeconds,
           { suspended: waiting || intervened },
         );
-        const displacement = Math.hypot(d.player.x - from.x, d.player.z - from.z);
+        const displacement = Math.hypot(
+          d.player.x - steeringFrom.x,
+          d.player.z - steeringFrom.z,
+        );
         if (!waiting) monitorCycles++;
         if (
           !waiting &&
@@ -777,7 +901,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
         if (stalled && displacement >= 0.05) {
           await stopPage("stall");
           await center();
-          if (replans >= 2) {
+          if (!canReplanWalk(replans)) {
             const full = await snapshot(p);
             throw Error(
               `Native movement stalled after replanning: ${JSON.stringify({ player: d.player, lookahead, target, colliders: full.colliders })}`,
@@ -823,7 +947,9 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     }
     const replan = async () => {
       try {
-        return await walk(p, target, radius, replans + 1, onSample);
+        return await walkRoute(
+          p, target, radius, replans + 1, onSample, traces, walkId, referenceHp,
+        );
       } catch (error) {
         throw withTrace(error);
       }
@@ -835,7 +961,7 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
       !completedEscortWaypoint(settled, target) &&
       Math.hypot(settled.player.x - end.x, settled.player.z - end.z) > 0.3
     ) {
-      if (replans >= 2)
+      if (!canReplanWalk(replans))
         throw withTrace(
           Error(
             `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans })}`,
@@ -865,6 +991,13 @@ export async function walk(p, target, radius = 1.6, replans = 0, onSample) {
     });
     while (true) {
       d = await snapshot(p);
+      traces.poll.append(walkId, [{
+        simTime: d.challenge?.activeSeconds,
+        hp: d.player?.hp ?? null,
+        gap: d.player ? Math.hypot(d.player.x - target.x, d.player.z - target.z) : null,
+        pressure: 0,
+        pos: d.player ? { x: d.player.x, z: d.player.z } : null,
+      }]);
       if (completedEscortWaypoint(d, target)) {
         assert.equal(
           d.mode,

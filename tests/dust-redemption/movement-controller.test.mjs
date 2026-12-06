@@ -15,6 +15,10 @@ import {
 } from "./driver.mjs";
 import {
   arrivalBeforeDeath,
+  WalkTrace,
+  canReplanWalk,
+  enemyTelegraphsClear,
+  shouldPauseForDamage,
   lookaheadPoint,
   nearestPathPoint,
   purePursuitPressure,
@@ -741,6 +745,24 @@ test("walk traces persist as JSON arrays of poll and page tick rows", async (t) 
       JSON.parse(await readFile(join(evidence, file), "utf8")),
       error[key],
     );
+
+  const campaignPollTrace = [
+    { ...error.pollTrace[0], walkId: 1 },
+    { ...error.pollTrace[0], walkId: 2 },
+  ];
+  const campaignPageTrace = [
+    { ...error.pageTrace[0], walkId: 1 },
+    { ...error.pageTrace[0], walkId: 2 },
+  ];
+  await persistWalkTraces(evidence, { ...error, campaignPollTrace, campaignPageTrace });
+  assert.deepEqual(
+    JSON.parse(await readFile(join(evidence, files.pollTrace), "utf8")),
+    campaignPollTrace,
+  );
+  assert.deepEqual(
+    JSON.parse(await readFile(join(evidence, files.pageTrace), "utf8")),
+    campaignPageTrace,
+  );
 });
 
 test("page ticks brake an approach from 3.3m", () => {
@@ -974,4 +996,103 @@ test("serialized page controller steers only the trusted pointer and releases it
   assert.equal(events.at(-1).pointerId, 9);
   assert.equal(capture, null);
   assert.equal(cleared, true);
+});
+
+test("a 20 HP drop triggers a cover pause", () => {
+  assert.equal(shouldPauseForDamage(100, 81, 0), false);
+  assert.equal(shouldPauseForDamage(100, 80, 0), true);
+  assert.equal(shouldPauseForDamage(100, 79, 0), true);
+});
+
+test("cover waits for active enemy aim telegraphs to clear", () => {
+  const enemies = [
+    { state: "cover-warning", windup: 0 },
+    { state: "telegraph", windup: 0.25 },
+  ];
+  assert.equal(enemyTelegraphsClear(enemies), false);
+  assert.equal(enemyTelegraphsClear([{ ...enemies[1], windup: 0 }]), true);
+  assert.equal(enemyTelegraphsClear([enemies[0], { state: "aim", windup: 0 }]), true);
+  assert.equal(enemyTelegraphsClear([]), true);
+});
+
+test("a third damage trigger cannot replan the walk", () => {
+  assert.equal(shouldPauseForDamage(80, 60, 1), true);
+  assert.equal(canReplanWalk(2), false);
+  assert.equal(shouldPauseForDamage(60, 20, 2), false);
+});
+
+test("the campaign trace keeps the latest 2000 rows across walks", () => {
+  const trace = new WalkTrace();
+  const sample = { simTime: 0, hp: 100, gap: 3, pressure: 1, x: 0, z: 1 };
+  trace.append(1, Array.from({ length: 1500 }, (_, simTime) => ({ ...sample, simTime })));
+  trace.append(2, Array.from({ length: 600 }, (_, i) => ({ ...sample, simTime: i + 1500 })));
+  assert.equal(trace.rows.length, 2000);
+  assert.deepEqual(trace.rows[0], { ...sample, simTime: 100, walkId: 1, pos: { x: 0, z: 1 } });
+  assert.equal(trace.rows[1399].walkId, 1);
+  assert.equal(trace.rows[1400].walkId, 2);
+  assert.equal(trace.rows.at(-1).simTime, 2099);
+});
+
+test("the walk monitor neutralizes on damage and replans after aim clears", async () => {
+  let simTime = 0;
+  let position = 0;
+  let hp = 100;
+  let armed = false;
+  const installedRoutes = [];
+  const stopReasons = [];
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: {
+      move: async () => {},
+      down: async () => { armed = true; },
+      up: async () => { armed = false; },
+    },
+    waitForTimeout: async (ms) => {
+      if (simTime === 0) {
+        assert.equal(ms, 1000);
+        assert.equal(armed, true);
+        position = 2;
+        hp = 80;
+      } else {
+        assert.equal(ms, 50);
+        assert.equal(armed, false);
+      }
+      simTime++;
+    },
+    evaluate: async (read, payload) => {
+      if (read === pageSteeringInstall) {
+        installedRoutes.push(payload.route);
+        if (installedRoutes.length === 2) {
+          assert.equal(simTime, 2);
+          position = 10;
+        }
+        return { active: true };
+      }
+      if (read === pageSteeringStatus) return { ticks: 1, pointerId: 1 };
+      if (read === pageSteeringStop) {
+        stopReasons.push(payload);
+        return { trace: [] };
+      }
+      const state = {
+        mode: "playing",
+        player: { x: position, z: 0, hp },
+        camera: 0,
+        challenge: { activeSeconds: simTime },
+        enemies: simTime === 1 ? [{ state: "telegraph", windup: 0.5 }] : [],
+        stats: { itemsUsed: 0 },
+        colliders: [],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+
+  await walk(page, { x: 10, z: 0 }, 0);
+  assert.deepEqual(stopReasons, ["damage", "released"]);
+  assert.deepEqual(installedRoutes.map((route) => route[0]), [
+    { x: 0, z: 0 }, { x: 2, z: 0 },
+  ]);
+  assert.equal(armed, false);
 });

@@ -11,7 +11,16 @@ import {
   reserveEvidence,
   runnerSession,
 } from "./runner-session.mjs";
-import { url, start, walk, snapshot, action, mode, click } from "./driver.mjs";
+import {
+  action,
+  attachCampaignWalkTraces,
+  click,
+  mode,
+  snapshot,
+  start,
+  url,
+  walk,
+} from "./driver.mjs";
 import {
   completeMail,
   campaignFunctions,
@@ -72,6 +81,7 @@ for (const signal of ["SIGINT", "SIGTERM"])
     persist();
     process.exit(signal === "SIGINT" ? 130 : 143);
   });
+let page;
 try {
   if (process.env.DUST_SKIP_BUILD !== "1")
     execFileSync("node", ["games/dust-redemption/build.mjs"], {
@@ -130,7 +140,7 @@ try {
   }
   await equalAssets();
   pass("complete source/runtime and original-asset equality");
-  const page = await session.open({ verifyStandalone: true });
+  page = await session.open({ verifyStandalone: true });
   let readingHeartbeat = false;
   heartbeat = setInterval(async () => {
     if (readingHeartbeat || report.status !== "running") return;
@@ -588,14 +598,15 @@ try {
   persist();
   console.log(JSON.stringify(report.performance, null, 2));
 } catch (error) {
+  attachCampaignWalkTraces(page, error);
   report.status = stopping ? "interrupted" : "failed";
   if (!stopping) report.failure = error.stack;
   try {
     report.walkTraces = await persistWalkTraces(evidence, error);
   } catch (traceError) {
     report.walkTraceWriteError = traceError.message;
-    report.pollTrace = error.pollTrace;
-    report.pageTrace = error.pageTrace;
+    report.pollTrace = error.campaignPollTrace ?? error.pollTrace;
+    report.pageTrace = error.campaignPageTrace ?? error.pageTrace;
   }
   persist();
   console.error(error);

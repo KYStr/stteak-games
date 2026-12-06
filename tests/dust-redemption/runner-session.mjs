@@ -33,12 +33,13 @@ export async function reserveEvidence(requested, reportName) {
 
 export async function persistWalkTraces(evidence, error) {
   const files = {};
-  for (const [key, file] of [
-    ["pollTrace", "poll-trace.json"],
-    ["pageTrace", "page-trace.json"],
+  for (const [key, file, campaignKey] of [
+    ["pollTrace", "poll-trace.json", "campaignPollTrace"],
+    ["pageTrace", "page-trace.json", "campaignPageTrace"],
   ]) {
-    if (!Array.isArray(error[key])) continue;
-    await writeFile(resolve(evidence, file), JSON.stringify(error[key], null, 2));
+    const rows = error[campaignKey] ?? error[key];
+    if (!Array.isArray(rows)) continue;
+    await writeFile(resolve(evidence, file), JSON.stringify(rows, null, 2));
     files[key] = file;
   }
   return Object.keys(files).length ? files : undefined;
