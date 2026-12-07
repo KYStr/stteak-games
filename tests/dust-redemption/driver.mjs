@@ -15,6 +15,7 @@ import {
   coverRouteDecision,
   preferCoverRoute,
   arrivalInteractDecision,
+  arrivalInteractRetryDecision,
   interactApproachDecision,
   arrivalSupplyDue,
   cluePromptWaitDecision,
@@ -1291,6 +1292,7 @@ export function pageSteeringInstall({
   commandedAtSim,
   expectInteraction,
   arrivalInteractSource,
+  arrivalInteractRetrySource,
   promptApproachSource,
   guardZone,
 }) {
@@ -1326,6 +1328,7 @@ export function pageSteeringInstall({
   const supplyDue = pageSupplySource && eval(`(${pageSupplySource})`);
 
   const decideArrival = arrivalInteractSource && eval(`(${arrivalInteractSource})`);
+  const decideArrivalRetry = arrivalInteractRetrySource && eval(`(${arrivalInteractRetrySource})`);
   const promptInRange = promptApproachSource && eval(`(${promptApproachSource})`);
 
   function pressKey(code, key) {
@@ -1341,21 +1344,61 @@ export function pageSteeringInstall({
     }
     const expected = state.expectInteraction;
     if (expected && decideArrival) {
-      const { mode, player, challenge } = diagnostics;
+      const { mode, player, challenge, enemies } = diagnostics;
       const simTime = challenge.activeSeconds;
-      const prompt = document.querySelector("#context")?.textContent ?? "";
+      const context = document.querySelector("#context");
+      const prompt = context?.textContent ?? "";
       const gap = expected.anchor && Math.hypot(expected.anchor.x - player.x, expected.anchor.z - player.z);
+      const elapsed = simTime - state.arrivalLatch.simTime;
+      const matched = decideArrival(expected, prompt, 0) === "fire";
       const decision = gap > expected.interactionRadius ? "fallback" : decideArrival(
-        expected, prompt, simTime - state.arrivalLatch.simTime, player.hp > 0 ? mode : "dead",
+        expected, prompt, elapsed, mode,
       );
-      if (decision === "wait") return;
-      if (decision === "fire") pressKey("KeyE", "e");
-      const actualMode = decision === "fire" ? dustDiagnostics().mode : mode;
-      state.trace.push({
-        event: "arrivalInteract", simTime, hp: player.hp, prompt,
-        id: expected.id, expectedModes: expected.modes, decision, actualMode,
+      const evidence = {
+        simTime, hp: player.hp, prompt, id: expected.id, expectedModes: expected.modes,
         gap, radius: expected.radius, interactionRadius: expected.interactionRadius,
-      });
+      };
+      if (expected.modes.includes(mode) && state.interactStarted) {
+        state.trace.push({ event: "arrivalInteract", ...evidence, decision: "success", actualMode: mode });
+      } else if (!state.interactStarted && decision === "wait") {
+        return;
+      } else if (!state.interactStarted && decision === "fire") {
+        state.interactStarted = true;
+        pressKey("KeyE", "e");
+        const actualMode = dustDiagnostics().mode;
+        state.trace.push({ event: "arrivalInteract", ...evidence, decision, actualMode });
+        if (!expected.modes.includes(actualMode)) return;
+      } else if (mode === "playing" && (matched || state.interactStarted) && decideArrivalRetry) {
+        state.interactStarted = true;
+        const attempt = ++state.interactRetries;
+        const telegraph = aimClear ? !aimClear(enemies) : false;
+        const method = decideArrivalRetry({
+          attempt, elapsed, mode, matched, gap, radius: expected.radius,
+          hp: player.hp, exposed: isExposed?.(enemies), telegraph,
+        });
+        const row = { ...evidence, method, attempt, modeBefore: mode, telegraph };
+        if (method === "fail" || method === "cover") {
+          state.trace.push({ event: "arrivalInteractExhausted", ...row, modeAfter: mode });
+          state.stop("interact-fallback");
+          return;
+        }
+        if (method === "reposition") {
+          state.interactReposition = row;
+          state.arrivalLatch = null;
+          return;
+        }
+        if (method === "dom" && typeof context?.click === "function") context.click();
+        else pressKey("KeyE", "e");
+        const modeAfter = dustDiagnostics().mode;
+        state.trace.push({ event: "arrivalInteractRetry", ...row, modeAfter });
+        if (!expected.modes.includes(modeAfter)) return;
+      } else {
+        state.trace.push({ event: "arrivalInteract", ...evidence, decision, actualMode: mode });
+        if (state.interactStarted) {
+          state.stop(mode === "playing" ? "interact-fallback" : "mode");
+          return;
+        }
+      }
     }
     state.arrived = true;
     state.stop("arrived");
@@ -1417,6 +1460,9 @@ export function pageSteeringInstall({
         stopReason: null,
         arrived: false,
         arrivalLatch: null,
+        interactStarted: false,
+        interactRetries: 0,
+        interactReposition: null,
         expectInteraction: command.expectInteraction,
         guardZone: Boolean(command.guardZone || (sameWalk && state.guardZone)),
         telegraphCoverDue: Boolean(sameWalk && state.telegraphCoverDue),
@@ -1629,7 +1675,21 @@ export function pageSteeringInstall({
         return;
       }
       const expected = state.expectInteraction;
-      if (mode === "playing" && player.hp > 0 && expected?.anchor && promptInRange && decideArrival) {
+      const reposition = state.interactReposition;
+      const repositionTarget = reposition && (expected.anchor ?? state.target);
+      if (reposition) {
+        const gap = Math.hypot(repositionTarget.x - player.x, repositionTarget.z - player.z);
+        if (gap <= state.arrivalTol || simTime - reposition.simTime >= 1 ||
+            mode !== "playing" || player.hp <= 0) {
+          state.trace.push({ event: "arrivalInteractRetry", ...reposition, modeAfter: mode });
+          state.interactReposition = null;
+          state.arrivalLatch = { simTime, hp: player.hp, gap };
+          dispatch("pointermove");
+          finishArrival(diagnostics);
+          return;
+        }
+      }
+      if (!reposition && mode === "playing" && player.hp > 0 && expected?.anchor && promptInRange && decideArrival) {
         const gap = Math.hypot(expected.anchor.x - player.x, expected.anchor.z - player.z);
         const exposed = enemies?.some((enemy) => enemy.shotLineClear === true && (enemy.hp ?? 1) > 0);
         if (promptInRange({ ...expected, gap, hp: player.hp, exposed }) &&
@@ -1730,7 +1790,7 @@ export function pageSteeringInstall({
         if (mode === "dead" || player.hp <= 0) {
           stopReason = "death";
         } else if (!state.paused && !state.coverPause && !recovering &&
-            gap <= state.arrivalTol && player.hp > 0) {
+            !reposition && gap <= state.arrivalTol && player.hp > 0) {
           state.stuckAnchor = state.slide = null;
           state.arrivalLatch = { simTime, hp: player.hp, gap };
           state.trace.push({
@@ -1747,7 +1807,7 @@ export function pageSteeringInstall({
           dispatch("pointermove");
         } else {
           const decision = decide(
-            state.path,
+            reposition ? [player, repositionTarget] : state.path,
             player,
             Math.max(0.12, state.ema ?? 0.48),
             state.pushing || field?.traversal?.type === "push",
@@ -1766,7 +1826,7 @@ export function pageSteeringInstall({
                 paceScale, followerDistance,
               });
             }
-            if (decideStuck && !state.slide && pressure > 0.5 &&
+            if (!reposition && decideStuck && !state.slide && pressure > 0.5 &&
                 !state.stuckPoint && !state.damageCoverDue && !state.recoveryVerification)
               trackStuck(player, simTime, gap, pressure, nearest.segment);
             if (state.slide?.direction) {
@@ -1896,11 +1956,14 @@ export function pageSteeringStatus() {
     damageReplans, referenceHp, watchdogDue, lastSim, lastTickWallMs, telegraphCoverDue,
     stuckPoint, stuckExhausted, stuckRecoveries, slide, damageCoverDue,
     recoveryDue, recoveryStage, recoveryDisplacement, recoveryVerification,
+    interactReposition, trace,
   } = window.__dustSteer ?? { stopReason: "missing" };
   return {
     ticks, pressuredTicks, pointerId, stopReason, arrived,
     arrivalLatch: arrived ? arrivalLatch : null,
-    arrivalPending: Boolean(arrivalLatch && !arrived), lastGap,
+    arrivalPending: !stopReason && Boolean((arrivalLatch && !arrived) || interactReposition),
+    arrivalInteractExhausted: stopReason ? trace?.findLast((row) => row.event === "arrivalInteractExhausted") : undefined,
+    lastGap,
     coverPaused: Boolean(coverPause),
     damageReplans: damageReplans ?? 0,
     damageReferenceHp: referenceHp ?? null,
@@ -2919,6 +2982,7 @@ async function walkRoute(
           pressureWatchdogSource: pressureWatchdogDue.toString(),
           pageSupplySource: pageSupplyDue.toString(),
           arrivalInteractSource: arrivalInteractDecision.toString(),
+          arrivalInteractRetrySource: arrivalInteractRetryDecision.toString(),
           promptApproachSource: promptApproachInRange.toString(),
           expectInteraction: pageInteraction(),
           guardZone: coverRoute.routed,
@@ -3043,11 +3107,23 @@ async function walkRoute(
       }
       commandPath();
 
+      const assertArrivalInteraction = (status) => {
+        const exhausted = status?.arrivalInteractExhausted ??
+          status?.trace?.findLast((row) => row.event === "arrivalInteractExhausted");
+        if (status?.stopReason !== "interact-fallback" && !exhausted) return;
+        const error = Error("Page steering exhausted arrival interaction retries");
+        if (exhausted) {
+          error.arrivalInteract = exhausted;
+          error.message += `; arrivalInteract: ${JSON.stringify(exhausted)}`;
+        }
+        throw error;
+      };
       const checkArrivalLatch = async (status) => {
         status ??= await boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs);
+        assertArrivalInteraction(status);
         if (!arrivalLatchAccepted(status?.arrivalLatch)) return false;
         if (expectInteraction) planningDecision(await readPlanningState());
-        await stopPage("terminal");
+        assertArrivalInteraction(await stopPage("terminal"));
         return true;
       };
 
@@ -3087,32 +3163,38 @@ async function walkRoute(
         } else if (ack?.active && capturePending) {
           await startCapture("monitor", commandGeneration, cycle);
         }
-        const ackResult = await handleAck();
-        if (ackResult) return { result: ackResult };
         const generation = commandGeneration;
         const attemptsBeforePoll = captureAttempts;
-        let latestStatus;
+        let latestStatus = await boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs);
+        if (latestStatus && await checkArrivalLatch(latestStatus)) return { result: "arrived" };
+        const ackResult = await handleAck();
+        if (ackResult) return { result: ackResult };
+        checkAckLatency(generation, latestStatus?.simTime);
+        if (latestStatus?.arrivalPending)
+          return processMonitor(undefined, latestStatus, generation, attemptsBeforePoll);
+        const movement = poll(monitorTimeoutMs, () => generation === commandGeneration).then((reading) => {
+          checkAckLatency(generation, reading?.state.challenge?.activeSeconds);
+          return reading;
+        });
+        const statusRead = boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs).then((status) => {
+          latestStatus = status ?? latestStatus;
+          checkAckLatency(generation, status?.simTime);
+          return latestStatus;
+        });
+        const arrival = statusRead.then(async (status) =>
+          status && await checkArrivalLatch(status) ? { result: "arrived" } : null);
         const monitored = await Promise.race([
-          Promise.all([
-            poll(monitorTimeoutMs, () => generation === commandGeneration).then((reading) => {
-              checkAckLatency(generation, reading?.state.challenge?.activeSeconds);
-              return reading;
-            }),
-            boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs).then((status) => {
-              latestStatus = status;
-              checkAckLatency(generation, status?.simTime);
-              return status;
-            }),
-          ]),
+          Promise.all([movement, arrival]).then(([reading, result]) => result ?? [reading, latestStatus]),
+          arrival.then((result) => result ?? new Promise(() => {})),
           captureFailed,
           ...(ackOverdueSignal ? [ackOverdueSignal] : []),
         ]);
         if (!monitored || captureFailure) return { result: await handleAck() };
         if (monitored.ackOverdue) {
-          // Honor a watchdog already reported while its paired poll was pending.
           const watchdog = await handleMonitorWatchdog(latestStatus);
           return watchdog ?? monitored;
         }
+        if (monitored.result) return monitored;
         return processMonitor(...monitored, generation, attemptsBeforePoll);
       };
       const recordPressure = (status) => {
@@ -3136,8 +3218,8 @@ async function walkRoute(
       };
       const processMonitor = async (reading, status, generation, attemptsBeforePoll) => {
         if (reading) d = reading.state;
-        if (ack && !ack.active) return { result: await handleAck() };
         if (status && await checkArrivalLatch(status)) return { result: "arrived" };
+        if (ack && !ack.active) return { result: await handleAck() };
         const lateAckResult = await handleAck();
         if (lateAckResult) return { result: lateAckResult };
         if (status?.arrivalPending) {
@@ -3243,6 +3325,7 @@ async function walkRoute(
           (status.stopReason && status.stopReason !== "missing");
         if (terminal) {
           const stopped = await stopPage("terminal");
+          assertArrivalInteraction(stopped);
           if (expectInteraction) {
             d = await readPlanningState();
             if (planningDecision(d) !== "plan") return { result: "complete" };

@@ -676,8 +676,17 @@ export function postFieldCoverDecision({ hp, exposed, telegraph, coverPoint, atC
 }
 
 export function arrivalInteractDecision(expected, prompt, elapsed, mode = "playing") {
-  if (!expected || elapsed >= 0.5 || mode !== "playing") return "fallback";
-  return expected.promptTitles.includes(prompt.trim().replace(/^E\s+/, "")) ? "fire" : "wait";
+  if (!expected || mode !== "playing") return "fallback";
+  if (expected.promptTitles.includes(prompt.trim().replace(/^E\s+/, ""))) return "fire";
+  return elapsed < 0.5 ? "wait" : "fallback";
+}
+
+export function arrivalInteractRetryDecision({
+  attempt, maxAttempts = 3, mode, matched, hp, exposed, telegraph,
+}) {
+  if (mode === "dead" || hp <= 0 || !matched) return "fail";
+  if (attempt > maxAttempts) return exposed || telegraph || hp < 50 ? "cover" : "fail";
+  return ["press", "dom", "reposition"][attempt - 1] ?? "fail";
 }
 
 export function cluePromptWaitDecision({ simTime, hp, mode, matched }, start, expected) {

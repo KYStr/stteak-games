@@ -97,6 +97,7 @@ import {
   exposedInteractSupplyDue,
   postFieldCoverDecision,
   arrivalInteractDecision,
+  arrivalInteractRetryDecision,
   cluePromptWaitDecision,
   overlayWaitDecision,
   overlayClickDecision,
@@ -1636,9 +1637,10 @@ for (const arrival of ["none", "trace", "latch", "snapshot-latch"]) {
           if (read === pageSteeringStatus)
             return {
               pointerId: events.includes("down") ? 1 : null,
-              arrived: arrival === "snapshot-latch" ? replanSnapshot : arrivedAlive,
-              stopReason: arrival !== "snapshot-latch" || replanSnapshot ? "death" : null,
-              arrivalLatch: arrival === "latch" || replanSnapshot
+              arrived: arrival === "snapshot-latch" ? replanSnapshot : arrivedAlive && events.includes("down"),
+              stopReason: (arrival !== "snapshot-latch" && events.includes("down")) || replanSnapshot
+                ? "death" : null,
+              arrivalLatch: (arrival === "latch" && events.includes("down")) || replanSnapshot
                 ? { simTime: 1.5, hp: 1, gap: 0.05 }
                 : null,
             };
@@ -1678,6 +1680,45 @@ for (const arrival of ["none", "trace", "latch", "snapshot-latch"]) {
     },
   );
 }
+
+test("the monitor fails from arrival interaction evidence before polling movement", async () => {
+  const target = { x: 10, z: 0 };
+  const exhausted = {
+    event: "arrivalInteractExhausted", id: "mail-seal", attempt: 4,
+    method: "cover", modeBefore: "playing", modeAfter: "playing", hp: 40, simTime: 2,
+  };
+  const state = {
+    mode: "playing", player: { x: 0, z: 0, hp: 100 }, camera: 0,
+    challenge: { activeSeconds: 0 }, stats: { itemsUsed: 0 }, colliders: [],
+  };
+  let installed = false;
+  let movementPolls = 0;
+  const page = {
+    locator: () => ({ evaluate: async () => true }),
+    evaluate: async (read) => {
+      if (read === pageSteeringInstall) {
+        installed = true;
+        return { active: true, captured: true };
+      }
+      if (read === pageSteeringStop) return { trace: [exhausted] };
+      if (read === pageSteeringStatus) return installed
+        ? { stopReason: "interact-fallback", arrivalInteractExhausted: exhausted }
+        : { stopReason: "missing" };
+      if (read === movementFieldsOf) {
+        if (installed) movementPolls++;
+        return read(state);
+      }
+      return structuredClone(state);
+    },
+  };
+  await assert.rejects(walk(page, target, { expectInteraction: negotiation }), (error) => {
+    assert.match(error.message, /exhausted arrival interaction retries/);
+    assert.deepEqual(error.arrivalInteract, exhausted);
+    assert.deepEqual(error.pageTrace, [exhausted]);
+    return true;
+  });
+  assert.equal(movementPolls, 0);
+});
 
 test("serialized page controller steers the trusted pointer and guards escort recovery arrival", () => {
   const events = [];
@@ -1755,6 +1796,7 @@ test("serialized page controller steers the trusted pointer and guards escort re
     pressureWatchdogSource: pressureWatchdogDue.toString(),
     pageSupplySource: pageSupplyDue.toString(),
     arrivalInteractSource: arrivalInteractDecision.toString(),
+    arrivalInteractRetrySource: arrivalInteractRetryDecision.toString(),
     tickMs: 50,
   };
   const installed = evaluate(pageSteeringInstall, config);
@@ -1954,9 +1996,14 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(evaluate(pageSteeringStatus).arrivalPending, true);
   assert.equal(keys.length, 2);
   contextPrompt.textContent = "E　捐贈貨單";
-  state.challenge.activeSeconds += 0.1;
+  state.challenge.activeSeconds += 0.5001;
+  globals.window.dispatchEvent = (event) => {
+    keys.push(event);
+    if (event.code === "KeyE" && event.type === "keyup") state.mode = "clue";
+  };
   tick();
   tick();
+  assert.equal(state.mode, "clue");
   assert.equal(evaluate(pageSteeringStatus).arrived, true);
   assert.deepEqual(keys.slice(2).map(({ type, code }) => [type, code]), [
     ["keydown", "KeyE"], ["keyup", "KeyE"],
@@ -1964,6 +2011,8 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(evaluate(pageSteeringStop, "terminal").trace
     .find((row) => row.event === "arrivalInteract").decision, "fire");
 
+  state.mode = "playing";
+  globals.window.dispatchEvent = (event) => keys.push(event);
   contextPrompt.textContent = "E　空糧袋";
   evaluate(pageSteeringInstall, arrivalWalk);
   state.challenge.activeSeconds += 0.6;
@@ -1990,9 +2039,49 @@ test("serialized page controller steers the trusted pointer and guards escort re
   assert.equal(evaluate(pageSteeringStop, "released").trace
     .filter((row) => row.event === "controllerHeartbeatRestart").length, 1);
 
+  state.player.x = end.x;
+  contextPrompt.textContent = "E　捐贈貨單";
+  let contextClicks = 0;
+  contextPrompt.click = () => { contextClicks++; };
+  const keysBeforeRetries = keys.length;
+  evaluate(pageSteeringInstall, {
+    ...arrivalWalk,
+    expectInteraction: {
+      ...arrivalWalk.expectInteraction, anchor: { x: end.x + 0.25, z: 0 },
+      radius: 0.06, interactionRadius: 1.6,
+    },
+  });
+  tick();
+  tick();
+  tick();
+  assert.equal(contextClicks, 1);
+  assert.deepEqual(keys.slice(keysBeforeRetries).map((event) => event.code),
+    ["KeyE", "KeyE", "KeyE", "KeyE"]);
+  assert.equal(evaluate(pageSteeringStatus).arrivalPending, true);
+  assert.equal(evaluate(pageSteeringStatus).stopReason, null);
+  tick();
+  assert.equal(events.at(-1).type, "pointermove");
+  assert.notEqual(events.at(-1).clientX, 60);
+  state.challenge.activeSeconds += 1.01;
+  tick();
+  const exhaustedStatus = evaluate(pageSteeringStatus);
+  assert.equal(exhaustedStatus.stopReason, "interact-fallback");
+  assert.equal(exhaustedStatus.arrived, false);
+  assert.equal(exhaustedStatus.arrivalLatch, null);
+  assert.equal(exhaustedStatus.arrivalInteractExhausted.attempt, 4);
+  const exhausted = evaluate(pageSteeringStop, "terminal");
+  const retries = exhausted.trace.filter((row) => row.event === "arrivalInteractRetry");
+  assert.deepEqual(Array.from(retries, ({ method, attempt, modeBefore, modeAfter }) =>
+    [method, attempt, modeBefore, modeAfter]), [
+    ["press", 1, "playing", "playing"],
+    ["dom", 2, "playing", "playing"],
+    ["reposition", 3, "playing", "playing"],
+  ]);
+
   globals.window = { dispatchEvent: (event) => keys.push(event) };
   listeners.clear();
   state.challenge.activeSeconds = 20;
+  state.player.x = 0;
   const recoveryWalk = {
     ...config, walkId: 27,
     stuckSource: stuckDecision.toString(),
@@ -2256,7 +2345,7 @@ test("a pending telegraph replan yields to parley reached after the monitor samp
   };
   const latch = { simTime: 55.431, hp: 73, gap: 0.052 };
   const replans = [];
-  let installed = false;
+  let installed = false, monitorSampled = false;
   const page = {
     locator: () => ({ evaluate: async () => true }),
     evaluate: async (read, payload) => {
@@ -2269,9 +2358,13 @@ test("a pending telegraph replan yields to parley reached after the monitor samp
         throw Error("A stale replan reached the page");
       }
       if (read === pageSteeringStop) return { trace: [] };
-      if (read === movementFieldsOf) return read(state);
+      if (read === movementFieldsOf) {
+        monitorSampled ||= installed;
+        return read(state);
+      }
       if (read === pageSteeringStatus) {
         if (!installed) return { stopReason: "missing" };
+        if (!monitorSampled) return { ticks: 3, pointerId: 1, pressuredTicks: 1 };
         // The monitor already sampled movement, but the next planning read
         // will see the latch and mode produced by the page controller.
         state.mode = "parley";
@@ -3607,7 +3700,24 @@ test("medkits are saved at 46 HP except before a guard-zone walk", () => {
 test("arrival fires the matching prompt and falls back after a bounded mismatch", () => {
   const expected = { id: "mail-manifest", modes: ["clue"], promptTitles: ["捐贈貨單"] };
   assert.equal(arrivalInteractDecision(expected, "E　捐贈貨單", 0), "fire");
+  assert.equal(arrivalInteractDecision(expected, "E　捐贈貨單", 0.5001), "fire");
+  assert.equal(arrivalInteractDecision(expected, "E　捐贈貨單", 0.5001, "field"), "fallback");
   assert.equal(arrivalInteractDecision(expected, "E　空糧袋", 0), "wait");
   assert.equal(arrivalInteractDecision(expected, "E　空糧袋", 0.5), "fallback");
   assert.equal(arrivalInteractDecision(undefined, "E　捐贈貨單", 0), "fallback");
+});
+
+test("arrival interaction retries are bounded and account for danger", () => {
+  const live = { attempt: 1, mode: "playing", matched: true, hp: 100 };
+  assert.equal(arrivalInteractRetryDecision(live), "press");
+  assert.equal(arrivalInteractRetryDecision({ ...live, attempt: 2 }), "dom");
+  assert.equal(arrivalInteractRetryDecision({ ...live, attempt: 3 }), "reposition");
+  assert.equal(arrivalInteractRetryDecision({ ...live, attempt: 4, hp: 50 }), "fail");
+  assert.equal(arrivalInteractRetryDecision({ ...live, attempt: 4, hp: 49 }), "cover");
+  assert.equal(arrivalInteractRetryDecision({ ...live, attempt: 4, exposed: true }), "cover");
+  assert.equal(arrivalInteractRetryDecision({ ...live, attempt: 4, telegraph: true }), "cover");
+  assert.equal(arrivalInteractRetryDecision({ ...live, attempt: 2, maxAttempts: 1 }), "fail");
+  assert.equal(arrivalInteractRetryDecision({ ...live, mode: "dead" }), "fail");
+  assert.equal(arrivalInteractRetryDecision({ ...live, hp: 0 }), "fail");
+  assert.equal(arrivalInteractRetryDecision({ ...live, matched: false }), "fail");
 });

@@ -28,7 +28,7 @@ export async function completeMail(
     stopAfterProbe = false,
   } = {},
 ) {
-  const sealPrompt = ["核對三缺口鉛封"];
+  const sealPrompt = ["核對三缺口鉛封", "核驗藥品與收貨授權"];
   const switchPrompt = ["扳動道岔，決定出貨線"];
   const communicationPrompts = ["通訊接點：傳達／斷線", "通訊已斷：可恢復接點"];
   const walkAndInteract = async (target, id, modes, promptTitles, options = {}) => {
