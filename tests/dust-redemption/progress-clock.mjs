@@ -696,9 +696,12 @@ export function cluePromptWaitDecision({ simTime, hp, mode, matched }, start, ex
   return matched && mode === "playing" ? "matched" : false;
 }
 
-export function pageSupplyDue({ mode, player, stats, profile }) {
+export function pageSupplyDue({ mode, player, stats, profile, enemies }) {
   const item = profile?.equipment?.item;
-  return mode === "playing" && player?.hp < 35 && stats?.itemsUsed === 0 &&
+  const threatened = enemies?.some((enemy) =>
+    enemy.hp > 0 && (enemy.shotLineClear === true || enemy.windup > 0));
+  const threshold = threatened ? (item === "medkit" ? 50 : 45) : 35;
+  return mode === "playing" && player?.hp < threshold && stats?.itemsUsed === 0 &&
     profile?.inventory?.medkit > 0 && (item == null || item === "medkit");
 }
 

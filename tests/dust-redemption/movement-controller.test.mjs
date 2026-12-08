@@ -846,6 +846,24 @@ test("page supply requires low HP, an unused item, and an available compatible m
   ]) assert.equal(pageSupplyDue({ ...ready, ...overrides }), false);
 });
 
+test("page supply raises the medkit threshold under live exposure or windup", () => {
+  const exposed = { hp: 100, shotLineClear: true };
+  const windingUp = { hp: 100, shotLineClear: false, windup: 0.5 };
+  const due = runInNewContext(`(${pageSupplyDue.toString()})`);
+  for (const [hp, enemies, expected] of [
+    [37, [exposed], true],
+    [37, [windingUp], true],
+    [37, [], false],
+    [50, [exposed], false],
+    [49, [exposed], true],
+  ]) {
+    assert.equal(due({
+      mode: "playing", player: { hp }, stats: { itemsUsed: 0 }, enemies,
+      profile: { inventory: { medkit: 1 }, equipment: { item: "medkit" } },
+    }), expected);
+  }
+});
+
 const readyCaptureSurface = (pointerId = null, overrides = {}) => ({
   mode: "playing", canvasVisible: true, padVisible: true, padHit: true,
   element: "#move-pad", point: { x: 50, y: 50 }, pointerId, ...overrides,
@@ -3285,6 +3303,28 @@ test("walk-start supply uses an equipped medkit before a guard-zone walk at 37 H
   assert.equal(row.suppliesAfter.itemsUsed, 1);
 });
 
+test("Broken Water walk 33 uses a medkit at 37 HP under threat without a cover route", async () => {
+  const known = {
+    mode: "playing",
+    player: { x: -13.665, z: -7.643, hp: 37 },
+    challenge: { activeSeconds: 139.69 },
+    enemies: [{ hp: 100, shotLineClear: true, windup: 0.5 }],
+    stats: { itemsUsed: 0 },
+    profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
+  };
+  const { page, keys } = fakeInteractionPage({
+    pose: known.player, hp: known.player.hp, profile: known.profile,
+  });
+  assert.equal(await useSupplyIfNeeded(page, false, known), true);
+  assert.deepEqual(keys, ["KeyF"]);
+  const row = interactionTrace(page).find((entry) => entry.event === "supplyDecision");
+  assert.equal(row.guardZone, false);
+  assert.equal(row.exposed, true);
+  assert.equal(row.telegraph, true);
+  assert.equal(row.due, true);
+  assert.equal(row.pressOutcome, "applied");
+});
+
 test("walk-start supply waits for playing before pressing F at critical HP", async () => {
   const { page, keys } = fakeInteractionPage({
     hp: 10, mode: "clue",
@@ -3450,6 +3490,23 @@ test("supply thresholds use equipment and the once-per-run item flag", () => {
       player: { hp },
       stats: { itemsUsed },
       profile: { equipment: { item }, supplies: { medicine: 0 } },
+    }), expected);
+  }
+});
+
+test("driver supply thresholds account for live exposure and windup", () => {
+  const exposed = { hp: 100, shotLineClear: true };
+  const windingUp = { hp: 100, shotLineClear: false, windup: 0.5 };
+  for (const [item, hp, enemies, expected] of [
+    ["medkit", 37, [exposed], true],
+    ["medkit", 37, [windingUp], true],
+    ["medkit", 37, [], false],
+    ["medkit", 50, [exposed], false],
+    ["smoke", 44, [exposed], true],
+    ["smoke", 46, [exposed], false],
+  ]) {
+    assert.equal(needsSupply({
+      player: { hp }, stats: { itemsUsed: 0 }, profile: { equipment: { item } }, enemies,
     }), expected);
   }
 });

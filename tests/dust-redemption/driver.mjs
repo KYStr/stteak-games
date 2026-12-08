@@ -263,7 +263,8 @@ export function completedEscortWaypoint(d, target) {
 }
 export function needsSupply(d, guardZone = false) {
   return d.stats?.itemsUsed === 0 &&
-    supplyThresholdMet(d.player.hp, d.profile?.equipment?.item === "medkit", guardZone);
+    supplyThresholdMet(d.player.hp, d.profile?.equipment?.item === "medkit",
+      guardZone || supplyThreatened(d.enemies));
 }
 
 function supplyAvailable(d) {
@@ -276,6 +277,11 @@ export function interactionThreatEvidence(enemies = []) {
     exposed: enemies.some((enemy) => enemy.hp > 0 && enemy.shotLineClear === true),
     telegraph: enemies.some((enemy) => enemy.hp > 0 && enemy.windup > 0),
   };
+}
+
+function supplyThreatened(enemies) {
+  const { exposed, telegraph } = interactionThreatEvidence(enemies);
+  return exposed || telegraph;
 }
 
 function supplyTraceFields(d) {
@@ -385,7 +391,7 @@ export async function useSupplyIfNeeded(p, guardZone = false, known, movingFirst
   const d = known ?? (await snapshot(p));
   const hp = d.player?.hp;
   const { medkit, item } = supplyTraceFields(d);
-  const due = supplyThresholdMet(hp, item === "medkit", guardZone);
+  const due = supplyThresholdMet(hp, item === "medkit", guardZone || supplyThreatened(d.enemies));
   const available = supplyAvailable(d);
   const traces = campaignTraces(p);
   const press = due && available && !movingFirst ? await pressSupply(p) : undefined;
