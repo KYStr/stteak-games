@@ -6,6 +6,7 @@ import {
   inspectRecovery,
   inspectRepositionDecision,
   needsInspectReposition,
+  SAFE_INSPECT_GAP,
 } from "./inspect-recovery.mjs";
 import assert from "node:assert/strict";
 import {
@@ -289,7 +290,12 @@ const FIELD_TASK_PROMPTS = new Map([
   ["water-reserve", ["決定維修槽的最後一桶"]],
 ]);
 
-export async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
+export async function open(
+  p,
+  id,
+  position = id === "signal-patch" ? { x: 11, z: 5 + SAFE_INSPECT_GAP } : undefined,
+  approachRadius = position ? 0.4 : 1.8,
+) {
   console.log("Work", id);
   const { field } = await snapshot(p);
   const task = field.tasks.find((t) => t.id === id);
@@ -317,7 +323,12 @@ export async function open(p, id, position, approachRadius = position ? 0.4 : 1.
     ...interactionThreatEvidence(d.enemies),
   });
   await useSupplyIfNeeded(p, guardDue, d);
-  await interact(p, "field", { target: task.position, radius: approachRadius, interactionId: id });
+  // Both patch viewpoints are within the signal field's 2.3 m gate.
+  // The waypoint arrival radius only controls walking to the viewpoint.
+  const pressRange = id === "signal-patch"
+    ? { radius: 2, interactionRadius: 2 }
+    : { radius: approachRadius };
+  await interact(p, "field", { target: task.position, interactionId: id, ...pressRange });
   assert.equal((await snapshot(p)).field.active, id);
   await captureWork(p, id);
 }
@@ -504,9 +515,10 @@ export async function completeSignal(p, channel = "ceasefire-line") {
   await choose(p, "earth-then-power");
   await done(p, "signal-earth");
   await close(p);
-  await open(p, "signal-patch", { x: 11, z: 6.6 });
+  await open(p, "signal-patch");
   await inspect(p, "inspect-full-roster");
   await close(p);
+  // Use the plaque side for the receiver-code visibility check.
   await open(p, "signal-patch", { x: 12.7, z: 5.8 });
   await inspect(p, "inspect-receiver-code");
   await choose(p, "verify-complete-roster");

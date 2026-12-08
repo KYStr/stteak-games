@@ -2555,6 +2555,111 @@ test("the monitor fails from arrival interaction evidence before polling movemen
   assert.equal(movementPolls, 0);
 });
 
+test("B5dv signal-patch presses in place at the recorded and planned approaches", async (t) => {
+  const id = "signal-patch";
+  const anchor = { x: 11, z: 5 };
+  const prompt = "E　核對這只信袋的完整名單";
+  const rosterApproach = { x: 11, z: 5 + SAFE_INSPECT_GAP };
+  const codeApproach = { x: 12.7, z: 5.8 };
+  for (const { name, position, target, arrival } of [
+    {
+      name: "recorded walk 60 arrival",
+      position: { x: 11, z: 6.6 },
+      target: { x: 11, z: 6.6 },
+      arrival: { x: 10.960, z: 6.612 },
+    },
+    {
+      name: "roster approach with the recorded arrival offset",
+      target: rosterApproach,
+      arrival: { x: 10.960, z: 6.312 },
+    },
+    {
+      name: "receiver-code approach on the plaque side",
+      position: codeApproach,
+      target: codeApproach,
+      arrival: { x: 12.74, z: 5.812 },
+    },
+  ]) {
+    await t.test(name, async () => {
+      const state = {
+        mode: "playing", mission: "last-signal", camera: 0,
+        player: { x: 10, z: 8, hp: 29 },
+        challenge: { activeSeconds: 51 },
+        field: { tasks: [{ id, position: anchor }] },
+        profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
+        stats: { itemsUsed: 1 }, fieldEffects: { healCharges: 0 },
+        enemies: [], colliders: [], render: { bufferWidth: 1920 },
+      };
+      const keys = [];
+      let commands = 0;
+      let viewport = { width: 1280, height: 720 };
+      const globals = {
+        dustDiagnostics: () => state,
+        document: { querySelector: () => ({ textContent: commands ? prompt : "" }) },
+      };
+      const page = {
+        locator: () => ({
+          evaluate: async () => true,
+          boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+        }),
+        viewportSize: () => viewport,
+        async setViewportSize(size) { viewport = size; },
+        async waitForTimeout() {},
+        async screenshot() {},
+        keyboard: {
+          async press(key) {
+            keys.push(key);
+            assert.equal(key, "KeyE");
+            assert.deepEqual(state.player, { ...arrival, hp: 29 });
+            state.mode = "field";
+            state.field.active = id;
+          },
+        },
+        async waitForFunction(read) {
+          assert.equal(read, interactionWaitFrame);
+          return { jsonValue: async () => "field", dispose: async () => {} };
+        },
+        async evaluate(read, arg) {
+          if (read.name === "walkPlanningFrame") {
+            assert.equal(arg, 1, "corrective walk started");
+          }
+          if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(1);
+          if (read === pageSteeringInstall) {
+            assert.equal(++commands, 1, "corrective walk dispatched");
+            assert.deepEqual(arg.route.at(-1), target);
+            state.player = { ...arrival, hp: 29 };
+            state.challenge.activeSeconds = 51.55;
+            return { active: true, captured: true };
+          }
+          if (read === pageSteeringStatus) return { pointerId: 1, arrived: commands > 0 };
+          if (read === pageSteeringStop) {
+            const gap = Math.hypot(arrival.x - target.x, arrival.z - target.z);
+            return { arrivalLatch: { simTime: 51.55, hp: 29, gap } };
+          }
+          if (read === movementFieldsOf) return read(state);
+          return structuredClone(runInNewContext(`(${read})(arg)`, { ...globals, arg }));
+        },
+      };
+
+      await open(page, id, position);
+      assert.deepEqual(keys, ["KeyE"]);
+      const trace = {};
+      attachCampaignWalkTraces(page, trace);
+      const rows = trace.campaignPollTrace;
+      assert.deepEqual(rows.filter(({ event }) => event === "walkStart").map((row) => row.target), [target]);
+      assert.equal(rows.some(({ event }) => event === "unreachableAnchorFallback"), false);
+      assert.ok(rows.some(({ event, available }) => event === "supplyDecision" && available === false));
+      assert.deepEqual(
+        rows.filter(({ event }) => event === "interactionApproach")
+          .map(({ phase, decision, matched, pos, hp, supplies }) => [
+            phase, decision, matched, pos, hp, supplies.itemsUsed, supplies.healCharges,
+          ]),
+        ["arrival", "before-press"].map((phase) => [phase, "press", true, arrival, 29, 1, 0]),
+      );
+    });
+  }
+});
+
 for (const scenario of ["walk fires at arrival", "open passes the prompt", "open recovers from exhaustion"]) {
   test(`B5dl water-bypass: ${scenario}`, async () => {
     const walkOnly = scenario === "walk fires at arrival";
