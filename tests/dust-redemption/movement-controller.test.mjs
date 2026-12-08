@@ -4,12 +4,15 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
+import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
+import { SAFE_INSPECT_GAP } from "./inspect-recovery.mjs";
 import { moveCircle } from "../../games/dust-redemption/physics.js";
 import { tetherPosition } from "../../games/dust-redemption/cargo-tether.js";
 import { open } from "./campaign.mjs";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
+  NoReachableRouteError,
   tetherCargoPosition,
   tetherDetourPoint,
   currentPage,
@@ -1405,7 +1408,7 @@ const b5doWalk32Start = { x: -13.614435706643052, z: -7.629132682202325 };
 const b5doWalk32Target = { x: -13, z: 5 };
 const b5doWalk32Sim = 33.49866666666627;
 
-function b5doWalk32Page({ incompletePlanningState, unreachable, verificationError } = {}) {
+function b5doWalk32Page({ incompletePlanningState, verificationError } = {}) {
   // The ford is blocked and the walk ends beside the bypass collider.
   const colliders = [
     [-24.05, -0.895, -14.85, 0.895],
@@ -1448,8 +1451,17 @@ function b5doWalk32Page({ incompletePlanningState, unreachable, verificationErro
     }
     resolve();
   }));
+  let captureVerificationStarted;
+  const verifyingCapture = new Promise((resolve) => { captureVerificationStarted = resolve; });
   const page = {
-    locator: () => ({ evaluate: async () => { await nextTurn(); return true; } }),
+    locator: () => ({ evaluate: async () => {
+      await nextTurn();
+      if (verificationError) {
+        await verifyingCapture;
+        throw Error("touch setup failed");
+      }
+      return true;
+    } }),
     mouse: {
       async move() {},
       async down() { events.push("mouse-down"); pointerId = 1; },
@@ -1485,12 +1497,6 @@ function b5doWalk32Page({ incompletePlanningState, unreachable, verificationErro
         const frame = structuredClone(runInNewContext(`(${read})`, globals)(arg));
         started = true;
         if (planning && incompletePlanningState) delete frame.profile.supplies.medicine;
-        if (planning && unreachable) {
-          frame.colliders = [{
-            min: { x: -22, y: 0, z: 1 },
-            max: { x: -6, y: 2, z: 10 },
-          }];
-        }
         return frame;
       }
       if (read === interactionStateFrame) {
@@ -1500,7 +1506,10 @@ function b5doWalk32Page({ incompletePlanningState, unreachable, verificationErro
       }
       if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(pointerId);
       if (read === pageSteeringStatus) {
-        if (pointerId && verificationError) throw verificationError;
+        if (pointerId && verificationError) {
+          captureVerificationStarted();
+          throw verificationError;
+        }
         return { mode: "playing", ticks: 5, pointerId, arrivalLatch };
       }
       if (read === pageSteeringInstall) {
@@ -1583,11 +1592,148 @@ test("B5do walk 32 rechecks supply state when the fresh planning read lacks a tr
   await releaseSteeringMouse(page);
 });
 
-test("failed walk planning settles in-flight prewarm and releases a mouse pressed before verification failed", async () => {
-  const { page, events } = b5doWalk32Page({ unreachable: true, verificationError: Error("verification failed") });
-  await assert.rejects(walk(page, b5doWalk32Target), /No reachable route/);
+test("failed walk setup settles in-flight prewarm and releases a mouse pressed before verification failed", async () => {
+  const { page, events } = b5doWalk32Page({ verificationError: Error("verification failed") });
+  await assert.rejects(walk(page, b5doWalk32Target), /touch setup failed/);
   assert.deepEqual(events.filter((event) => event.startsWith("mouse-")), ["mouse-down", "mouse-up"]);
   assert.equal(events.includes("pageSteeringInstall"), false);
+});
+
+
+const b5dqWalk7Start = { x: 7.639487543226747, z: 4.993525105021 };
+const b5dqMailSwitch = { x: 6, z: 5 };
+// All 36 collider bounds from the B5dq failure state.
+const b5dqColliders = [
+  ["cover-1", "crate-high", -3.5, 0, 7.35, -0.5, 1.8, 8.65],
+  ["cover-2", "crate-low", 6.5, 0, 9.35, 9.5, 1.05, 10.65],
+  ["cover-4", "crate-low", -0.5, 0, 0.30000000000000004, 2.5, 1.05, 1.7],
+  ["cover-5", "crate-high", 8.5, 0, -1.8, 11.5, 1.8, -0.19999999999999996],
+  ["cover-6", "crate-low", -9.5, 0, -8.75, -6.5, 1.05, -7.25],
+  ["cover-7", "crate-high", 1.5, 0, -8.7, 4.5, 1.8, -7.3],
+  ["cover-8", "crate-low", 7.5, 0, -13.75, 10.5, 1.05, -12.25],
+  ["building--21--17", "crate-low", -23.5, 0, -20.5, -18.5, 4, -13.5],
+  ["building--21--6", "crate-low", -23.5, 0, -9.5, -18.5, 4, -2.5],
+  ["building--21-5", "crate-low", -23.5, 0, 1.5, -18.5, 4, 8.5],
+  ["building--21-16", "crate-low", -23.5, 0, 12.5, -18.5, 4, 19.5],
+  ["building-21--17", "crate-low", 18.5, 0, -20.5, 23.5, 4, -13.5],
+  ["building-21--6", "crate-low", 18.5, 0, -9.5, 23.5, 4, -2.5],
+  ["building-21-5", "crate-low", 18.5, 0, 1.5, 23.5, 4, 8.5],
+  ["building-21-16", "crate-low", 18.5, 0, 12.5, 23.5, 4, 19.5],
+  ["field-mail-seal", "field-work", -13.6, 0, 10.4, -12.4, 1.5, 11.6],
+  ["field-mail-switch", "field-work", 5.3, 0, 4.3, 6.7, 1.5, 5.7],
+  ["clinic-handoff-gate-left-post", "mission-prop", -14.300000190734863, 7.152557657263969e-09, -1.215000033378601, -14.100000381469727, 1.6399999856948853, -0.7849999666213989],
+  ["clinic-handoff-gate-right-post", "mission-prop", -11.899999618530273, 7.152557657263969e-09, -1.215000033378601, -11.699999809265137, 1.6399999856948853, -0.7849999666213989],
+  ["clinic-handoff-gate", "mission-gate", -14.100000023841858, 0.07999998331069946, -1.2000000029802322, -11.899999952316284, 1.4200000762939453, -0.7150000035762787],
+  ["aid-handoff-gate-left-post", "mission-prop", -10.300000190734863, 7.152557657263969e-09, -1.215000033378601, -10.100000381469727, 1.6399999856948853, -0.7849999666213989],
+  ["aid-handoff-gate-right-post", "mission-prop", -7.900000095367432, 7.152557657263969e-09, -1.215000033378601, -7.699999809265137, 1.6399999856948853, -0.7849999666213989],
+  ["aid-handoff-gate", "mission-gate", -10.300000002980232, 0.07999998331069946, -3.200000047683716, -9.815000003576278, 1.4200000762939453, -0.9999999761581417],
+  ["porter-egress-gate-left-post", "mission-prop", -11.800000190734863, 7.152557657263969e-09, 11.78499984741211, -11.600000381469727, 1.6399999856948853, 12.21500015258789],
+  ["porter-egress-gate-right-post", "mission-prop", -8.399999618530273, 7.152557657263969e-09, 11.78499984741211, -8.199999809265137, 1.6399999856948853, 12.21500015258789],
+  ["porter-egress-gate", "mission-gate", -11.600000023841858, 0.07999998331069946, 11.799999997019768, -8.399999952316284, 1.4200000762939453, 12.284999996423721],
+  ["receiving-south-0", "mission-prop", -15.585000038146973, 0, -1.0800000429153442, -14.015000343322754, 1.5, -0.9200000166893005],
+  ["receiving-south-1", "mission-prop", -11.984999656677246, 0, -1.0800000429153442, -10.015000343322754, 1.5, -0.9200000166893005],
+  ["receiving-south-end", "mission-prop", -7.985000133514404, 0, -1.0800000429153442, -6.414999961853027, 1.5, -0.9200000166893005],
+  ["receiving-west", "mission-prop", -15.579999923706055, 0, -7.085000038146973, -15.420000076293945, 1.5, -0.9150000214576721],
+  ["receiving-north", "mission-prop", -15.585000038146973, 0, -7.079999923706055, -6.414999961853027, 1.5, -6.920000076293945],
+  ["receiving-east", "mission-prop", -6.579999923706055, 0, -7.085000038146973, -6.420000076293945, 1.5, -0.9150000214576721],
+  ["porter-west", "mission-prop", -23.084999084472656, 0, 11.920000076293945, -11.515000343322754, 1.5, 12.079999923706055],
+  ["porter-east", "mission-prop", -8.484999656677246, 0, 11.920000076293945, -2.9149999618530273, 1.5, 12.079999923706055],
+  ["clinic-receiving-board", "mission-prop", -15.050000190734863, 0, 10.9399995803833, -13.949999809265137, 1.7599999904632568, 11.095499992370605],
+  ["mail-dispatch-line-stand", "mission-prop", 5.724999904632568, 2.3841858265427618e-08, 4.420000076293945, 6.275000095367432, 1.5499999523162842, 4.735000133514404],
+].map(([id, kind, minX, minY, minZ, maxX, maxY, maxZ]) => ({
+  id, kind, min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ },
+}));
+
+function b5dqWalk7State() {
+  return {
+    mode: "playing", mission: "dry-mail", camera: 0,
+    player: { ...b5dqWalk7Start, hp: 41, handsOccupied: false },
+    challenge: { activeSeconds: 79.7634666666717 },
+    stats: { itemsUsed: 1 }, fieldEffects: { healCharges: 0 },
+    profile: { equipment: { item: "medkit" }, inventory: { medkit: 0 }, supplies: { medicine: 0 } },
+    enemies: [], colliders: b5dqColliders,
+  };
+}
+
+test("B5dq walk 7 reaches a safe mail-switch stand-off with the live colliders", async () => {
+  const state = b5dqWalk7State();
+  const end = { x: 7.25, z: 5 };
+  const plan = (to, radius) => planTacticalPath({
+    from: b5dqWalk7Start, to, radius, colliders: b5dqColliders, bounds: 22.5,
+  });
+  const baseCandidates = [
+    b5dqMailSwitch,
+    ...Array.from({ length: 24 }, (_, i) => ({
+      x: b5dqMailSwitch.x + Math.cos(i * Math.PI / 12),
+      z: b5dqMailSwitch.z + Math.sin(i * Math.PI / 12),
+    })),
+  ];
+  for (const radius of [0.45, 0.4, 0.34]) {
+    for (const point of baseCandidates) assert.equal(plan(point, radius), null);
+  }
+  assert.deepEqual(plan(end, 0.45), [b5dqWalk7Start, end]);
+
+  let route, arrivalLatch, waypoint = 0;
+  const page = {
+    locator: () => ({ evaluate: async () => true }),
+    async waitForFunction(read) {
+      assert.equal(read, pageSteeringMonitorReady);
+      return { dispose: async () => {} };
+    },
+    async evaluate(read, arg) {
+      if (read.name === "walkPlanningFrame" || !read.name) return structuredClone(state);
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(1);
+      if (read === pageSteeringStatus) {
+        return { mode: "playing", ticks: 5, pointerId: 1, arrived: Boolean(arrivalLatch), arrivalLatch };
+      }
+      if (read === pageSteeringInstall) {
+        route = arg.route;
+        return {
+          active: true, installed: true, captured: true,
+          simTime: state.challenge.activeSeconds, hp: state.player.hp, pos: b5dqWalk7Start,
+        };
+      }
+      if (read === movementFieldsOf) {
+        waypoint = Math.min(waypoint + 1, route.length - 1);
+        Object.assign(state.player, route[waypoint]);
+        state.challenge.activeSeconds += 0.15;
+        if (waypoint === route.length - 1) {
+          arrivalLatch = { simTime: state.challenge.activeSeconds, hp: state.player.hp, gap: 0 };
+        }
+        return read(state);
+      }
+      assert.equal(read, pageSteeringStop);
+      return { trace: [], arrivalLatch };
+    },
+  };
+
+  await walk(page, b5dqMailSwitch, 1);
+  const trace = {};
+  attachCampaignWalkTraces(page, trace);
+  const command = trace.campaignPageTrace.find(({ event }) => event === "walkCommand");
+  assert.deepEqual(command?.target, end);
+  assert.ok(arrivalLatch);
+  const { x, z } = state.player;
+  assert.notDeepEqual({ x, z }, b5dqWalk7Start);
+  assert.ok(Math.hypot(x - b5dqMailSwitch.x, z - b5dqMailSwitch.z) <= SAFE_INSPECT_GAP);
+});
+
+test("unreachable exact-point walk cancels prewarm after one bounded status read", async () => {
+  let statusReads = 0;
+  const page = {
+    async evaluate(read) {
+      if (read.name === "walkPlanningFrame") return b5dqWalk7State();
+      assert.equal(read, pageSteeringStatus);
+      statusReads++;
+      // Model an unanswered evaluate through its entire 1500 ms budget.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    },
+  };
+  const started = performance.now();
+  await assert.rejects(walk(page, b5dqMailSwitch, 0), NoReachableRouteError);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 4000, `failed setup took ${elapsed.toFixed(0)} ms`);
+  assert.equal(statusReads, 1);
 });
 
 test("a walk retries prewarm capture after transient surface status timeouts", async () => {

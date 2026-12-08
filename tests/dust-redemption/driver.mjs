@@ -703,7 +703,7 @@ export async function responsivenessProbe(p) {
   return { ok: value === 2, elapsedMs: performance.now() - start, value: value ?? null };
 }
 
-async function pressSteeringMouse(p, point) {
+async function pressSteeringMouse(p, point, cancelled) {
   const context = p.context?.();
   if (typeof context?.newCDPSession === "function") {
     let pending = steeringSessions.get(p);
@@ -719,6 +719,7 @@ async function pressSteeringMouse(p, point) {
       throw error;
     }
     await session.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    if (cancelled()) return;
     steeringMouseHeld.set(p, { session, point });
     await session.send("Input.dispatchMouseEvent", {
       type: "mousePressed", ...point, button: "left", buttons: 1, clickCount: 1,
@@ -726,6 +727,7 @@ async function pressSteeringMouse(p, point) {
     return "cdp";
   }
   await p.mouse.move(point.x, point.y);
+  if (cancelled()) return;
   steeringMouseHeld.set(p, { point });
   await p.mouse.down();
   return "playwright-mouse";
@@ -2276,16 +2278,17 @@ function planWalk(d, target, radius, {
   }
   const nearestFirst = (a, b) =>
     Math.hypot(a.x - from.x, a.z - from.z) - Math.hypot(b.x - from.x, b.z - from.z);
+  const ring = (ringRadius) => Array.from({ length: 24 }, (_, i) => ({
+    x: target.x + Math.cos((i * Math.PI) / 12) * ringRadius,
+    z: target.z + Math.sin((i * Math.PI) / 12) * ringRadius,
+  }));
   const threats = coverOnly ? d.enemies?.filter((enemy) => (enemy.hp ?? 1) > 0) : undefined;
   const candidates = coverOnly ? [
     ...coverWaypoints(coverPoints, threats, d.colliders),
     ...nearbyCoverWaypoints(from, threats, d.colliders),
   ].sort(nearestFirst) : [
     target,
-    ...Array.from({ length: radius === 0 ? 0 : 24 }, (_, i) => ({
-      x: target.x + Math.cos((i * Math.PI) / 12) * radius,
-      z: target.z + Math.sin((i * Math.PI) / 12) * radius,
-    })),
+    ...(radius === 0 ? [] : ring(radius)),
   ];
   let path = null;
   let pathRadius;
@@ -2293,6 +2296,11 @@ function planWalk(d, target, radius, {
   const attempts = coverOnly
     ? candidates.flatMap((to) => bodyRadii.map((bodyRadius) => ({ to, bodyRadius })))
     : bodyRadii.flatMap((bodyRadius) => candidates.map((to) => ({ to, bodyRadius })));
+  if (!coverOnly && radius > 0) {
+    // Exhaust the base ring at every body radius before widening the search.
+    const expanded = [...ring(radius + 0.25), ...ring(radius + 0.5)];
+    attempts.push(...bodyRadii.flatMap((bodyRadius) => expanded.map((to) => ({ to, bodyRadius }))));
+  }
   for (const { to, bodyRadius } of attempts) {
     const candidate = planAroundStuckPoint(to, bodyRadius);
     if (!candidate) continue;
@@ -2492,6 +2500,7 @@ async function walkRoute(
   }
   const monitorTimeoutMs = 1500;
   let commandGeneration = 0, capturePresses = 0;
+  let prewarmCancelled = false;
   const boundedEvaluate = async (read, timeoutMs = monitorTimeoutMs) => {
     const started = Date.now();
     const value = await boundedPromise(p.evaluate(read), timeoutMs);
@@ -2499,8 +2508,9 @@ async function walkRoute(
     return { value, elapsedMs, timeoutMs, timedOut: value === undefined };
   };
   const attemptCapture = async (phase, generation, monitorCycle, prewarmState) => {
+    if (prewarmCancelled) return;
     const surfaceRead = await boundedEvaluate(pageCaptureSurfaceStatus);
-    if (generation !== commandGeneration) return;
+    if (prewarmCancelled || generation !== commandGeneration) return;
     const surface = surfaceRead.value;
     const state = prewarmState ?? d;
     const reason = captureReadinessDecision(surface);
@@ -2525,14 +2535,16 @@ async function walkRoute(
     }
     if (surface.pointerId == null) {
       await releaseSteeringMouse(p);
-      if (generation !== commandGeneration) return;
+      if (prewarmCancelled || generation !== commandGeneration) return;
       capturePresses++;
-      row.inputMethod = await pressSteeringMouse(p, surface.point);
+      row.inputMethod = await pressSteeringMouse(p, surface.point, () => prewarmCancelled);
+      if (prewarmCancelled) return;
     }
     const [statusRead, verifiedRead] = await Promise.all([
       boundedEvaluate(pageSteeringStatus),
       boundedEvaluate(pageCaptureSurfaceStatus),
     ]);
+    if (prewarmCancelled) return;
     const verification = captureVerificationDecision({
       status: statusRead.value, surface: verifiedRead.value, mode: (prewarmState ?? d).mode,
     });
@@ -2551,6 +2563,7 @@ async function walkRoute(
   const runPrewarm = async (state, boundedPrewarm) => {
     const prewarm = async (phase) => {
       const statusRead = await boundedEvaluate(pageSteeringStatus);
+      if (prewarmCancelled) return;
       const status = statusRead.value;
       const decision = capturePrewarmDecision(status);
       traces.page.append(walkId, [{
@@ -2563,15 +2576,17 @@ async function walkRoute(
       return { decision, timedOut: statusRead.timedOut, outsideField };
     };
     let prewarmStatus = await prewarm("initial");
-    for (let reads = 1; !boundedPrewarm && reads < 3 && prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
+    for (let reads = 1; !prewarmCancelled && !boundedPrewarm && reads < 3 &&
+      prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
       prewarmStatus = await prewarm("retry");
     }
-    if (!prewarmStatus.outsideField && prewarmStatus.decision === "press") {
+    if (!prewarmCancelled && !prewarmStatus.outsideField && prewarmStatus.decision === "press") {
       for (let attempts = 0; attempts < 3; attempts++) {
         const attempt = await attemptCapture("prewarm", commandGeneration, undefined, state);
-        if (attempt?.mode === "dead" || boundedPrewarm ||
+        if (prewarmCancelled || attempt?.mode === "dead" || boundedPrewarm ||
             !attempt || attempt.captured || attempt.inputMethod) break;
-        if ((await prewarm("retry")).outsideField) break;
+        const retryStatus = await prewarm("retry");
+        if (!retryStatus || retryStatus.outsideField) break;
         if (!["status-timeout", "canvas-hidden", "pad-hidden", "pad-obstructed", "mode"]
               .includes(attempt.reason)) break;
       }
@@ -2635,6 +2650,7 @@ async function walkRoute(
     }
   } finally {
     if (!setupReady && prewarmPending) {
+      prewarmCancelled = true;
       await prewarmPending.catch(() => {});
       if (capturePresses) await releaseSteeringMouse(p).catch(() => {});
     }
