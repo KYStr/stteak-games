@@ -58,6 +58,7 @@ import {
   ackLatencyFailureDue,
   ackWallLatencyDue,
   ackWindowPrearmDecision,
+  openWalkRefusalDecision,
   keyboardAssistDecision,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -2432,6 +2433,27 @@ async function walkRoute(
   const criticalHpBypass = d.player?.hp > 0 && d.player.hp <= 25 &&
     !startSupplyAvailable && (startThreat.exposed || startThreat.telegraph);
   traces.poll.append(walkId, [startRow]);
+  // B5dz: walk 60 started exposed at hp 11 with 23.4 m to go and died
+  // during prewarm. Refuse before dispatch when neither form of healing is available.
+  const startSupplies = supplyTraceFields(d);
+  const startHealingAvailable =
+    (startSupplies.itemsUsed === 0 && startSupplies.medkit > 0) || startSupplies.healCharges > 0;
+  const startGap = d.player ? Math.hypot(d.player.x - target.x, d.player.z - target.z) : null;
+  if (openWalkRefusalDecision({
+    hp: d.player?.hp, healingAvailable: startHealingAvailable,
+    exposed: startThreat.exposed || startThreat.telegraph, gap: startGap,
+    expectInteraction: Boolean(expectInteraction),
+  }) === "refuse") {
+    const refused = {
+      ...startRow, event: "walkRefused", reason: "critical-hp-no-supply",
+      gap: startGap, healingAvailable: startHealingAvailable, ...startThreat,
+    };
+    traces.poll.append(walkId, [refused]);
+    traces.page.append(walkId, [startRow, refused]);
+    throw new Error(
+      `Refused open walk at critical hp ${d.player?.hp} with no supply (gap ${startGap} m, exposed)`,
+    );
+  }
   if (useCache && fieldHealInReach(d)) d = await readPlanningState(true);
   if (fieldHealInReach(d) && d.walkPrompt?.includes("保留淨水")) {
     const before = { hp: d.player.hp, healCharges: d.fieldEffects.healCharges };
@@ -2610,19 +2632,22 @@ async function walkRoute(
         simTime: state.challenge.activeSeconds, hp: state.player.hp, pos: { x: state.player.x, z: state.player.z },
       }]);
       const outsideField = status?.mode != null && !["playing", "field"].includes(status.mode);
-      return { decision, timedOut: statusRead.timedOut, outsideField };
+      return { decision, timedOut: statusRead.timedOut, outsideField, mode: status?.mode ?? null };
     };
     let prewarmStatus = await prewarm("initial");
     for (let reads = 1; !prewarmCancelled && !boundedPrewarm && reads < 3 &&
       prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
       prewarmStatus = await prewarm("retry");
     }
+    if (prewarmStatus?.mode === "dead") return { dead: true, mode: "dead", phase: "status" };
     if (!prewarmCancelled && !prewarmStatus.outsideField && prewarmStatus.decision === "press") {
       for (let attempts = 0; attempts < 3; attempts++) {
         const attempt = await attemptCapture("prewarm", commandGeneration, undefined, state);
-        if (prewarmCancelled || attempt?.mode === "dead" || boundedPrewarm ||
+        if (attempt?.mode === "dead") return { dead: true, mode: "dead", phase: "capture" };
+        if (prewarmCancelled || boundedPrewarm ||
             !attempt || attempt.captured || attempt.inputMethod) break;
         const retryStatus = await prewarm("retry");
+        if (retryStatus?.mode === "dead") return { dead: true, mode: "dead", phase: "status" };
         if (!retryStatus || retryStatus.outsideField) break;
         if (!["status-timeout", "canvas-hidden", "pad-hidden", "pad-obstructed", "mode"]
               .includes(attempt.reason)) break;
@@ -3475,7 +3500,16 @@ async function walkRoute(
           return ack.reason === "keyboard" ? "keyboard" : "fallback";
         }
       };
-      await prewarmPending;
+      const prewarmResult = await prewarmPending;
+      if (prewarmResult?.dead) {
+        traces.page.append(walkId, [{
+          event: "prewarmDeath", reason: "death-mode-capture",
+          simTime: d.challenge?.activeSeconds, hp: d.player?.hp,
+          pos: d.player ? { x: d.player.x, z: d.player.z } : null,
+          phase: prewarmResult.phase, mode: prewarmResult.mode,
+        }]);
+        throw new Error("Walking interrupted: dead during prewarm capture");
+      }
       commandPath();
 
       const assertArrivalInteraction = (status) => {

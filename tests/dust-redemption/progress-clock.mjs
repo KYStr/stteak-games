@@ -851,6 +851,20 @@ export function ackLatencyFailureDue(commandedAtSim, simTime, ackArrived) {
     simTime - commandedAtSim >= 2;
 }
 
+// B5dz: use the B5db inspect threshold of hp < 25. A gap over 10 m
+// separates cover hops (radii up to 4 m) from B5dy mission legs (17.4 m
+// or more, 23.4 m on walk 60). Only interaction walks supply
+// expectInteraction (open() legs and interact approaches); plain go() and
+// onward legs stay out of the gate, including B5dy walks 37–55, which
+// survived exposed at a steady hp 28 with no supply.
+export function openWalkRefusalDecision({ hp, healingAvailable, exposed, gap, expectInteraction }) {
+  if (!expectInteraction) return null;
+  if (!Number.isFinite(hp) || hp <= 0 || hp >= 25) return null;
+  if (healingAvailable || !exposed) return null;
+  if (!Number.isFinite(gap) || gap <= 10) return null;
+  return "refuse";
+}
+
 // B5dx: at critical hp the walk-command ack window is where guard shots
 // land (B5dw walk 35: 25 hp in a 1.77 sim s window; walks 31/33 lost 18/24 hp
 // in theirs, while hp was flat once moving after the ack). A guard windup
