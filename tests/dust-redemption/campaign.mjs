@@ -282,16 +282,33 @@ async function go(p, position, r = 0.4) {
     r,
   );
 }
-async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
+// Broken-water task titles from expansion-content.js.
+const FIELD_TASK_PROMPTS = new Map([
+  ["water-bypass", ["把壓力導向修補旁通"]],
+  ["water-allocation", ["轉動三個配水輪"]],
+  ["water-reserve", ["決定維修槽的最後一桶"]],
+]);
+
+export async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
   console.log("Work", id);
   const { field } = await snapshot(p);
   const task = field.tasks.find((t) => t.id === id);
   const destination = position || task.position;
+  const promptTitles = FIELD_TASK_PROMPTS.get(id);
+  const walkTo = async (radius) => {
+    if (!promptTitles) return go(p, destination, radius);
+    const target = Array.isArray(destination) ? { x: destination[0], z: destination[1] } : destination;
+    try {
+      await walk(p, target, { radius, expectInteraction: { id, modes: ["field"], promptTitles } });
+    } catch (error) {
+      if (!error.message?.startsWith("Page steering exhausted arrival interaction retries")) throw error;
+    }
+  };
   try {
-    await go(p, destination, Math.min(approachRadius, interactionApproachRadius()));
+    await walkTo(Math.min(approachRadius, interactionApproachRadius()));
   } catch (error) {
     if (!(error instanceof NoReachableRouteError)) throw error;
-    await go(p, destination, approachRadius);
+    await walkTo(approachRadius);
   }
   const d = await snapshot(p);
   const guardDue = exposedInteractSupplyDue({

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { moveCircle } from "../../games/dust-redemption/physics.js";
 import { tetherPosition } from "../../games/dust-redemption/cargo-tether.js";
+import { open } from "./campaign.mjs";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
@@ -2215,6 +2216,133 @@ test("the monitor fails from arrival interaction evidence before polling movemen
   });
   assert.equal(movementPolls, 0);
 });
+
+for (const scenario of ["walk fires at arrival", "open passes the prompt", "open recovers from exhaustion"]) {
+  test(`B5dl water-bypass: ${scenario}`, async () => {
+    const walkOnly = scenario === "walk fires at arrival";
+    const exhaust = scenario === "open recovers from exhaustion";
+    const id = "water-bypass";
+    const target = { x: -13, z: 5 };
+    const start = { x: -13.464205353832408, z: -7.588958414787047 };
+    const arrival = { x: -11.645013892078145, z: 4.994024318365908 };
+    const arrivalSim = 46.547966666667264;
+    const promptTitles = ["把壓力導向修補旁通"];
+    const prompt = `E　${promptTitles[0]}`;
+    const expected = { id, modes: ["field"], promptTitles };
+    const radius = interactionApproachRadius();
+    const state = {
+      mode: "playing", player: { ...start, hp: 73 }, camera: 0,
+      challenge: { activeSeconds: 32.16516666666632 },
+      field: { tasks: [{ id, position: [target.x, target.z] }] },
+      profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
+      stats: { itemsUsed: 0 }, enemies: [],
+      colliders: [{ id: "cover-3", min: { x: -11, y: 0, z: 0 }, max: { x: -9, y: 1.8, z: 2 } }],
+    };
+    const exhausted = {
+      event: "arrivalInteractExhausted", id, attempt: 4, method: "cover",
+      modeBefore: "playing", modeAfter: "playing", hp: 11, simTime: arrivalSim,
+    };
+    let tick, installed = false, arrived = false, nodePresses = 0;
+    const pageKeys = [];
+    const contextPrompt = { textContent: "" };
+    const enterField = () => {
+      state.mode = "field";
+      state.field.active = id;
+    };
+    const window = {
+      dispatchEvent(event) {
+        assert.equal(event.code, "KeyE");
+        assert.equal(state.challenge.activeSeconds, arrivalSim);
+        pageKeys.push(event.type);
+        if (event.type === "keyup") enterField();
+      },
+    };
+    const pad = { addEventListener() {} };
+    const globals = {
+      window, globalThis: window, dustDiagnostics: () => state,
+      document: { querySelector: (selector) => selector === "#context" ? contextPrompt : pad },
+      KeyboardEvent: class {
+        constructor(type, options) { Object.assign(this, { type, ...options }); }
+      },
+      setInterval(callback, ms) { if (ms === 50) tick = callback; },
+      clearInterval() {},
+    };
+    const evaluate = (read, arg) =>
+      structuredClone(runInNewContext(`(${read.toString()})(arg)`, { ...globals, arg }));
+    const page = {
+      locator: () => ({ evaluate: async () => true }),
+      keyboard: {
+        async press(key) {
+          assert.ok(exhaust, "successful arrival presses E in the page");
+          assert.equal(key, "KeyE");
+          nodePresses++;
+          enterField();
+        },
+      },
+      async waitForFunction(read, payload) {
+        assert.ok(exhaust, "successful arrival needs no Node-side wait");
+        assert.equal(read, interactionWaitFrame);
+        return { jsonValue: async () => evaluate(read, payload), dispose: async () => {} };
+      },
+      async evaluate(read, payload) {
+        if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(1);
+        if (read === pageSteeringInstall) {
+          assert.equal(installed, false);
+          assert.deepEqual(payload.expectInteraction, {
+            ...expected, anchor: target, radius, interactionRadius: 1.6,
+          });
+          installed = true;
+          if (exhaust) return { active: true, captured: true };
+        }
+        if (read === pageSteeringStatus && installed && !arrived) {
+          arrived = true;
+          state.player = { ...arrival, hp: 11 };
+          state.challenge.activeSeconds = arrivalSim;
+          state.stats.itemsUsed = 1;
+          state.enemies = [{
+            x: 1.278737046106298, z: -1.2914086306611323,
+            hp: 90, state: "telegraph", windup: 0.5, shotLineClear: true,
+          }];
+          contextPrompt.textContent = prompt;
+          assert.deepEqual(planCoverHop(state), {
+            origin: arrival, point: { x: arrival.x, z: arrival.z - 2.5 },
+          });
+          tick?.();
+        }
+        if (exhaust && arrived) {
+          if (read === pageSteeringStatus)
+            return { stopReason: "interact-fallback", arrivalInteractExhausted: exhausted };
+          if (read === pageSteeringStop) return { trace: [exhausted] };
+        }
+        if (read === movementFieldsOf) return read(state);
+        return evaluate(read, payload);
+      },
+    };
+
+    if (walkOnly) await walk(page, target, { radius, expectInteraction: expected });
+    else await open(page, id);
+    assert.equal(state.mode, "field");
+    assert.equal(state.field.active, id);
+    assert.equal(nodePresses, exhaust ? 1 : 0);
+    const traces = {};
+    attachCampaignWalkTraces(page, traces);
+    assert.deepEqual(traces.campaignPollTrace.find(({ event }) => event === "walkStart").pos, start);
+    assert.equal(traces.campaignPollTrace.find(({ event }) => event === "walkStart").hp, 73);
+    if (exhaust) {
+      assert.ok(traces.campaignPageTrace.some(({ event }) => event === "arrivalInteractExhausted"));
+    } else {
+      assert.deepEqual(pageKeys, ["keydown", "keyup"]);
+      const fire = traces.campaignPageTrace.find(({ event }) => event === "arrivalInteract");
+      assert.equal(fire.decision, "fire");
+      assert.equal(fire.actualMode, "field");
+      assert.equal(fire.id, id);
+      assert.equal(fire.prompt, prompt);
+      assert.equal(fire.hp, 11);
+      assert.equal(fire.simTime, arrivalSim);
+      assert.equal(Number(fire.gap.toFixed(3)), 1.355);
+    }
+  });
+}
 
 test("serialized page controller steers the trusted pointer and guards escort recovery arrival", () => {
   const events = [];
