@@ -2016,7 +2016,9 @@ export function pageSteeringStartCoverPause() {
 
 export function pageSteeringReplan(command) {
   const state = window.__dustSteer;
-  if (!state?.active || state.arrivalLatch) return;
+  // Keyboard fallback can consume a pending telegraph after page steering stops.
+  if (!state || state.arrivalLatch ||
+      (!state.active && !(command.keyboardFallback && state.telegraphCoverDue))) return;
   state.replan(Array.isArray(command) ? command : command.route);
   if (!Array.isArray(command)) {
     state.expectInteraction = command.expected;
@@ -2388,11 +2390,12 @@ async function walkRoute(
       ? { ...expectInteraction, anchor: target, radius, interactionRadius }
       : undefined;
     const pageRouteOptions = () => ({ expected: pageInteraction(), coverFallback: isCoverFallback() });
-    const sendPageReplan = (route, coverPoints, recovery) => p.evaluate(pageSteeringReplan,
+    const sendPageReplan = (route, coverPoints, recovery, keyboardFallback) => p.evaluate(pageSteeringReplan,
       coverPoints || expectInteraction || isCoverFallback() || recovery
-        ? { route, ...pageRouteOptions(), coverPoints, ...(recovery && {
-          recoveryStage: recovery.stage, stuckPoint: recovery.stuckPoint,
-        }) } : route);
+        ? {
+          route, ...pageRouteOptions(), coverPoints, ...(keyboardFallback && { keyboardFallback }),
+          ...(recovery && { recoveryStage: recovery.stage, stuckPoint: recovery.stuckPoint }),
+        } : route);
     const replanOriginal = async (reason, recovery) => {
       const planned = await planToAnchor(await readPlanningState(), reason, walkCoverPoints, end, recovery);
       if (planned.outcome === "suppressed") return planned.outcome;
@@ -2678,6 +2681,9 @@ async function walkRoute(
         overshooting = false,
         neutralizedForOvershoot = false;
       let keyboardWaypointState;
+      const pollKeyboard = () => Promise.all([
+        poll(), boundedPromise(p.evaluate(pageSteeringStatus), 1500),
+      ]);
       const keyboardRecoveryTarget = (lookahead) => {
         if (!recoveryKeyboard || !d.player) return null;
         const pos = { x: d.player.x, z: d.player.z };
@@ -2697,7 +2703,7 @@ async function walkRoute(
         return point;
       };
       while (route.length > 1) {
-        let reading = await poll();
+        let [reading, status] = await pollKeyboard();
         d = reading.state;
         calibrateKeyboard();
         let recoveryTarget = keyboardRecoveryTarget(reading.steering?.lookahead);
@@ -2714,7 +2720,7 @@ async function walkRoute(
         const resumed = onSample && (await onSample(d));
         if (resumed) {
           await releaseKeys();
-          reading = await poll();
+          [reading, status] = await pollKeyboard();
           d = reading.state;
           calibrateKeyboard();
           recoveryTarget = keyboardRecoveryTarget(reading.steering?.lookahead);
@@ -2776,6 +2782,23 @@ async function walkRoute(
           overshooting = neutralizedForOvershoot = false;
           keyboardWaypointState = undefined;
           continue;
+        }
+        if (status?.telegraphCoverDue && canReplanWalk(replans)) {
+          const outcome = await replanOriginal("telegraph");
+          if (outcome === "complete") return outcome;
+          if (outcome !== "suppressed") {
+            walkCoverPoints = coverWaypoints(route, d.enemies, d.colliders);
+            await sendPageReplan(route, walkCoverPoints, undefined, true);
+            traces.page.append(walkId, [{
+              event: "coverReplan", reason: "telegraph", simTime: d.challenge.activeSeconds,
+              hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
+            }]);
+            replans++;
+            bestRemaining = Infinity;
+            overshooting = neutralizedForOvershoot = false;
+            keyboardWaypointState = undefined;
+            continue;
+          }
         }
         if (observation.decision === "recalibrate") {
           await releaseKeys();

@@ -39,6 +39,7 @@ import {
   pageSteeringSetEscort,
   pageSteeringStatus,
   pageCaptureSurfaceStatus,
+  pageKeyboardBurst,
   pageKeyboardFocus,
   pageSteeringStop,
   walk,
@@ -1061,6 +1062,106 @@ for (const scenario of ["pressure", "stalled-poll", "late-ack"]) {
       assert.ok(Number.isFinite(ack.commandAckWallMs));
     },
   );
+}
+
+for (const scenario of ["walk 4", "exhausted budget", "mail-seal arrival"]) {
+  test(`keyboard fallback handles a pending telegraph during ${scenario}`, async () => {
+    const mailSeal = scenario === "mail-seal arrival";
+    const target = { x: -6.032, z: 0.254 };
+    const start = { x: -12.002, z: 10.955 };
+    const state = {
+      mode: "playing", player: { ...start, hp: 64 }, camera: 0,
+      challenge: { activeSeconds: 31.25 }, stats: { itemsUsed: 0 }, field: {},
+      enemies: [], colliders: [],
+    };
+    let controller, route, resolveInstall, burstCount = 0, planningAfterDue = false;
+    const replans = [];
+    const page = {
+      locator: () => ({ evaluate: async () => true }),
+      async evaluate(read, payload) {
+        if (read === pageSteeringInstall) {
+          assert.deepEqual(payload.coverPoints, []);
+          route = payload.route;
+          controller = {
+            active: true, pointerId: null, telegraphCoverDue: true,
+            replan(points) { this.path = points; },
+          };
+          state.challenge.activeSeconds = 34.98;
+          state.player.hp = 55;
+          return new Promise((resolve) => { resolveInstall = resolve; });
+        }
+        if (read === pageSteeringStatus) {
+          planningAfterDue ||= Boolean(controller?.stopReason && controller.telegraphCoverDue);
+          return runInNewContext(`(${read.toString()})()`, {
+            window: { __dustSteer: controller }, dustDiagnostics: () => state,
+          });
+        }
+        if (read === pageSteeringStop) {
+          assert.equal(payload, "fallback");
+          controller.active = false;
+          controller.stopReason = payload;
+          resolveInstall({ active: true, captured: false, simTime: 34.98, hp: 55, pos: start });
+          // Synthetic geometry gives the replanner a covered route.
+          state.enemies = [{ x: -7, z: 3, hp: 100, state: "telegraph", windup: 0.5, shotLineClear: true }];
+          state.colliders = [{ min: { x: -11, y: 0, z: 7 }, max: { x: -9, y: 2, z: 8 } }];
+          return { trace: [{ event: "telegraphCover", action: "replan-due", simTime: 34.98 }] };
+        }
+        if (read === pageSteeringReplan) {
+          assert.equal(burstCount, 0);
+          replans.push(payload);
+          runInNewContext(`(${read.toString()})(command)`, {
+            window: { __dustSteer: controller }, command: payload,
+            dustDiagnostics: () => state,
+          });
+          return;
+        }
+        if (read === pageKeyboardBurst) {
+          const points = controller.path ?? route;
+          const before = { ...state.player };
+          assert.ok(++burstCount < points.length);
+          Object.assign(state.player, points[burstCount]);
+          state.challenge.activeSeconds += 0.15;
+          return { before, after: { ...state.player }, simDelta: 0.15, frames: 2, displacement: 0.5 };
+        }
+        if (read === movementFieldsOf) return read(state);
+        if (mailSeal && planningAfterDue) {
+          Object.assign(state, { mode: "field", player: { ...target, hp: 55 }, field: { active: "mail-seal" } });
+        }
+        return structuredClone(state);
+      },
+    };
+    const radius = mailSeal ? {
+      radius: 0.05,
+      expectInteraction: { id: "mail-seal", modes: ["field"], promptTitles: ["核對三缺口鉛封", "核驗藥品與收貨授權"] },
+    } : 0;
+    await walk(page, target, radius, scenario === "exhausted budget" ? 2 : 0);
+    const traces = {};
+    attachCampaignWalkTraces(page, traces);
+    assert.ok(traces.campaignPageTrace.some(({ event, reason }) =>
+      event === "captureFailure" && reason === "ack-latency"));
+    assert.ok(traces.campaignPageTrace.some(({ event, action }) =>
+      event === "telegraphCover" && action === "replan-due"));
+    const cover = traces.campaignPageTrace.filter(({ event }) => event === "coverReplan");
+    if (scenario === "walk 4") {
+      assert.deepEqual(cover.map(({ reason, simTime, hp }) => ({ reason, simTime, hp })),
+        [{ reason: "telegraph", simTime: 34.98, hp: 55 }]);
+      assert.equal(replans.length, 1);
+      assert.ok(replans[0].coverPoints.length > 0);
+      assert.equal(controller.telegraphCoverDue, false);
+      assert.equal(controller.active, false);
+    } else {
+      assert.deepEqual(cover, []);
+      assert.deepEqual(replans, []);
+    }
+    if (mailSeal) {
+      assert.equal(burstCount, 0);
+      assert.ok(traces.campaignPollTrace.some(({ event, reason, decision }) =>
+        event === "walkPlanCancelled" && reason === "telegraph" && decision === "arrived-mode"));
+    } else {
+      assert.ok(burstCount > 1);
+    }
+    assert.deepEqual({ x: state.player.x, z: state.player.z }, target);
+  });
 }
 
 for (const outcome of ["capture", "fallback"]) {
