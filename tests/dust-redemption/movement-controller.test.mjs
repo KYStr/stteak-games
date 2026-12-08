@@ -4794,3 +4794,117 @@ test("arrival interaction retries are bounded and account for danger", () => {
   assert.equal(arrivalInteractRetryDecision({ ...live, hp: 0 }), "fail");
   assert.equal(arrivalInteractRetryDecision({ ...live, matched: false }), "fail");
 });
+
+test("B5dt walk 35 drinks reserved water before prewarm and survives the ack bleed", async (t) => {
+  const start = { x: -8.484, z: 5.197 };
+  const target = { x: -13, z: -7 };
+  const fieldHealPrompt = "取用保留淨水 · 恢復 20 生命";
+  for (const scenario of [
+    { name: "walk 35", hp: 11, drinks: true },
+    { name: "distant station", healPosition: target },
+    { name: "empty station", healCharges: 0 },
+    { name: "full health", hp: 100 },
+    { name: "different prompt", prompt: "交付淨水" },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const state = {
+        mode: "playing", mission: "broken-water", camera: 0,
+        player: { ...start, hp: scenario.hp ?? 20 },
+        challenge: { activeSeconds: 65.67 },
+        stats: { itemsUsed: 1 },
+        profile: { equipment: { item: "medkit" }, inventory: { medkit: 0 }, supplies: { medicine: 0 } },
+        fieldEffects: {
+          healCharges: scenario.healCharges ?? 1,
+          healPosition: scenario.healPosition ?? start,
+        },
+        enemies: [{ x: -8, z: 3, hp: 100, shotLineClear: true }],
+        colliders: [],
+      };
+      const before = { hp: state.player.hp, healCharges: state.fieldEffects.healCharges };
+      const commandState = scenario.drinks ? { hp: 31, healCharges: 0 } : before;
+      const keys = [];
+      let route, arrivalLatch, acked = false;
+      const page = {
+        locator: () => ({ evaluate: async () => true }),
+        keyboard: {
+          async press(key) {
+            keys.push(key);
+            assert.equal(key, "KeyE");
+            assert.equal(route, undefined);
+            state.player.hp += 20;
+            state.fieldEffects.healCharges--;
+          },
+        },
+        async waitForFunction(read, arg, options) {
+          if (read !== pageSteeringMonitorReady) {
+            assert.equal(read.name, "fieldHealAppliedFrame");
+            assert.deepEqual(arg, before);
+            assert.ok(options.timeout > 0 && Number.isFinite(options.timeout));
+            assert.equal(read(arg, state), true);
+          }
+          return { dispose: async () => {} };
+        },
+        async evaluate(read, arg) {
+          if (!read.name) return structuredClone(state);
+          if (read.name === "walkPlanningFrame") {
+            return {
+              ...structuredClone(state),
+              walkPrompt: keys.length ? "" : scenario.prompt ?? fieldHealPrompt,
+              walkSupplyFocus: "CANVAS",
+            };
+          }
+          if (read === pageSteeringStatus) {
+            assert.deepEqual(keys, scenario.drinks ? ["KeyE"] : []);
+            return { mode: state.mode, ticks: 5, pointerId: 1, arrivalLatch };
+          }
+          if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(1);
+          if (read === pageSteeringInstall) {
+            assert.equal(route, undefined);
+            assert.deepEqual({
+              hp: state.player.hp, healCharges: state.fieldEffects.healCharges,
+            }, commandState);
+            route = arg.route;
+            assert.deepEqual(route.at(-1), target);
+            state.challenge.activeSeconds += 2.53;
+            state.player.hp -= 11;
+            if (state.player.hp <= 0) state.mode = "dead";
+            acked = true;
+            return {
+              active: true, installed: true, captured: true,
+              simTime: state.challenge.activeSeconds, hp: state.player.hp, pos: start,
+            };
+          }
+          if (read === movementFieldsOf) {
+            assert.ok(acked);
+            assert.equal(state.mode, "playing");
+            Object.assign(state.player, route.at(-1));
+            arrivalLatch = { simTime: state.challenge.activeSeconds, hp: state.player.hp, gap: 0 };
+            return read(state);
+          }
+          assert.equal(read, pageSteeringStop);
+          return { trace: [], arrivalLatch };
+        },
+      };
+
+      await walk(page, target, 0);
+      assert.deepEqual(keys, scenario.drinks ? ["KeyE"] : []);
+      assert.equal(state.player.hp, commandState.hp - 11);
+      assert.ok(arrivalLatch);
+      const traces = {};
+      attachCampaignWalkTraces(page, traces);
+      const uses = traces.campaignPollTrace.filter(({ event }) => event === "fieldHealUse");
+      assert.equal(uses.length, scenario.drinks ? 1 : 0);
+      if (scenario.drinks) {
+        const [use] = uses;
+        assert.deepEqual(
+          [use.hpBefore, use.hpAfter, use.healChargesBefore, use.healChargesAfter],
+          [11, 31, 1, 0],
+        );
+        const ack = traces.campaignPageTrace.find(({ event }) => event === "walkCommandAck");
+        assert.ok(Math.abs(ack.ackLatencySim - 2.53) < 1e-9);
+        assert.equal(ack.hp, 20);
+        assert.deepEqual(ack.pos, start);
+      }
+    });
+  }
+});

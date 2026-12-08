@@ -2130,6 +2130,19 @@ function finitePoint(point) {
   return Number.isFinite(point?.x) && Number.isFinite(point?.z);
 }
 
+function fieldHealInReach(d) {
+  const { player, fieldEffects } = d;
+  const position = fieldEffects?.healPosition;
+  return d.mode === "playing" && player?.hp > 0 && player.hp <= 25 &&
+    fieldEffects?.healCharges > 0 && finitePoint(position) &&
+    Math.hypot(player.x - position.x, player.z - position.z) <= 2.4;
+}
+
+function fieldHealAppliedFrame({ hp, healCharges }, d = dustDiagnostics()) {
+  if (d.player?.hp > hp || d.fieldEffects?.healCharges < healCharges) return true;
+  return d.mode === "dead" || d.player?.hp <= 0 ? "dead" : false;
+}
+
 export function tetherCargoPosition(field, player, reach = 1.8) {
   if (!Array.isArray(field?.tasks) || !finitePoint(player) ||
       !Number.isFinite(reach) || reach <= 0) return null;
@@ -2413,6 +2426,24 @@ async function walkRoute(
   const criticalHpBypass = d.player?.hp > 0 && d.player.hp <= 25 &&
     !startSupplyAvailable && (startThreat.exposed || startThreat.telegraph);
   traces.poll.append(walkId, [startRow]);
+  if (useCache && fieldHealInReach(d)) d = await readPlanningState(true);
+  if (fieldHealInReach(d) && d.walkPrompt?.includes("保留淨水")) {
+    const before = { hp: d.player.hp, healCharges: d.fieldEffects.healCharges };
+    await p.keyboard.press("KeyE");
+    try {
+      const result = await p.waitForFunction(fieldHealAppliedFrame, before,
+        { polling: "raf", timeout: 5000 });
+      await result.dispose();
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+    }
+    d = await readPlanningState(true);
+    traces.poll.append(walkId, [{
+      event: "fieldHealUse", simTime: d.challenge?.activeSeconds,
+      hpBefore: before.hp, hpAfter: d.player?.hp,
+      healChargesBefore: before.healCharges, healChargesAfter: d.fieldEffects?.healCharges,
+    }]);
+  }
   const anchorGap = (state) => Math.hypot(state.player.x - target.x, state.player.z - target.z);
   const interactionRadius = expectInteraction?.interactionRadius ?? 1.6;
   const planningDecision = (state, unreachable = false, ignorePrompt = false) => {
