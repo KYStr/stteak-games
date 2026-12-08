@@ -1465,10 +1465,28 @@ async function walkWithPendingAck({ takeDamage = false } = {}) {
     },
     waitForTimeout: keys.waitForTimeout,
     async waitForFunction(read) {
-      assert.equal(read, supplyAppliedFrame);
-      return { jsonValue: async () => itemsUsed === 1, dispose: async () => {} };
+      if (read === supplyAppliedFrame) {
+        return { jsonValue: async () => itemsUsed === 1, dispose: async () => {} };
+      }
+      if (read === pageSteeringMonitorReady) {
+        // The main steering loop's normal readiness wait. Which 1500 ms
+        // timer wins the first readMonitor race — the ack-overdue signal or
+        // the movement poll timeout — decides whether the driver waits here
+        // before entering the keyboard-assist loop. The fake page is always
+        // ready, so resolve immediately; the assist/supply assertions below
+        // still prove the monitor's behaviour either way.
+        return { jsonValue: async () => true, dispose: async () => {} };
+      }
+      assert.fail(`unexpected waitForFunction predicate: ${read?.name ?? read}`);
     },
     async evaluate(read, reason) {
+      // A real CDP evaluate is a round-trip: yield to the event loop so the
+      // driver's wall-clock timers (ack overdue, stall guard) can fire
+      // between polls. Without this the fake's synchronously-resolving reads
+      // let the monitor microtask-spin through 30 polls (~1.5 sim seconds)
+      // in ~10 ms of wall time and trip the pressure watchdog before the
+      // 1500 ms ack timer ever runs.
+      await new Promise((resolve) => setTimeout(resolve, 0));
       if (read === pageSteeringStatus) return {};
       if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
       if (read === pageSteeringInstall) {
