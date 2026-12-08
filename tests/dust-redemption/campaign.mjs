@@ -21,7 +21,11 @@ import {
   traversalPassed,
   NoReachableRouteError,
 } from "./driver.mjs";
-import { exposedInteractSupplyDue, traversalCheckpointDecision } from "./progress-clock.mjs";
+import {
+  exposedInteractSupplyDue,
+  interactionApproachRadius,
+  traversalCheckpointDecision,
+} from "./progress-clock.mjs";
 export async function completeMail(
   p,
   {
@@ -278,7 +282,13 @@ async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
   console.log("Work", id);
   const { field } = await snapshot(p);
   const task = field.tasks.find((t) => t.id === id);
-  await go(p, position || task.position, approachRadius);
+  const destination = position || task.position;
+  try {
+    await go(p, destination, Math.min(approachRadius, interactionApproachRadius()));
+  } catch (error) {
+    if (!(error instanceof NoReachableRouteError)) throw error;
+    await go(p, destination, approachRadius);
+  }
   const d = await snapshot(p);
   const guardDue = exposedInteractSupplyDue({
     hp: d.player.hp,

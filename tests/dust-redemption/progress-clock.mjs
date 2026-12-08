@@ -978,6 +978,12 @@ export function canIntervene(simTime, installedAtSim, lastInterventionSim = -Inf
   return simTime - installedAtSim >= 2 && simTime - lastInterventionSim >= 2;
 }
 
+export const INTERACT_APPROACH_MARGIN = 0.3;
+
+export function interactionApproachRadius(interactionRadius = 1.6) {
+  return Math.max(0.06, interactionRadius - INTERACT_APPROACH_MARGIN);
+}
+
 export function interactApproachDecision({
   matched, anchorGap, targetGap, radius = 0.05, interactionRadius = 1.6,
 }) {

@@ -87,6 +87,7 @@ import {
   canRetryInteraction,
   interactionWaitDecision,
   interactApproachDecision,
+  interactionApproachRadius,
   arrivalSupplyDue,
   isTargetClosedError,
   gamePageCandidates,
@@ -2667,6 +2668,18 @@ test("matching interaction prompts still require both approach and target range"
   assert.equal(interactApproachDecision({ ...state, matched: false }), "wait");
 });
 
+test("interaction approach radius leaves room for the walk arrival tolerance", () => {
+  assert.equal(interactionApproachRadius(), 1.3);
+  assert.equal(interactionApproachRadius(2), 1.7);
+  assert.equal(interactionApproachRadius(0.2), 0.06);
+});
+
+test("Broken Water approach can press after arriving inside interaction range", () => {
+  const state = { matched: true, radius: 1.8 };
+  assert.equal(interactApproachDecision({ ...state, anchorGap: 1.657, targetGap: 1.657 }), "approach");
+  assert.equal(interactApproachDecision({ ...state, anchorGap: 1.36, targetGap: 1.36 }), "press");
+});
+
 test("arrival supply is due once for a living player below 50 HP with a medkit", () => {
   const state = { hp: 46, medkit: 1, itemsUsed: 0, allowSupply: true };
   assert.equal(arrivalSupplyDue(state), true);
@@ -3270,12 +3283,12 @@ test("interaction cover chooses the closest reachable covered point and returns 
 
 function fakeInteractionPage({
   pose = clueAnchor, hp = 100, mode = "playing", profile, prompt = () => "E　Water contract",
-  onWait, onPromptWait, onSupplyMode,
+  colliders = [clueCoverBox], walkArrivalGap, onWait, onPromptWait, onSupplyMode,
 }) {
   const d = {
     mode, player: { ...pose, hp }, camera: 0,
     stats: { itemsUsed: 0 }, challenge: { activeSeconds: 0 },
-    colliders: [clueCoverBox], enemies: [clueGuard], profile,
+    colliders, enemies: [clueGuard], profile,
   };
   const keys = [];
   const held = new Set();
@@ -3295,9 +3308,30 @@ function fakeInteractionPage({
     },
   };
   const evaluate = (fn, arg) => runInNewContext(`(${fn})`, context)(arg);
+  let arrivalLatch;
   const page = {
-    evaluate: async (fn, arg) => evaluate(fn, arg),
-    locator: () => ({ evaluate: async () => false }),
+    evaluate: async (fn, arg) => {
+      if (walkArrivalGap !== undefined) {
+        if (fn === pageSteeringInstall) {
+          const { x, z } = arg.target;
+          const dx = d.player.x - x;
+          const dz = d.player.z - z;
+          const gap = Math.hypot(dx, dz);
+          assert.ok(gap > walkArrivalGap);
+          d.player.x = x + dx * walkArrivalGap / gap;
+          d.player.z = z + dz * walkArrivalGap / gap;
+          const simTime = ++d.challenge.activeSeconds;
+          arrivalLatch = { simTime, hp: d.player.hp, gap: walkArrivalGap };
+          return { active: true, captured: true, simTime };
+        }
+        if (fn === pageSteeringStatus) {
+          return arrivalLatch ? { arrived: true, arrivalLatch } : { stopReason: "missing" };
+        }
+        if (fn === pageSteeringStop) return { trace: [] };
+      }
+      return evaluate(fn, arg);
+    },
+    locator: () => ({ evaluate: async () => walkArrivalGap !== undefined }),
     keyboard: {
       async press(key) {
         assert.equal(focused, false);
@@ -3319,6 +3353,9 @@ function fakeInteractionPage({
       d.challenge.activeSeconds += 0.05;
     },
     async waitForFunction(fn, config) {
+      if (fn === pageSteeringMonitorReady && walkArrivalGap !== undefined) {
+        return { dispose: async () => {} };
+      }
       if (fn === interactionWaitFrame) {
         onWait(d, config);
         focused = true;
@@ -3344,6 +3381,33 @@ function interactionTrace(page) {
   attachCampaignWalkTraces(page, result);
   return result.campaignPollTrace;
 }
+
+test("Broken Water wall approach lands in range and presses E once", async () => {
+  const anchor = { x: -13, z: 5 };
+  const { page, keys } = fakeInteractionPage({
+    pose: { x: -11.15, z: 4.99 },
+    colliders: [{
+      min: { x: -13.5, y: 0, z: 4.5 }, max: { x: -12.5, y: 2, z: 5.5 },
+    }],
+    walkArrivalGap: 0.057,
+    onWait(d) { d.mode = "field"; },
+  });
+  assert.equal(await interact(page, "field", {
+    target: anchor, radius: 1.8, promptTitle: "Water contract",
+  }), "field");
+  assert.deepEqual(keys, ["KeyE"]);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  const commands = traces.campaignPageTrace.filter((row) => row.event === "walkCommand");
+  assert.equal(commands.length, 1);
+  const { target } = commands[0];
+  assert.ok(Math.hypot(target.x - anchor.x, target.z - anchor.z) <= 1.3 + 1e-9);
+  assert.equal(traces.campaignPollTrace.filter((row) => row.event === "walkStart").length, 1);
+  const decisions = traces.campaignPollTrace.filter((row) => row.event === "interactionApproach");
+  assert.deepEqual(decisions.map(({ phase, decision }) => [phase, decision]), [
+    ["arrival", "approach"], ["before-press", "press"],
+  ]);
+});
 
 test("a mismatched clue prompt repositions before pressing E", async () => {
   const { page, keys } = fakeInteractionPage({

@@ -17,6 +17,7 @@ import {
   arrivalInteractDecision,
   arrivalInteractRetryDecision,
   interactApproachDecision,
+  interactionApproachRadius,
   arrivalSupplyDue,
   cluePromptWaitDecision,
   interactionRetreatDecision,
@@ -1027,13 +1028,25 @@ export async function interact(p, expected, options = {}) {
     interactionRadius = expectInteraction?.interactionRadius ?? 1.6,
   } = options;
   let { promptTitle } = options;
-  const approach = (point) => walk(p, point, {
-    radius: Math.min(Math.max(radius, 0.06), interactionRadius),
-    expectInteraction: {
+  const approach = async (point) => {
+    const walkRadius = Math.max(radius, 0.06);
+    const expectedInteraction = {
       id: interactionId ?? expectInteraction?.id, modes,
       promptTitles: [], interactionRadius, autoFire: false, requireAnchor: true,
-    },
-  });
+    };
+    try {
+      return await walk(p, point, {
+        radius: Math.min(walkRadius, interactionApproachRadius(interactionRadius)),
+        expectInteraction: expectedInteraction,
+      });
+    } catch (error) {
+      if (!(error instanceof NoReachableRouteError)) throw error;
+      return walk(p, point, {
+        radius: Math.min(walkRadius, interactionRadius),
+        expectInteraction: expectedInteraction,
+      });
+    }
+  };
   const read = (blur = false, page = p) =>
     page.evaluate(interactionStateFrame, { promptTitle, interactionId, blur });
   const requireOpenPage = () => {
