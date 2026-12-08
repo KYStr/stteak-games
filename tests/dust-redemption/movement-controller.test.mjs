@@ -4801,7 +4801,7 @@ test("B5dt walk 35 drinks reserved water before prewarm and survives the ack ble
   const fieldHealPrompt = "取用保留淨水 · 恢復 20 生命";
   for (const scenario of [
     { name: "walk 35", hp: 11, drinks: true },
-    { name: "distant station", healPosition: target },
+    { name: "distant station", healPosition: [-13, -7] },
     { name: "empty station", healCharges: 0 },
     { name: "full health", hp: 100 },
     { name: "different prompt", prompt: "交付淨水" },
@@ -4815,7 +4815,7 @@ test("B5dt walk 35 drinks reserved water before prewarm and survives the ack ble
         profile: { equipment: { item: "medkit" }, inventory: { medkit: 0 }, supplies: { medicine: 0 } },
         fieldEffects: {
           healCharges: scenario.healCharges ?? 1,
-          healPosition: scenario.healPosition ?? start,
+          healPosition: scenario.healPosition ?? [start.x, start.z],
         },
         enemies: [{ x: -8, z: 3, hp: 100, shotLineClear: true }],
         colliders: [],

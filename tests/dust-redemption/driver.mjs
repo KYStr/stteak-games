@@ -2133,9 +2133,14 @@ function finitePoint(point) {
 function fieldHealInReach(d) {
   const { player, fieldEffects } = d;
   const position = fieldEffects?.healPosition;
+  // Live healPosition is an array [x, z] (field-system.js delivers
+  // position: [...entry.task.position]; game.js reads [0]/[1]); accept the
+  // {x, z} object form too. Game uses strict < 2.4 (nearby()).
+  const px = Array.isArray(position) ? position[0] : position?.x;
+  const pz = Array.isArray(position) ? position[1] : position?.z;
   return d.mode === "playing" && player?.hp > 0 && player.hp <= 25 &&
-    fieldEffects?.healCharges > 0 && finitePoint(position) &&
-    Math.hypot(player.x - position.x, player.z - position.z) <= 2.4;
+    fieldEffects?.healCharges > 0 && Number.isFinite(px) && Number.isFinite(pz) &&
+    Math.hypot(player.x - px, player.z - pz) < 2.4;
 }
 
 function fieldHealAppliedFrame({ hp, healCharges }, d = dustDiagnostics()) {
