@@ -283,19 +283,22 @@ async function go(p, position, r = 0.4) {
     r,
   );
 }
-// Field task titles from expansion-content.js.
+// Field task titles from expansion-content.js and runtime overrides.
 export const FIELD_TASK_PROMPTS = new Map([
   ["water-bypass", ["把壓力導向修補旁通"]],
   ["water-allocation", ["轉動三個配水輪"]],
   ["water-reserve", ["決定維修槽的最後一桶"]],
   ["signal-earth", ["先接地，再接電源"]],
-  ["signal-patch", ["接通兩段電報線"]],
+  ["signal-patch", ["接通兩段電報線", "核對這只信袋的完整名單"]],
 ]);
+
+const SIGNAL_ROSTER_VIEWPOINT = { x: 11, z: 5 + SAFE_INSPECT_GAP };
+const SIGNAL_PATCH_ARRIVAL_TOLERANCE = 0.06;
 
 export async function open(
   p,
   id,
-  position = id === "signal-patch" ? { x: 11, z: 5 + SAFE_INSPECT_GAP } : undefined,
+  position = id === "signal-patch" ? SIGNAL_ROSTER_VIEWPOINT : undefined,
   approachRadius = position ? 0.4 : 1.8,
 ) {
   console.log("Work", id);
@@ -307,7 +310,14 @@ export async function open(
     if (!promptTitles) return go(p, destination, radius);
     const target = Array.isArray(destination) ? { x: destination[0], z: destination[1] } : destination;
     try {
-      await walk(p, target, { radius, expectInteraction: { id, modes: ["field"], promptTitles } });
+      await walk(p, target, {
+        radius,
+        expectInteraction: {
+          id, modes: ["field"], promptTitles,
+          // Wait for the selected viewpoint before opening the patch panel.
+          ...(id === "signal-patch" && { interactionRadius: SIGNAL_PATCH_ARRIVAL_TOLERANCE }),
+        },
+      });
     } catch (error) {
       if (!error.message?.startsWith("Page steering exhausted arrival interaction retries")) throw error;
     }
@@ -387,7 +397,11 @@ export async function inspect(p, step) {
   let rotateView = false;
   let canInspect = true;
 
-  if (needsInspectReposition(state.player, anchor)) {
+  // The roster was read successfully from this viewpoint in B5e9, including
+  // the native arrival offset. A distance refusal still takes the recovery path.
+  const atRosterViewpoint = id === "signal-patch" && step === "inspect-full-roster" &&
+    anchorGap(state.player, SIGNAL_ROSTER_VIEWPOINT) <= SIGNAL_PATCH_ARRIVAL_TOLERANCE;
+  if (!atRosterViewpoint && needsInspectReposition(state.player, anchor)) {
     const decision = inspectRepositionGate(state, id, anchor, "initial");
     canInspect = decision !== "refuse";
     if (decision === "reposition") canInspect = await repositionForInspect(p, id, anchor);

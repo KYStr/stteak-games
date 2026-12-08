@@ -8,7 +8,7 @@ import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
 import { SAFE_INSPECT_GAP } from "./inspect-recovery.mjs";
 import { moveCircle } from "../../games/dust-redemption/physics.js";
 import { tetherPosition } from "../../games/dust-redemption/cargo-tether.js";
-import { FIELD_TASK_PROMPTS, open } from "./campaign.mjs";
+import { FIELD_TASK_PROMPTS, inspect, open } from "./campaign.mjs";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
@@ -23,6 +23,8 @@ import {
   interactionStateFrame,
   interactionWaitFrame,
   interactionRetreatFrame,
+  action,
+  fieldStepReadyFrame,
   cluePromptWaitFrame,
   overlayWaitFrame,
   overlayDomSummaryFrame,
@@ -3221,15 +3223,158 @@ test("B5e3 walk 59 fires signal-earth on the arrival tick at 44 HP", () => {
   ]);
 });
 
-test("B5e3 signal field prompt lookup supplies both arrival titles", () => {
-  for (const [id, title] of [
-    ["signal-earth", "先接地，再接電源"],
-    ["signal-patch", "接通兩段電報線"],
+test("Signal field prompt lookup accepts the authored and runtime arrival titles", () => {
+  for (const [id, titles] of [
+    ["signal-earth", ["先接地，再接電源"]],
+    ["signal-patch", ["接通兩段電報線", "核對這只信袋的完整名單"]],
   ]) {
     const promptTitles = FIELD_TASK_PROMPTS.get(id);
-    assert.deepEqual(promptTitles, [title]);
-    assert.equal(arrivalInteractDecision({ id, modes: ["field"], promptTitles }, `E　${title}`, 0), "fire");
+    assert.deepEqual(promptTitles, titles);
+    for (const title of titles) {
+      assert.equal(arrivalInteractDecision({ id, modes: ["field"], promptTitles }, `E　${title}`, 0), "fire");
+    }
   }
+});
+
+test("B5ea replays the B5e9 signal-patch arrival and starts the plaque-side open alive", async () => {
+  const id = "signal-patch";
+  const step = "inspect-full-roster";
+  const approach = { x: 11, z: 6.3 };
+  const plaque = { x: 12.7, z: 5.8 };
+  const start = { x: -11.80631661149918, z: 10.94688096692432 };
+  const arrival = { x: 10.957817102228388, z: 6.311269355924816 };
+  const prompt = "E　核對這只信袋的完整名單";
+  const state = {
+    mode: "playing", mission: "last-signal", camera: 0,
+    player: { ...start, hp: 80 }, challenge: { activeSeconds: 36.83166666666627 },
+    field: { tasks: [{ id, position: { x: 11, z: 5 } }], state: { progress: {} } },
+    profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
+    stats: { itemsUsed: 1 }, fieldEffects: { healCharges: 0 },
+    enemies: [], colliders: [], render: { bufferWidth: 1920 },
+  };
+  const enterField = () => {
+    state.mode = "field";
+    state.field.active = id;
+  };
+  let commands = 0;
+  let status;
+  let viewport = { width: 1280, height: 720 };
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    viewportSize: () => viewport,
+    async setViewportSize(size) { viewport = size; },
+    async waitForTimeout() {},
+    async screenshot() {},
+    keyboard: {
+      async press(key) {
+        assert.equal(key, "KeyE");
+        enterField();
+      },
+    },
+    async waitForFunction(frame, arg) {
+      const value = frame === overlayWaitFrame ? "ready"
+        : frame === fieldStepReadyFrame ? true
+        : frame === interactionWaitFrame ? arg.expected[0] : undefined;
+      assert.ok(value, `Unexpected wait ${frame.name}`);
+      return { jsonValue: async () => value, dispose: async () => {} };
+    },
+    async evaluate(frame, arg) {
+      if (frame === pageCaptureSurfaceStatus) return readyCaptureSurface(1);
+      if (frame === pageSteeringStatus) return { ...status, pointerId: 1 };
+      if (frame === pageSteeringStop) return status;
+      if (frame === pageSteeringInstall) {
+        const first = ++commands === 1;
+        assert.deepEqual(arg.target, first ? approach : plaque);
+        const ack = {
+          active: true, captured: true, hp: first ? 38 : state.player.hp,
+          simTime: first ? 39.281566666666414 : state.challenge.activeSeconds,
+          pos: first ? start : arrival,
+        };
+        // Replay the observed ack damage and movement samples. Run the real
+        // serialized arrival controller against the runtime prompt.
+        state.player = { ...(first ? arrival : plaque), hp: ack.hp };
+        state.challenge.activeSeconds = first ? 46.347966666666885 : ack.simTime + 1;
+        let tick;
+        const context = {
+          window: {
+            dispatchEvent({ type, code }) {
+              assert.equal(code, "KeyE");
+              if (type === "keydown") enterField();
+            },
+          },
+          document: { querySelector: (selector) => selector === "#context"
+            ? { textContent: prompt } : { addEventListener() {} } },
+          dustDiagnostics: () => state,
+          KeyboardEvent: class {
+            constructor(type, options) { Object.assign(this, { type, ...options }); }
+          },
+          setInterval(callback, ms) { if (ms === arg.tickMs) tick = callback; },
+          clearInterval() {},
+          arg: { ...arg, checkTouch: false },
+        };
+        runInNewContext(`(${frame})(arg)`, context);
+        tick();
+        if (state.mode === "playing") {
+          // The unrecognized prompt consumed the 0.5 sim-s arrival wait.
+          state.challenge.activeSeconds += 0.5;
+          tick();
+        }
+        context.arg = "terminal";
+        status = structuredClone(runInNewContext(`(${pageSteeringStop})(arg)`, context));
+        return ack;
+      }
+      if (frame === overlayClickFrame) {
+        const control = arg.selector.match(/data-action="([^"]+)"/)?.[1];
+        assert.ok(["field-focus", "field-inspect", "field-close"].includes(control));
+        if (arg.activate) {
+          if (control === "field-inspect") state.field.state.progress[id] = [step];
+          if (control === "field-close") {
+            state.mode = "playing";
+            state.field.active = undefined;
+          }
+        }
+        return { clicked: true };
+      }
+      if (frame === movementFieldsOf) return frame(state);
+      if (frame === interactionStateFrame && arg?.interactionId === id && state.mode === "playing") {
+        // B5e9's fallback arrived at the first press decision after this burst.
+        state.player.hp = 20;
+        state.challenge.activeSeconds = 49.74776666666712;
+      }
+      return structuredClone(runInNewContext(`(${frame})(arg)`, {
+        arg, dustDiagnostics: () => state, document: { querySelector: () => ({ textContent: prompt }) },
+      }));
+    },
+  };
+
+  await open(page, id);
+  assert.equal(state.player.hp, 38);
+  await inspect(page, step);
+  assert.deepEqual(state.field.state.progress[id], [step]);
+  await action(page, "field-close");
+  // Keep the recorded post-close interval. The field pauses simulation, so
+  // early entry shifts this interval ahead of both recorded damage bursts.
+  state.challenge.activeSeconds += 52.18096666666728 - 50.46446666666717;
+  assert.ok(state.challenge.activeSeconds < 49.74776666666712);
+  await open(page, id, plaque);
+
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  const starts = traces.campaignPollTrace.filter(({ event }) => event === "walkStart");
+  assert.deepEqual(starts.map(({ target, pos, hp }) => [target, pos, hp]), [
+    [approach, start, 80], [plaque, arrival, 38],
+  ]);
+  assert.ok(starts.every(({ supplies }) => supplies.itemsUsed === 1 && supplies.healCharges === 0));
+  const ack = traces.campaignPageTrace.find(({ event }) => event === "walkCommandAck");
+  assert.equal(ack?.hp, 38);
+  assert.deepEqual(ack.pos, start);
+  const fire = traces.campaignPageTrace.find(({ event }) => event === "arrivalInteract");
+  assert.equal(fire?.decision, "fire");
+  assert.equal(fire.actualMode, "field");
+  assert.equal(fire.hp, 38);
 });
 
 test("serialized page controller steers the trusted pointer and guards escort recovery arrival", () => {
