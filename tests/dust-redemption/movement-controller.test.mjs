@@ -2041,13 +2041,34 @@ const b5dxWalk35Start = { x: -8.511, z: 5.171 };
 const b5dxWalk35Target = { x: -13, z: -7 };
 const b5dxWalk35Sim = 64.41;
 
-async function walkWithDelayedAck({ hp }) {
-  let player = { ...b5dxWalk35Start, hp };
+async function walkWithDelayedAck({
+  hp, position = b5dxWalk35Start, target = b5dxWalk35Target, replaySettleDrift = false,
+}) {
+  let player = { ...position, hp };
   let pointerId = null, commands = 0, sim = b5dxWalk35Sim, installed = false;
   let arrivalLatch, installPending = null;
   const events = [];
   const held = new Set();
-  const start = { ...player };
+  let attemptStart = player;
+  const moveHeldKeys = (ms) => {
+    const x = Number(held.has("ArrowRight")) - Number(held.has("ArrowLeft"));
+    const z = Number(held.has("ArrowDown")) - Number(held.has("ArrowUp"));
+    const length = Math.hypot(x, z);
+    if (length) {
+      player = {
+        ...player,
+        x: player.x + x / length * 4 * ms / 1000,
+        z: player.z + z / length * 4 * ms / 1000,
+      };
+    }
+  };
+  const latchArrival = () => {
+    if (Math.hypot(player.x - target.x, player.z - target.z) > 0.06)
+      player = { ...target, hp: player.hp };
+    arrivalLatch = {
+      simTime: sim, hp: player.hp, gap: Math.hypot(player.x - target.x, player.z - target.z),
+    };
+  };
   const page = {
     locator: () => ({
       evaluate: async () => true,
@@ -2065,6 +2086,12 @@ async function walkWithDelayedAck({ hp }) {
         events.push(["key-down", key, Date.now()]);
       },
       async up(key) {
+        // The renderer still applies the held key while key-up is pending
+        // after the arrival latch releases analog pressure.
+        if (replaySettleDrift && arrivalLatch) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          moveHeldKeys(250);
+        }
         assert.ok(held.delete(key));
         events.push(["key-up", key, Date.now()]);
       },
@@ -2075,25 +2102,10 @@ async function walkWithDelayedAck({ hp }) {
     async waitForTimeout(ms) {
       // Real wall wait: the pre-arm loop polls on this, so a fake that
       // returned immediately would spin sim time forward thousands of
-      // times before the 377 ms ack resolved. Held keys move the player
-      // at the fake's 4 m/s wall rate (the conservative
-      // fakeFallbackKeyboard rate), and the sim runs at the B5dw
-      // ack-window rate of 1.77 sim s per 377 ms wall. Once the install
-      // has resolved, the page controller owns movement: a pre-arm wait
-      // still in flight must not nudge the player past the arrival point
-      // the controller just reached (live, its next tick corrects that;
-      // this fake's teleport is one-shot, so it cannot).
+      // times before the 377 ms ack resolved. Before installation, the
+      // fake applies keyboard movement at 4 m/s wall time.
       await new Promise((resolve) => setTimeout(resolve, ms));
-      const x = Number(held.has("ArrowRight")) - Number(held.has("ArrowLeft"));
-      const z = Number(held.has("ArrowDown")) - Number(held.has("ArrowUp"));
-      const length = Math.hypot(x, z);
-      if (length && !installed) {
-        player = {
-          ...player,
-          x: player.x + x / length * 4 * ms / 1000,
-          z: player.z + z / length * 4 * ms / 1000,
-        };
-      }
+      if (!installed) moveHeldKeys(ms);
       sim += ms / 1000 * (1.77 / 0.377);
     },
     async waitForFunction(read) {
@@ -2120,13 +2132,19 @@ async function walkWithDelayedAck({ hp }) {
       if (read === pageSteeringInstall) {
         commands++;
         assert.equal(pointerId, 9);
-        assert.deepEqual(config.target, b5dxWalk35Target);
+        assert.deepEqual(config.target, target);
+        installed = false;
+        arrivalLatch = undefined;
+        attemptStart = player;
+        const commandSim = sim;
         // The B5dw ack: 377 ms wall, 1.77 sim s, captured but not installed.
         installPending = new Promise((resolve) => setTimeout(() => {
           installed = true;
-          sim = Math.max(sim, b5dxWalk35Sim + 1.77);
-          const displacement = Math.hypot(player.x - start.x, player.z - start.z);
-          if (displacement < 0.5) player = { ...player, hp: player.hp - 25 };
+          sim = Math.max(sim, commandSim + 1.77);
+          const displacement = Math.hypot(player.x - attemptStart.x, player.z - attemptStart.z);
+          if (!replaySettleDrift && displacement < 0.5)
+            player = { ...player, hp: player.hp - 25 };
+          if (replaySettleDrift) latchArrival();
           events.push(["ack", Date.now(), displacement, player.hp]);
           resolve({
             active: true, installed: false, captured: true, simTime: sim,
@@ -2136,13 +2154,7 @@ async function walkWithDelayedAck({ hp }) {
         return installPending;
       }
       if (read === pageSteeringStop) return { arrived: true, trace: [] };
-      if (read === movementFieldsOf) {
-        if (installed && !arrivalLatch) {
-          // Replay page steering to the target once the ack has landed.
-          player = { ...b5dxWalk35Target, hp: player.hp };
-          arrivalLatch = { simTime: sim, hp: player.hp, gap: 0 };
-        }
-      }
+      if (read === movementFieldsOf && installed && !arrivalLatch) latchArrival();
       const state = {
         mode: player.hp > 0 ? "playing" : "dead",
         player, challenge: { activeSeconds: sim }, field: {}, camera: 0,
@@ -2154,14 +2166,19 @@ async function walkWithDelayedAck({ hp }) {
       return read === movementFieldsOf ? read(state) : state;
     },
   };
-  await walk(page, b5dxWalk35Target, 0);
-  assert.equal(commands, 1);
-  assert.deepEqual({ x: player.x, z: player.z }, b5dxWalk35Target);
+  try {
+    await walk(page, target, 0);
+  } finally {
+    await releaseSteeringMouse(page);
+  }
+  if (!replaySettleDrift) {
+    assert.equal(commands, 1);
+    assert.deepEqual({ x: player.x, z: player.z }, target);
+  }
   assert.equal(held.size, 0);
   const traces = {};
   attachCampaignWalkTraces(page, traces);
-  await releaseSteeringMouse(page);
-  return { ...traces, events, ackPlayerHp: player.hp };
+  return { ...traces, events, commands, player, ackPlayerHp: player.hp };
 }
 
 test("B5dx critical-hp walk pre-arms keyboard movement and dodges the ack-window burst", { timeout: 8000 }, async () => {
@@ -2193,6 +2210,28 @@ test("B5dx walk above critical hp does not pre-arm and takes the ack-window burs
   const [ackEvent] = events.filter(([name]) => name === "ack");
   assert.equal(ackEvent[2], 0);
   assert.equal(events.filter(([name]) => name === "key-down").length, 0);
+});
+
+const walk38Target = { x: -18, z: -15.2 };
+
+test("B5e8 walk 38 skips the pre-arm when already at the target", { timeout: 8000 }, async () => {
+  const { campaignPageTrace, events, commands, player } = await walkWithDelayedAck({
+    hp: 13, position: { x: -17.98, z: -15.167 }, target: walk38Target, replaySettleDrift: true,
+  });
+  assert.equal(commands, 1);
+  assert.ok(!events.some(([event]) => event === "key-down"));
+  assert.ok(!campaignPageTrace.some(({ event }) => event === "ackWindowPrearm"));
+  assert.ok(Math.hypot(player.x - walk38Target.x, player.z - walk38Target.z) <= 0.3);
+});
+
+test("B5e8 walk 38 pre-arms once and settles on the replan after post-latch drift", { timeout: 8000 }, async () => {
+  const { campaignPageTrace, commands, player } = await walkWithDelayedAck({
+    hp: 13, position: { x: -18.746, z: -15.933 }, target: walk38Target, replaySettleDrift: true,
+  });
+  assert.equal(commands, 2, "post-latch movement must force a settle replan");
+  assert.equal(campaignPageTrace.filter(({ event, keys }) =>
+    event === "ackWindowPrearm" && keys.length > 0).length, 1);
+  assert.ok(Math.hypot(player.x - walk38Target.x, player.z - walk38Target.z) <= 0.3);
 });
 
 async function walkB5dyWalk60Geometry({

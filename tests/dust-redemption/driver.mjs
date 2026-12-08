@@ -2445,12 +2445,13 @@ export function walkStartRow(d, target) {
 
 async function walkRoute(
   p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp, expectInteraction,
+  suppressPrearm = false,
 ) {
   const fieldHealMove = {};
   try {
     return await runWalkRoute(
       p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp,
-      expectInteraction, fieldHealMove,
+      expectInteraction, fieldHealMove, suppressPrearm,
     );
   } finally {
     await fieldHealMove.hold?.stop("walk-ended");
@@ -2459,7 +2460,7 @@ async function walkRoute(
 
 async function runWalkRoute(
   p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp,
-  expectInteraction, fieldHealMove,
+  expectInteraction, fieldHealMove, suppressPrearm,
 ) {
   const wallMs = Date.now();
   const cached = fullSnapshots.get(p);
@@ -3344,7 +3345,7 @@ async function runWalkRoute(
       const prearmAckWindow = async (generation, commandSim, hp) => {
         const waypoint = route[1] ?? route.at(-1);
         const from = d.player;
-        if (!waypoint || !from) return;
+        if (!waypoint || !from || Math.hypot(target.x - from.x, target.z - from.z) <= arrivalTol) return;
         const gap = Math.hypot(waypoint.x - from.x, waypoint.z - from.z);
         const keys = keyboardKeysForVector(
           waypoint.x - from.x, waypoint.z - from.z, d.camera, keyboardSectorOffset,
@@ -3487,7 +3488,7 @@ async function runWalkRoute(
         // page steering when it resolves. The walk joins the pre-arm in
         // walkRoute's finally, so no keys are still held (and its trace
         // row is recorded) by the time the walk returns.
-        if (ackWindowPrearmDecision({ hp: d.player?.hp }) === "prearm")
+        if (!suppressPrearm && ackWindowPrearmDecision({ hp: d.player?.hp }) === "prearm")
           ackPrearmPending = prearmAckWindow(generation, commandSim, d.player.hp);
         void pending.then((command) => {
           if (generation === commandGeneration) clearTimeout(ackWallTimer);
@@ -4197,11 +4198,11 @@ async function runWalkRoute(
         }
       }
     }
-    const replan = async () => {
+    const replan = async (suppressPrearm = false) => {
       try {
         return await walkRoute(
           p, target, radius, replans + 1, onSample, traces, walkId, escortWait,
-          referenceHp, expectInteraction,
+          referenceHp, expectInteraction, suppressPrearm,
         );
       } catch (error) {
         throw withTrace(error);
@@ -4232,7 +4233,7 @@ async function runWalkRoute(
               `native stick release did not settle: ${JSON.stringify({ target, end, player: settled.player, replans })}`,
             ),
           );
-        return replan();
+        return replan(true);
       }
       return;
     }
