@@ -192,7 +192,7 @@ test("B5dc walk 19 detour frees the cargo on the left and sustains eastward move
   assert.equal(detour?.side, "left");
   assert.ok(Math.hypot(detour.point.x - (-13.363), detour.point.z - 0.439) <= 0.1);
   assert.ok(Math.abs(detour.travelled - 0.55) <= 0.05);
-  assert.ok(detour.sustainedEast >= 0.5);
+  assert.ok(detour.sustained >= 0.5);
 });
 
 test("tether cargo lookup selects the nearby mail-onward cargo", () => {

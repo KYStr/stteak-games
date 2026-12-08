@@ -2135,12 +2135,14 @@ export function tetherDetourPoint(options) {
     const scale = Math.min(distance, 0.10) / distance;
     return moveCircle(carried, dx * scale, dz * scale, colliders, 0.25, 23);
   };
-  const east = { x: 1, z: 0 };
-  function checkEast(from, carried) {
+  // Sustained progress is measured along the blocked tangent, not a fixed
+  // compass direction: a northbound walk pins on the same tether geometry.
+  const along = { x: tangent.x / tangentLength, z: tangent.z / tangentLength };
+  function checkSustained(from, carried) {
     let progress = 0;
     for (let step = 0; step < 40; step++) {
-      const moved = playerStep(from, carried, east);
-      const dx = moved.x - from.x;
+      const moved = playerStep(from, carried, along);
+      const dx = (moved.x - from.x) * along.x + (moved.z - from.z) * along.z;
       if (dx < 0.01) break;
       progress += dx;
       from = moved;
@@ -2166,11 +2168,11 @@ export function tetherDetourPoint(options) {
       travelled += distance;
       point = moved;
       carried = followCargo(point, carried);
-      const probe = moveCircle(carried, tangent.x * 0.05, tangent.z * 0.05, colliders, 0.25, 23);
+      const probe = moveCircle(carried, along.x * 0.05, along.z * 0.05, colliders, 0.25, 23);
       if (Math.hypot(probe.x - carried.x, probe.z - carried.z) >= 0.04 && travelled >= 0.5) {
-        const sustainedEast = checkEast(point, carried);
-        if (sustainedEast >= 0.5 && (!best || travelled < best.travelled)) {
-          best = { point, side, travelled, sustainedEast };
+        const sustained = checkSustained(point, carried);
+        if (sustained >= 0.5 && (!best || travelled < best.travelled)) {
+          best = { point, side, travelled, sustained };
         }
         break;
       }
