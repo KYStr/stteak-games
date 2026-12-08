@@ -1162,15 +1162,19 @@ export function nearbyCoverWaypoints(player, enemies, colliders) {
   return coverWaypoints(candidates, enemies, colliders);
 }
 
+export function interactionCoverReachable(player, to, colliders) {
+  return tacticalSegmentClear({
+    from: player, to, colliders, radius: player.handsOccupied ? 0.8 : 0.45,
+    bounds: 22.5,
+  });
+}
+
 export function interactionCoverPoint(player, target, enemies, colliders, nearest = false) {
   const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
   const cost = (point) => distance(player, point) + (nearest ? 0 : distance(point, target));
   const covered = nearbyCoverWaypoints(player, enemies, colliders);
   covered.sort((a, b) => cost(a) - cost(b));
-  const point = covered.find((to) => tacticalSegmentClear({
-    from: player, to, colliders, radius: player.handsOccupied ? 0.8 : 0.45,
-    bounds: 22.5,
-  }));
+  const point = covered.find((to) => interactionCoverReachable(player, to, colliders));
   return point ? { x: point.x, z: point.z } : null;
 }
 

@@ -26,6 +26,7 @@ import {
   coverWaypoints,
   nearbyCoverWaypoints,
   interactionCoverPoint,
+  interactionCoverReachable,
   enemyTelegraphsClear,
   nearestPathPoint,
   shouldPauseForDamage,
@@ -419,16 +420,26 @@ export async function useSupplyIfNeeded(p, guardZone = false, known, movingFirst
   return applied;
 }
 
-export async function coverHopIfExposed(p) {
+export function planCoverHop({ player, enemies, colliders }) {
+  if (!(player?.hp > 0)) return null;
+  const origin = { x: player.x, z: player.z };
+  const point = interactionCoverPoint(player, origin, enemies?.filter((enemy) => enemy.hp > 0), colliders, true);
+  return point && { origin, point };
+}
+
+export async function coverHopIfExposed(p, plannedCover) {
   p = currentPage(p);
   const d = await snapshot(p);
   const { player, enemies, colliders } = d;
   const { hp, x, z } = player;
   const pos = { x, z };
   const evidence = interactionThreatEvidence(enemies);
-  const coverPoint = hp > 0
-    ? interactionCoverPoint(player, pos, enemies?.filter((enemy) => enemy.hp > 0), colliders, true)
-    : null;
+  const plannedPoint = plannedCover?.point;
+  const usePlanned = hp > 0 && plannedPoint &&
+    x === plannedCover.origin.x && z === plannedCover.origin.z &&
+    coverWaypoints([plannedPoint], enemies?.filter((enemy) => enemy.hp > 0), colliders).length > 0 &&
+    interactionCoverReachable(player, plannedPoint, colliders);
+  const coverPoint = usePlanned ? plannedPoint : planCoverHop(d)?.point ?? null;
   const atCover = Boolean(coverPoint && Math.hypot(x - coverPoint.x, z - coverPoint.z) <= 0.06);
   const available = supplyAvailable(d);
   const decision = postFieldCoverDecision({ hp, ...evidence, coverPoint, atCover, supplyAvailable: available });
@@ -436,6 +447,7 @@ export async function coverHopIfExposed(p) {
   traces.poll.append(traces.nextId, [{
     event: "coverHop", simTime: d.challenge?.activeSeconds, hp, pos,
     ...evidence, coverPoint, atCover, supplyAvailable: available, decision,
+    precomputed: Boolean(usePlanned),
   }]);
   if (decision === "cover") await walk(p, coverPoint, 0.06);
   if (decision === "supply") await useSupplyIfNeeded(p, true, d);
@@ -1972,6 +1984,7 @@ export function pageCaptureSurfaceStatus() {
 }
 
 export function pageSteeringStatus() {
+  const diagnostics = typeof dustDiagnostics === "function" ? dustDiagnostics() : undefined;
   const {
     ticks, pressuredTicks, pointerId, stopReason, arrived, arrivalLatch, lastGap, coverPause,
     damageReplans, referenceHp, watchdogDue, lastSim, lastTickWallMs, telegraphCoverDue,
@@ -1989,9 +2002,8 @@ export function pageSteeringStatus() {
     damageReplans: damageReplans ?? 0,
     damageReferenceHp: referenceHp ?? null,
     watchdogDue: Boolean(watchdogDue),
-    simTime: typeof dustDiagnostics === "function"
-      ? dustDiagnostics().challenge?.activeSeconds ?? lastSim
-      : lastSim,
+    mode: diagnostics?.mode,
+    simTime: diagnostics?.challenge?.activeSeconds ?? lastSim,
     lastTickWallMs,
     tickAgeMs: Number.isFinite(lastTickWallMs) ? Date.now() - lastTickWallMs : null,
     telegraphCoverDue: Boolean(telegraphCoverDue),
@@ -2361,6 +2373,10 @@ async function walkRoute(
     ? { ...cached, walkArrivalLatch: null, walkPrompt: "" }
     : await (expectInteraction || replans ? readPlanningState() : snapshot(p));
   const startRow = { ...walkStartRow(d, target), wallMs };
+  const startThreat = interactionThreatEvidence(d.enemies);
+  const startSupplyAvailable = supplyAvailable(d);
+  const criticalHpBypass = d.player?.hp > 0 && d.player.hp <= 25 &&
+    !startSupplyAvailable && (startThreat.exposed || startThreat.telegraph);
   traces.poll.append(walkId, [startRow]);
   const anchorGap = (state) => Math.hypot(state.player.x - target.x, state.player.z - target.z);
   const interactionRadius = expectInteraction?.interactionRadius ?? 1.6;
@@ -2795,7 +2811,7 @@ async function walkRoute(
         neutralizedForOvershoot = false;
       let keyboardWaypointState;
       const pollKeyboard = () => Promise.all([
-        poll(), boundedPromise(p.evaluate(pageSteeringStatus), 1500),
+        poll(), criticalHpBypass ? undefined : boundedPromise(p.evaluate(pageSteeringStatus), 1500),
       ]);
       const keyboardRecoveryTarget = (lookahead) => {
         if (!recoveryKeyboard || !d.player) return null;
@@ -2987,7 +3003,6 @@ async function walkRoute(
       }
     };
     const runPageSteering = async () => {
-      traces.page.append(walkId, [startRow]);
       const arrivalTol = 0.06;
       const monitorTimeoutMs = 1500;
       const ackWallDeadlineMs = 1500;
@@ -3259,16 +3274,18 @@ async function walkRoute(
           timeoutMs: statusRead.timeoutMs,
           simTime: d.challenge.activeSeconds, hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
         }]);
-        return { decision, timedOut: statusRead.timedOut };
+        const outsideField = status?.mode != null && !["playing", "field"].includes(status.mode);
+        return { decision, timedOut: statusRead.timedOut, outsideField };
       };
       let prewarmStatus = await prewarm("initial");
       for (let reads = 1; reads < 3 && prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
         prewarmStatus = await prewarm("retry");
       }
-      if (prewarmStatus.decision === "press") {
+      if (!prewarmStatus.outsideField && prewarmStatus.decision === "press") {
         for (let attempts = 0; attempts < 3; attempts++) {
           const attempt = await attemptCapture("prewarm", commandGeneration);
-          await prewarm("retry");
+          if (attempt?.mode === "dead") break;
+          if ((await prewarm("retry")).outsideField) break;
           if (!attempt || attempt.captured || attempt.inputMethod ||
               !["status-timeout", "canvas-hidden", "pad-hidden", "pad-obstructed", "mode"]
                 .includes(attempt.reason)) break;
@@ -3877,7 +3894,12 @@ async function walkRoute(
     };
     let result;
     try {
-      result = await runPageSteering();
+      traces.page.append(walkId, [startRow]);
+      if (criticalHpBypass) traces.page.append(walkId, [{
+        ...startRow, event: "criticalHpKeyboardBypass",
+        ...startThreat, supplyAvailable: startSupplyAvailable,
+      }]);
+      result = criticalHpBypass ? "fallback" : await runPageSteering();
       if (result === "complete") return;
       if (result === "fallback" || result === "exposure-fallback") {
         pageFallback = true;

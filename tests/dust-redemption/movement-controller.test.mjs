@@ -33,6 +33,8 @@ import {
   supplyAppliedFrame,
   supplyModeReadyFrame,
   useSupplyIfNeeded,
+  coverHopIfExposed,
+  planCoverHop,
   needsSupply,
   attachCampaignWalkTraces,
   escortTraceFields,
@@ -1394,6 +1396,78 @@ test("a walk retries prewarm capture after transient surface status timeouts", a
   ]);
   assert.equal(trace.some(({ event }) =>
     ["captureFailure", "captureRetry", "fallbackKeyState"].includes(event)), false);
+});
+
+test("a dead prewarm capture stops after one attempt without a retry status read", async () => {
+  const trace = await walkWithPrewarm(() => readyCaptureSurface(null, {
+    mode: "dead", element: "#overlay", padHit: false,
+  }), null);
+  assert.deepEqual(trace.filter(({ event }) => event === "captureAttempt")
+    .map(({ phase, mode, reason }) => [phase, mode, reason]), [["prewarm", "dead", "mode"]]);
+  assert.deepEqual(trace.filter(({ event }) => event === "capturePrewarm")
+    .map(({ phase }) => phase), ["initial"]);
+});
+
+test("B5dg post-bypass cover hop uses the pre-decided point and moves before capture or ack", async () => {
+  const start = { x: -11.643899204893291, z: 4.993903178390921 };
+  const target = { x: start.x, z: start.z - 2.5 };
+  const state = {
+    mode: "field", player: { ...start, hp: 20 }, camera: 0,
+    challenge: { activeSeconds: 50.898 }, stats: { itemsUsed: 1 },
+    profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
+    fieldEffects: { healCharges: 0 }, field: { active: "water-bypass" },
+    enemies: [{ x: start.x + 4, z: target.z, hp: 100, shotLineClear: true, windup: 0.5 }],
+    colliders: [{
+      min: { x: start.x + 0.9, y: 0, z: target.z - 0.025 },
+      max: { x: start.x + 1.1, y: 2, z: target.z + 0.025 },
+    }],
+  };
+  const planned = planCoverHop(state);
+  assert.deepEqual(planned, { origin: start, point: target });
+  state.mode = "playing";
+  state.field = {};
+  state.challenge.activeSeconds = 53.59806666666761;
+  const bursts = [];
+  const page = {
+    locator: () => ({ evaluate: async () => true }),
+    async evaluate(read, config) {
+      assert.ok(![pageSteeringStatus, pageCaptureSurfaceStatus, pageSteeringInstall].includes(read),
+        "critical movement must not wait for prewarm or dispatch a walk command");
+      if (read === pageKeyboardBurst) {
+        bursts.push(config.keys);
+        const before = { ...state.player };
+        const displacement = Math.min(config.maxDisplacement, state.player.z - target.z);
+        state.player.z -= displacement;
+        state.challenge.activeSeconds += 0.15;
+        return { before, after: { ...state.player }, displacement, simDelta: 0.15, frames: 2 };
+      }
+      return read === movementFieldsOf ? read(state) : structuredClone(state);
+    },
+  };
+  assert.equal(await coverHopIfExposed(page, planned), "cover");
+  assert.ok(bursts.some((keys) => keys.includes("ArrowUp")));
+  assert.ok(Math.hypot(state.player.x - start.x, state.player.z - start.z) > 0);
+  assert.ok(Math.hypot(state.player.x - target.x, state.player.z - target.z) <= 0.06);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  const hop = traces.campaignPollTrace.find(({ event }) => event === "coverHop");
+  assert.equal(hop.precomputed, true);
+  assert.deepEqual(hop.coverPoint, target);
+  const bypass = traces.campaignPageTrace.find(({ event }) => event === "criticalHpKeyboardBypass");
+  assert.deepEqual(bypass.target, target);
+  assert.equal(bypass.hp, 20);
+  assert.equal(bypass.supplyAvailable, false);
+  assert.equal(bypass.exposed, true);
+  assert.equal(bypass.telegraph, true);
+  assert.ok(!traces.campaignPageTrace.some(({ event }) =>
+    ["capturePrewarm", "captureAttempt", "walkCommand", "walkCommandAck"].includes(event)));
+  state.player = { ...start, hp: 20 };
+  state.colliders = [];
+  assert.equal(await coverHopIfExposed(page, planned), "continue");
+  attachCampaignWalkTraces(page, traces);
+  const staleHop = traces.campaignPollTrace.findLast(({ event }) => event === "coverHop");
+  assert.equal(staleHop.precomputed, false);
+  assert.equal(staleHop.coverPoint, null);
 });
 
 test("a walk sends the page command after three unready prewarm attempts", { timeout: 1000 }, async () => {

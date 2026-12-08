@@ -18,6 +18,7 @@ import {
   supplyTraceFields,
   useSupplyIfNeeded,
   coverHopIfExposed,
+  planCoverHop,
   waitForFieldStep,
   waitForProgress,
   releaseSteeringMouse,
@@ -433,10 +434,11 @@ export async function completeWater(p, route = "retain-bypass") {
   await inspect(p, "trace-pipe");
   await adjust(p, "turn-bypass", 1);
   await action(p, "water-pressure");
+  const plannedCover = planCoverHop(await snapshot(p));
   await choose(p, "bypass-downstream");
   await done(p, "water-bypass");
   await close(p);
-  await coverHopIfExposed(p);
+  await coverHopIfExposed(p, plannedCover);
   await open(p, "water-allocation");
   await adjust(p, "set-clinic", 2);
   await adjust(p, "set-homes", 2);
