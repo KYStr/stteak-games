@@ -2236,6 +2236,7 @@ for (const scenario of ["walk fires at arrival", "open passes the prompt", "open
       field: { tasks: [{ id, position: [target.x, target.z] }] },
       profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
       stats: { itemsUsed: 0 }, enemies: [],
+      render: { bufferWidth: 1920 },
       colliders: [{ id: "cover-3", min: { x: -11, y: 0, z: 0 }, max: { x: -9, y: 1.8, z: 2 } }],
     };
     const exhausted = {
@@ -2243,6 +2244,7 @@ for (const scenario of ["walk fires at arrival", "open passes the prompt", "open
       modeBefore: "playing", modeAfter: "playing", hp: 11, simTime: arrivalSim,
     };
     let tick, installed = false, arrived = false, nodePresses = 0;
+    let viewport = { width: 1280, height: 720 };
     const pageKeys = [];
     const contextPrompt = { textContent: "" };
     const enterField = () => {
@@ -2270,7 +2272,14 @@ for (const scenario of ["walk fires at arrival", "open passes the prompt", "open
     const evaluate = (read, arg) =>
       structuredClone(runInNewContext(`(${read.toString()})(arg)`, { ...globals, arg }));
     const page = {
-      locator: () => ({ evaluate: async () => true }),
+      locator: () => ({
+        evaluate: async () => true,
+        boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+      }),
+      viewportSize: () => viewport,
+      async setViewportSize(size) { viewport = size; },
+      async waitForTimeout() {},
+      async screenshot() {},
       keyboard: {
         async press(key) {
           assert.ok(exhaust, "successful arrival presses E in the page");
