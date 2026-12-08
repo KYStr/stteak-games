@@ -57,6 +57,7 @@ import {
   keyboardWaypointObservation,
   ackLatencyFailureDue,
   ackWallLatencyDue,
+  ackWindowPrearmDecision,
   keyboardAssistDecision,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -2821,6 +2822,10 @@ async function walkRoute(
       };
     };
     const heldKeys = new Set();
+    // B5dx: the in-flight ack-window pre-arm, if any. walkRoute joins it
+    // in its finally (after stopPage bumps the generation, which ends the
+    // pre-arm loop) so the walk never returns with keys still held.
+    let ackPrearmPending;
     let keyGap = null;
     let keyboardMsPerMeter = 45;
     let lastKeyboardBurst = null;
@@ -3259,6 +3264,70 @@ async function walkRoute(
         markCaptureFailure();
       };
       let stallBaseline, reinstalledForStall = false;
+      // B5dx: at critical hp, hold keyboard movement toward the first route
+      // waypoint while the page-steering install ack is pending. The ack
+      // itself is fast in wall time (255-840 ms across B5ds/B5du/B5dw) but
+      // the sim runs ~5x wall, so the window costs 0.77-3.18 sim s standing
+      // still — exactly the window guard windups resolve in (B5dw walk 35:
+      // 25 hp in 1.77 sim s). Keyboard input goes through the CDP Input
+      // domain, not the Runtime.evaluate queue the install ack waits on, so
+      // it can move the player off the locked aim point during the wait.
+      // Best-effort only: any failure is traced and the walk proceeds on
+      // the normal page-steering path. Bounded to one hold per command, at
+      // most 1000 ms wall (below the 1500 ms ack-overdue assist), and the
+      // keys are shared through heldKeys so a concurrent keyboard fallback
+      // can never double-release them; walkRoute joins the pre-arm before
+      // the walk returns.
+      const ackWindowPrearmWallCapMs = 1000;
+      const prearmAckWindow = async (generation, commandSim, hp) => {
+        const waypoint = route[1] ?? route.at(-1);
+        const from = d.player;
+        if (!waypoint || !from) return;
+        const gap = Math.hypot(waypoint.x - from.x, waypoint.z - from.z);
+        const keys = keyboardKeysForVector(
+          waypoint.x - from.x, waypoint.z - from.z, d.camera, keyboardSectorOffset,
+        );
+        const startedWallMs = Date.now();
+        let reason = "no-keys";
+        // Share the walk's heldKeys bookkeeping with keyBurst/releaseKeys:
+        // a watchdog fallback can start a keyBurst while these keys are
+        // held, and every key must be released exactly once. Only take
+        // ownership of keys this pre-arm pressed; release only keys still
+        // in heldKeys (a concurrent releaseKeys may have freed them first).
+        const owned = [];
+        if (keys.length) {
+          try {
+            for (const key of keys) {
+              if (heldKeys.has(key)) continue;
+              await p.keyboard.down(key);
+              heldKeys.add(key);
+              owned.push(key);
+            }
+            reason = "ack-arrived";
+            while (generation === commandGeneration && !ack &&
+                Date.now() - startedWallMs < ackWindowPrearmWallCapMs) {
+              await p.waitForTimeout(25);
+            }
+            if (!ack)
+              reason = generation !== commandGeneration ? "superseded" : "wall-cap";
+          } catch {
+            reason = "error";
+          } finally {
+            await Promise.allSettled(owned.map(async (key) => {
+              if (!heldKeys.has(key)) return;
+              try {
+                await p.keyboard.up(key);
+              } finally {
+                heldKeys.delete(key);
+              }
+            }));
+          }
+        }
+        traces.page.append(walkId, [{
+          event: "ackWindowPrearm", reason, simTime: commandSim, hp, keys, gap,
+          holdWallMs: Date.now() - startedWallMs,
+        }]);
+      };
       const commandPath = (reinstall = false, captureReinstall = false) => {
         stallBaseline = undefined;
         if (!reinstall) reinstalledForStall = false;
@@ -3343,6 +3412,14 @@ async function walkRoute(
         }]);
         const install = p.evaluate(pageSteeringInstall, config);
         const pending = boundedPromise(install, 2 * monitorTimeoutMs);
+        // B5dx: do not stand still on the locked aim point while the ack
+        // is pending at critical hp — pre-arm keyboard movement now, in
+        // parallel with the install evaluate; the ack handler takes over
+        // page steering when it resolves. The walk joins the pre-arm in
+        // walkRoute's finally, so no keys are still held (and its trace
+        // row is recorded) by the time the walk returns.
+        if (ackWindowPrearmDecision({ hp: d.player?.hp }) === "prearm")
+          ackPrearmPending = prearmAckWindow(generation, commandSim, d.player.hp);
         void pending.then((command) => {
           if (generation === commandGeneration) clearTimeout(ackWallTimer);
           if (!command) {
@@ -4031,6 +4108,10 @@ async function walkRoute(
       try {
         await stopPage("released");
       } finally {
+        // Join the B5dx pre-arm before releasing keys: stopPage bumped
+        // the generation, so the pre-arm loop has exited and its keys are
+        // released and traced by the time this returns.
+        if (ackPrearmPending) await ackPrearmPending.catch(() => {});
         try {
           await releaseKeys();
         } finally {

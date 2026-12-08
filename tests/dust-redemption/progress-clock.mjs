@@ -851,6 +851,19 @@ export function ackLatencyFailureDue(commandedAtSim, simTime, ackArrived) {
     simTime - commandedAtSim >= 2;
 }
 
+// B5dx: at critical hp the walk-command ack window is where guard shots
+// land (B5dw walk 35: 25 hp in a 1.77 sim s window; walks 31/33 lost 18/24 hp
+// in theirs, while hp was flat once moving after the ack). A guard windup
+// locks its aim point at the player's position when the windup starts and
+// the shot only hits if the player box is still on that line when it
+// resolves (game.js updateEnemies), so a stationary player is hit and a
+// moving player dodges. The driver therefore pre-arms keyboard movement
+// while the ack is pending instead of standing on the locked aim point.
+// The 25 hp threshold is the B5dj/B5dh critical-hp threshold.
+export function ackWindowPrearmDecision({ hp } = {}) {
+  return Number.isFinite(hp) && hp > 0 && hp <= 25 ? "prearm" : null;
+}
+
 export function ackWallLatencyDue(commandSentWallMs, nowMs, ackArrived, pressured = false, deadlineMs = 1500) {
   return !ackArrived && !pressured && Number.isFinite(commandSentWallMs) &&
     Number.isFinite(nowMs) && Number.isFinite(deadlineMs) && nowMs - commandSentWallMs >= deadlineMs;

@@ -80,6 +80,7 @@ import {
   keyboardWaypointObservation,
   ackLatencyFailureDue,
   ackWallLatencyDue,
+  ackWindowPrearmDecision,
   keyboardAssistDecision,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -843,6 +844,16 @@ test("a missing install acknowledgement fails after two simulation seconds", () 
   assert.equal(ackLatencyFailureDue(10, 13, true), false);
   assert.equal(ackLatencyFailureDue(10, undefined, false), false);
   assert.equal(ackLatencyFailureDue(Infinity, 12, false), false);
+});
+
+test("the ack-window pre-arm fires only at critical hp", () => {
+  // B5dx: the B5dj/B5dh critical-hp threshold (25). At 25 the B5dw walk-35
+  // drink leaves exactly enough hp for one guard shot to matter; above it
+  // the walk survives the ack window without pre-arming.
+  for (const hp of [1, 5, 14, 25]) assert.equal(ackWindowPrearmDecision({ hp }), "prearm");
+  for (const hp of [0, 26, 62, 82, undefined, NaN, Infinity])
+    assert.equal(ackWindowPrearmDecision({ hp }), null);
+  assert.equal(ackWindowPrearmDecision(), null);
 });
 
 test("the wall deadline requires an unacknowledged command without pressure", () => {
@@ -2010,6 +2021,172 @@ test("three consecutive stalled assist bursts hand the walk to keyboard fallback
   assert.equal(bursts, 3);
   assert.deepEqual(stops, ["fallback"]);
   assert.ok(fallbackBursts > 0);
+});
+
+// B5dx replay: the exact B5dw walk-35 geometry. Walk 35 started at
+// (-8.511, 5.171) with hp 5, drank to 25, and died inside the 1.77 sim s /
+// 377 ms wall ack window (25 hp bled, zero displacement). The guard model
+// below reproduces the game rule (game.js updateEnemies): a windup locks
+// its aim point at the player's position when it starts, and the shot only
+// hits if the player box is still on that line when it resolves — so a
+// player who moves >= 0.5 m off the locked point during the window dodges,
+// and a stationary one takes the 25 hp burst.
+const b5dxWalk35Start = { x: -8.511, z: 5.171 };
+const b5dxWalk35Target = { x: -13, z: -7 };
+const b5dxWalk35Sim = 64.41;
+
+async function walkWithDelayedAck({ hp }) {
+  let player = { ...b5dxWalk35Start, hp };
+  let pointerId = null, commands = 0, sim = b5dxWalk35Sim, installed = false;
+  let arrivalLatch, installPending = null;
+  const events = [];
+  const held = new Set();
+  const start = { ...player };
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: {
+      move: async () => {},
+      down: async () => { pointerId = 9; },
+      up: async () => { pointerId = null; },
+    },
+    keyboard: {
+      async down(key) {
+        assert.match(key, /^Arrow/);
+        held.add(key);
+        events.push(["key-down", key, Date.now()]);
+      },
+      async up(key) {
+        assert.ok(held.delete(key));
+        events.push(["key-up", key, Date.now()]);
+      },
+      async press() {
+        assert.fail("no supply press is expected on the B5dx replay leg");
+      },
+    },
+    async waitForTimeout(ms) {
+      // Real wall wait: the pre-arm loop polls on this, so a fake that
+      // returned immediately would spin sim time forward thousands of
+      // times before the 377 ms ack resolved. Held keys move the player
+      // at the fake's 4 m/s wall rate (the conservative
+      // fakeFallbackKeyboard rate), and the sim runs at the B5dw
+      // ack-window rate of 1.77 sim s per 377 ms wall. Once the install
+      // has resolved, the page controller owns movement: a pre-arm wait
+      // still in flight must not nudge the player past the arrival point
+      // the controller just reached (live, its next tick corrects that;
+      // this fake's teleport is one-shot, so it cannot).
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      const x = Number(held.has("ArrowRight")) - Number(held.has("ArrowLeft"));
+      const z = Number(held.has("ArrowDown")) - Number(held.has("ArrowUp"));
+      const length = Math.hypot(x, z);
+      if (length && !installed) {
+        player = {
+          ...player,
+          x: player.x + x / length * 4 * ms / 1000,
+          z: player.z + z / length * 4 * ms / 1000,
+        };
+      }
+      sim += ms / 1000 * (1.77 / 0.377);
+    },
+    async waitForFunction(read) {
+      if (read === pageSteeringMonitorReady)
+        return { jsonValue: async () => true, dispose: async () => {} };
+      assert.fail(`unexpected waitForFunction predicate: ${read?.name ?? read}`);
+    },
+    async evaluate(read, config) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(pointerId);
+      // Live, the monitor's evaluates queue behind the pending install
+      // evaluate (B5dw walk 35: zero poll samples between walkCommand and
+      // walkCommandAck), so the pressure watchdog cannot fire inside the
+      // ack window. Gate the monitor reads on the install the same way.
+      if (installPending && (read === pageSteeringStatus || read === movementFieldsOf))
+        await installPending;
+      if (read === pageSteeringStatus)
+        // Live, the controller's tick() runs synchronously inside the
+        // install (pointer captured), so pressuredTicks is already > 0 by
+        // the time the ack is delivered and the pressure watchdog does not
+        // fire on a healthy install — even after a 1.77 sim s ack window.
+        return { mode: "playing", ticks: 5, pointerId, arrivalLatch, pressuredTicks: installed ? 3 : 0 };
+      if (read === pageSteeringInstall) {
+        commands++;
+        assert.equal(pointerId, 9);
+        assert.deepEqual(config.target, b5dxWalk35Target);
+        // The B5dw ack: 377 ms wall, 1.77 sim s, captured but not installed.
+        installPending = new Promise((resolve) => setTimeout(() => {
+          installed = true;
+          sim = Math.max(sim, b5dxWalk35Sim + 1.77);
+          const displacement = Math.hypot(player.x - start.x, player.z - start.z);
+          if (displacement < 0.5) player = { ...player, hp: player.hp - 25 };
+          events.push(["ack", Date.now(), displacement, player.hp]);
+          resolve({
+            active: true, installed: false, captured: true, simTime: sim,
+            hp: player.hp, pos: { x: player.x, z: player.z },
+          });
+        }, 377));
+        return installPending;
+      }
+      if (read === pageSteeringStop) return { arrived: true, trace: [] };
+      if (read === movementFieldsOf) {
+        if (installed && !arrivalLatch) {
+          // Replay page steering to the target once the ack has landed.
+          player = { ...b5dxWalk35Target, hp: player.hp };
+          arrivalLatch = { simTime: sim, hp: player.hp, gap: 0 };
+        }
+      }
+      const state = {
+        mode: player.hp > 0 ? "playing" : "dead",
+        player, challenge: { activeSeconds: sim }, field: {}, camera: 0,
+        stats: { itemsUsed: 1 }, colliders: [],
+        profile: { equipment: { item: "medkit" }, inventory: { medkit: 0 } },
+        fieldEffects: { healCharges: 0 },
+        enemies: [{ x: -8, z: 3, hp: 100, shotLineClear: true, windup: 0.5 }],
+      };
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+  await walk(page, b5dxWalk35Target, 0);
+  assert.equal(commands, 1);
+  assert.deepEqual({ x: player.x, z: player.z }, b5dxWalk35Target);
+  assert.equal(held.size, 0);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  await releaseSteeringMouse(page);
+  return { ...traces, events, ackPlayerHp: player.hp };
+}
+
+test("B5dx critical-hp walk pre-arms keyboard movement and dodges the ack-window burst", { timeout: 8000 }, async () => {
+  const { campaignPageTrace, events, ackPlayerHp } = await walkWithDelayedAck({ hp: 25 });
+  const [prearm] = campaignPageTrace.filter(({ event }) => event === "ackWindowPrearm");
+  assert.equal(prearm?.reason, "ack-arrived");
+  assert.equal(prearm.hp, 25);
+  assert.ok(prearm.keys.length > 0);
+  assert.ok(prearm.gap > 0);
+  assert.ok(prearm.holdWallMs > 0);
+  const ack = campaignPageTrace.find(({ event }) => event === "walkCommandAck");
+  assert.equal(ack?.hp, 25);
+  assert.ok(Math.abs(ack.ackLatencySim - 1.77) < 0.05);
+  const [ackEvent] = events.filter(([name]) => name === "ack");
+  assert.ok(ackEvent[2] >= 0.5, `displacement at ack ${ackEvent[2]} should clear the locked aim point`);
+  assert.equal(ackEvent[3], 25);
+  assert.equal(ackPlayerHp, 25);
+  const firstKeyDown = events.find(([name]) => name === "key-down");
+  assert.ok(firstKeyDown && firstKeyDown[2] < ackEvent[1], "keys must be held before the ack resolves");
+  assert.ok(events.some(([name]) => name === "key-up"));
+});
+
+test("B5dx walk above critical hp does not pre-arm and takes the ack-window burst", { timeout: 8000 }, async () => {
+  const { campaignPageTrace, events } = await walkWithDelayedAck({ hp: 82 });
+  assert.equal(campaignPageTrace.some(({ event }) => event === "ackWindowPrearm"), false);
+  const ack = campaignPageTrace.find(({ event }) => event === "walkCommandAck");
+  assert.equal(ack?.hp, 57);
+  assert.ok(Math.abs(ack.ackLatencySim - 1.77) < 0.05);
+  const [ackEvent] = events.filter(([name]) => name === "ack");
+  assert.equal(ackEvent[2], 0);
+  assert.equal(events.filter(([name]) => name === "key-down").length, 0);
 });
 
 function declinedPageSteering(read) {
