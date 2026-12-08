@@ -8,7 +8,7 @@ import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
 import { SAFE_INSPECT_GAP } from "./inspect-recovery.mjs";
 import { moveCircle } from "../../games/dust-redemption/physics.js";
 import { tetherPosition } from "../../games/dust-redemption/cargo-tether.js";
-import { open } from "./campaign.mjs";
+import { FIELD_TASK_PROMPTS, open } from "./campaign.mjs";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
@@ -3112,6 +3112,82 @@ for (const scenario of ["walk fires at arrival", "open passes the prompt", "open
     }
   });
 }
+
+test("B5e3 walk 59 fires signal-earth on the arrival tick at 44 HP", () => {
+  const id = "signal-earth";
+  const anchor = { x: -13, z: 12 };
+  const end = { x: -11.7, z: 12 };
+  const player = { x: -11.704, z: 11.963, hp: 44 };
+  const simTime = 45.45;
+  const prompt = "E　先接地，再接電源";
+  const diagnostics = { mode: "playing", player, camera: 0, challenge: { activeSeconds: simTime } };
+  const keys = [];
+  let tick;
+  const pad = { addEventListener() {} };
+  const globals = {
+    window: {
+      dispatchEvent({ type, code }) {
+        keys.push({ type, code, hp: diagnostics.player.hp, simTime: diagnostics.challenge.activeSeconds });
+        if (type === "keyup" && code === "KeyE") diagnostics.mode = "field";
+      },
+    },
+    document: { querySelector: (selector) => selector === "#context" ? { textContent: prompt } : pad },
+    dustDiagnostics: () => diagnostics,
+    KeyboardEvent: class {
+      constructor(type, options) { Object.assign(this, { type, ...options }); }
+    },
+    setInterval(callback, ms) { if (ms === 50) tick = callback; },
+    clearInterval() {},
+  };
+  const evaluate = (fn, arg) =>
+    runInNewContext(`(${fn.toString()})(arg)`, { ...globals, arg });
+  evaluate(pageSteeringInstall, {
+    walkId: 59,
+    route: [anchor, end],
+    target: end,
+    arrivalTol: 0.06,
+    tickMs: 50,
+    steeringSource: steeringDecision.toString(),
+    coverExposureSource: coverExposure.toString(),
+    coverPauseSource: canHoldCoverPause.toString(),
+    telegraphsClearSource: enemyTelegraphsClear.toString(),
+    arrivalInteractSource: arrivalInteractDecision.toString(),
+    expectInteraction: {
+      id, modes: ["field"], promptTitles: FIELD_TASK_PROMPTS.get(id), anchor,
+      radius: interactionApproachRadius(), interactionRadius: 1.6,
+    },
+  });
+  tick();
+  const { stopReason, arrived, arrivalLatch, trace, ticks } = evaluate(pageSteeringStop, "terminal");
+  const fire = trace.find(({ event }) => event === "arrivalInteract");
+  assert.equal(stopReason, "arrived", `walk 59 stop: ${stopReason}, arrival interaction: ${fire?.decision ?? "none"}`);
+  assert.equal(arrived, true);
+  assert.equal(ticks, 1);
+  assert.equal(arrivalLatch.simTime, simTime);
+  assert.equal(arrivalLatch.hp, 44);
+  assert.equal(Number(arrivalLatch.gap.toFixed(3)), 0.037);
+  assert.equal(fire?.decision, "fire");
+  assert.equal(fire.actualMode, "field");
+  assert.equal(fire.id, id);
+  assert.equal(fire.prompt, prompt);
+  assert.equal(fire.simTime, simTime);
+  assert.equal(fire.hp, 44);
+  assert.deepEqual(keys, [
+    { type: "keydown", code: "KeyE", hp: 44, simTime },
+    { type: "keyup", code: "KeyE", hp: 44, simTime },
+  ]);
+});
+
+test("B5e3 signal field prompt lookup supplies both arrival titles", () => {
+  for (const [id, title] of [
+    ["signal-earth", "先接地，再接電源"],
+    ["signal-patch", "接通兩段電報線"],
+  ]) {
+    const promptTitles = FIELD_TASK_PROMPTS.get(id);
+    assert.deepEqual(promptTitles, [title]);
+    assert.equal(arrivalInteractDecision({ id, modes: ["field"], promptTitles }, `E　${title}`, 0), "fire");
+  }
+});
 
 test("serialized page controller steers the trusted pointer and guards escort recovery arrival", () => {
   const events = [];

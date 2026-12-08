@@ -283,11 +283,13 @@ async function go(p, position, r = 0.4) {
     r,
   );
 }
-// Broken-water task titles from expansion-content.js.
-const FIELD_TASK_PROMPTS = new Map([
+// Field task titles from expansion-content.js.
+export const FIELD_TASK_PROMPTS = new Map([
   ["water-bypass", ["把壓力導向修補旁通"]],
   ["water-allocation", ["轉動三個配水輪"]],
   ["water-reserve", ["決定維修槽的最後一桶"]],
+  ["signal-earth", ["先接地，再接電源"]],
+  ["signal-patch", ["接通兩段電報線"]],
 ]);
 
 export async function open(
