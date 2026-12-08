@@ -74,6 +74,8 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { planTacticalPath } from "../../games/dust-redemption/enemy-tactics.js";
+import { moveCircle } from "../../games/dust-redemption/physics.js";
+import { tetherPosition } from "../../games/dust-redemption/cargo-tether.js";
 export const port = Number(process.env.DUST_PORT ?? 8102);
 assert.ok(
   Number.isInteger(port) && port >= 1 && port <= 65535,
@@ -2083,6 +2085,100 @@ function walkPlanningFrame(walkId) {
   };
 }
 
+function finitePoint(point) {
+  return Number.isFinite(point?.x) && Number.isFinite(point?.z);
+}
+
+export function tetherCargoPosition(field, player, reach = 1.8) {
+  if (!Array.isArray(field?.tasks) || !finitePoint(player) ||
+      !Number.isFinite(reach) || reach <= 0) return null;
+  let nearest = null;
+  let nearestDistance = Infinity;
+  for (const task of field.tasks) {
+    const cargo = task?.cargo;
+    if (!finitePoint(cargo)) continue;
+    const distance = Math.hypot(cargo.x - player.x, cargo.z - player.z);
+    if (distance <= reach + 0.2 && distance < nearestDistance) {
+      nearest = { x: cargo.x, z: cargo.z };
+      nearestDistance = distance;
+    }
+  }
+  return nearest;
+}
+
+export function tetherDetourPoint(options) {
+  const {
+    player, cargo, tangent, colliders, reach = 1.8, carryOffset = { x: 0, z: -0.7 },
+  } = options ?? {};
+  if (!finitePoint(player) || !finitePoint(cargo) || !finitePoint(tangent) ||
+      !finitePoint(carryOffset) || !Number.isFinite(reach) || reach <= 0 ||
+      !Array.isArray(colliders) || !colliders.length ||
+      Array.from(colliders).some((box) => !finitePoint(box?.min) || !finitePoint(box?.max) ||
+        box.min.x > box.max.x || box.min.z > box.max.z)) return null;
+  const tangentLength = Math.hypot(tangent.x, tangent.z);
+  if (!tangentLength || !Number.isFinite(tangentLength)) return null;
+  const cargoDx = cargo.x - player.x, cargoDz = cargo.z - player.z;
+  const cargoDistance = Math.hypot(cargoDx, cargoDz);
+  if (!Number.isFinite(cargoDistance)) return null;
+  const toCargo = { x: cargoDx / (cargoDistance || 1), z: cargoDz / (cargoDistance || 1) };
+
+  const playerStep = (from, carried, heading) => {
+    const proposed = { x: from.x + heading.x * 0.05, z: from.z + heading.z * 0.05 };
+    const limited = tetherPosition(from, proposed, carried, reach);
+    return moveCircle(from, limited.x - from.x, limited.z - from.z, colliders, 0.34, 23);
+  };
+  const followCargo = (carrier, carried) => {
+    const dx = carrier.x + carryOffset.x - carried.x;
+    const dz = carrier.z + carryOffset.z - carried.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance <= 0.001) return carried;
+    const scale = Math.min(distance, 0.10) / distance;
+    return moveCircle(carried, dx * scale, dz * scale, colliders, 0.25, 23);
+  };
+  const east = { x: 1, z: 0 };
+  function checkEast(from, carried) {
+    let progress = 0;
+    for (let step = 0; step < 40; step++) {
+      const moved = playerStep(from, carried, east);
+      const dx = moved.x - from.x;
+      if (dx < 0.01) break;
+      progress += dx;
+      from = moved;
+      carried = followCargo(from, carried);
+      if (progress >= 0.5) break;
+    }
+    return progress;
+  }
+
+  let best = null;
+  for (const { side, perp } of [
+    { side: "left", perp: { x: -tangent.z, z: tangent.x } },
+    { side: "right", perp: { x: tangent.z, z: -tangent.x } },
+  ]) {
+    const dx = perp.x + toCargo.x, dz = perp.z + toCargo.z;
+    const length = Math.hypot(dx, dz);
+    const heading = length < 1e-6 ? toCargo : { x: dx / length, z: dz / length };
+    let point = player, carried = cargo, travelled = 0;
+    for (let step = 0; step < 40; step++) {
+      const moved = playerStep(point, carried, heading);
+      const distance = Math.hypot(moved.x - point.x, moved.z - point.z);
+      if (distance < 1e-9) break;
+      travelled += distance;
+      point = moved;
+      carried = followCargo(point, carried);
+      const probe = moveCircle(carried, tangent.x * 0.05, tangent.z * 0.05, colliders, 0.25, 23);
+      if (Math.hypot(probe.x - carried.x, probe.z - carried.z) >= 0.04 && travelled >= 0.5) {
+        const sustainedEast = checkEast(point, carried);
+        if (sustainedEast >= 0.5 && (!best || travelled < best.travelled)) {
+          best = { point, side, travelled, sustainedEast };
+        }
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 function planWalk(d, target, radius, {
   coverOnly = false, coverPoints = [], inflateAround, inflateHalfExtent = 0.9, fromPoint,
 } = {}) {
@@ -2897,6 +2993,8 @@ async function walkRoute(
       let ackOverdue, ackOverdueSignal, ackOverdueElapsedMs, lastFreshSampleWallMs;
       let firstMonitor = true, pageDamageSeen = 0;
       let recoveryBacktrack;
+      let lastStuckPoint, identicalStuckCount = 0;
+      let detourSidesTried = new Set();
       let ack, captureInput, capturePending, captureFailure;
       let capturePresses = 0, captureCycle = 0, captureReinstalled = false;
       let captureAttempts = 0, captureStatusTimeouts = 0;
@@ -3323,8 +3421,40 @@ async function walkRoute(
               `Native movement stalled after replanning: ${JSON.stringify({ player: full.player, target, colliders: full.colliders })}`,
             );
           }
-          const stage = due?.kind === "replan" ? due.stage + 1 : 0;
+          let stage = due?.kind === "replan" ? due.stage + 1 : 0;
           const stuckPoint = due?.pos ?? status.stuckPoint;
+          let recovery = due || status.stuckDue ? { stage, stuckPoint } : undefined;
+          if ((due || status.stuckDue) && stuckPoint) {
+            const distance = lastStuckPoint
+              ? Math.hypot(stuckPoint.x - lastStuckPoint.x, stuckPoint.z - lastStuckPoint.z)
+              : Infinity;
+            if (distance <= 0.5) identicalStuckCount++;
+            else if (distance > 2) {
+              identicalStuckCount = 0;
+              detourSidesTried = new Set();
+            }
+            lastStuckPoint = { ...stuckPoint };
+            if (identicalStuckCount >= 1 && detourSidesTried.size < 2) {
+              const full = await snapshot(p);
+              const reach = full.field?.traversal?.type === "push" ? 2.6 : 1.8;
+              const cargo = tetherCargoPosition(full.field, full.player, reach);
+              if (cargo && full.colliders?.length && route?.length >= 2) {
+                const nearest = nearestPathPoint(route, stuckPoint);
+                const tangent = nearest && slideDirection(route, nearest.segment);
+                const detour = tetherDetourPoint({
+                  player: full.player, cargo, tangent, colliders: full.colliders, reach,
+                });
+                if (detour && !detourSidesTried.has(detour.side)) {
+                  detourSidesTried.add(detour.side);
+                  stage = 0;
+                  recovery = {
+                    stage, stuckPoint, backtrackPoint: detour.point, detour: true,
+                    detourSide: detour.side, detourTravelled: detour.travelled,
+                  };
+                }
+              }
+            }
+          }
           if (stage >= 2) {
             recoveryKeyboard = { stage: 2, startPos: stuckPoint, simTime: due.simTime };
             await stopPage("fallback");
@@ -3335,8 +3465,9 @@ async function walkRoute(
             }]);
             return { result: "fallback" };
           }
-          const recovery = due || status.stuckDue ? { stage, stuckPoint } : undefined;
-          if (recovery?.stage === 0) recoveryBacktrack = backtrackPoint(route, stuckPoint);
+          if (recovery?.stage === 0 && !recovery.detour) {
+            recoveryBacktrack = backtrackPoint(route, stuckPoint);
+          }
           if (stage === 1) {
             recovery.backtrackPoint = recoveryBacktrack ?? backtrackPoint(route, stuckPoint);
           }
@@ -3359,6 +3490,10 @@ async function walkRoute(
             stuckPoint, recovery: status.stuckRecoveries, stage,
             displacement: due?.displacement ?? 0,
             ...(stage === 1 && { backtrackPoint: recovery.backtrackPoint }),
+            ...(recovery.detour && {
+              detourPoint: recovery.backtrackPoint, detourSide: recovery.detourSide,
+              detourTravelled: recovery.detourTravelled,
+            }),
             inflationHalfExtent: recoveryInflationHalfExtent(stage),
           }]);
           if (status.damageCoverDue) traces.page.append(walkId, [{

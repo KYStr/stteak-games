@@ -4,9 +4,13 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
+import { moveCircle } from "../../games/dust-redemption/physics.js";
+import { tetherPosition } from "../../games/dust-redemption/cargo-tether.js";
 import { persistWalkTraces } from "./runner-session.mjs";
 import {
   movementFieldsOf,
+  tetherCargoPosition,
+  tetherDetourPoint,
   currentPage,
   snapshot,
   url,
@@ -157,6 +161,61 @@ test("stuck recovery requires sustained pressure without movement and is bounded
   assert.equal(stuckDecision(null, nearby, 12, 1, 0), null);
   assert.equal(stuckDecision(anchor, nearby, 12, 1, 2), "slide");
   assert.equal(stuckDecision(anchor, nearby, 12, 1, 3), "exhausted");
+});
+
+const walk19Pin = {
+  player: { x: -12.904336358756067, z: 0.13500003266483748 },
+  cargo: { x: -14.562648753914292, z: -0.5649999673351659 },
+  tangent: { x: 1, z: 0 },
+  colliders: [
+    { id: "clinic-handoff-gate-left-post", min: { x: -14.30, z: -1.22 }, max: { x: -14.10, z: -0.78 } },
+    { id: "clinic-handoff-gate-right-post", min: { x: -11.90, z: -1.22 }, max: { x: -11.70, z: -0.78 } },
+    { id: "clinic-handoff-gate", min: { x: -14.10, z: -1.20 }, max: { x: -11.90, z: -0.72 } },
+    { id: "receiving-south-0", min: { x: -15.59, z: -1.08 }, max: { x: -14.02, z: -0.92 } },
+    { id: "receiving-south-1", min: { x: -11.98, z: -1.08 }, max: { x: -10.02, z: -0.92 } },
+    { id: "receiving-west", min: { x: -15.58, z: -7.09 }, max: { x: -15.42, z: -0.92 } },
+    { id: "cover-4", min: { x: -0.50, z: 0.30 }, max: { x: 2.50, z: 1.70 } },
+  ],
+};
+
+test("B5dc walk 19 tether and post block both eastward probes", () => {
+  const { player, cargo, colliders } = walk19Pin;
+  const limited = tetherPosition(player, { x: player.x + 0.05, z: player.z }, cargo, 1.8);
+  const moved = moveCircle(player, limited.x - player.x, limited.z - player.z, colliders, 0.34, 23);
+  // The recorded player position has about 2e-11 m of residual tether slack.
+  assert.ok(Math.hypot(moved.x - player.x, moved.z - player.z) < 1e-9);
+  assert.deepEqual(moveCircle(cargo, 0.05, 0, colliders, 0.25, 23), cargo);
+});
+
+test("B5dc walk 19 detour frees the cargo on the left and sustains eastward movement", () => {
+  const detour = tetherDetourPoint(walk19Pin);
+  assert.equal(detour?.side, "left");
+  assert.ok(Math.hypot(detour.point.x - (-13.363), detour.point.z - 0.439) <= 0.1);
+  assert.ok(Math.abs(detour.travelled - 0.55) <= 0.05);
+  assert.ok(detour.sustainedEast >= 0.5);
+});
+
+test("tether cargo lookup selects the nearby mail-onward cargo", () => {
+  const { player, cargo } = walk19Pin;
+  const unload = { id: "mail-unload", cargo: { x: -9.32, z: -3.95 } };
+  const onward = { id: "mail-onward", cargo };
+  assert.deepEqual(tetherCargoPosition({ tasks: [unload, onward] }, player), cargo);
+  assert.equal(tetherCargoPosition({ tasks: [unload] }, player), null);
+});
+
+test("tether detour requires cargo and rejects two blocked headings", () => {
+  assert.equal(tetherDetourPoint({ ...walk19Pin, cargo: null }), null);
+  assert.equal(tetherDetourPoint({ ...walk19Pin, cargo: undefined }), null);
+  // Each interior face is one player radius from the center, leaving no step.
+  const colliders = [
+    { min: { x: -1, z: -1 }, max: { x: -0.34, z: 1 } },
+    { min: { x: 0.34, z: -1 }, max: { x: 1, z: 1 } },
+    { min: { x: -1, z: -1 }, max: { x: 1, z: -0.34 } },
+    { min: { x: -1, z: 0.34 }, max: { x: 1, z: 1 } },
+  ];
+  assert.equal(tetherDetourPoint({
+    player: { x: 0, z: 0 }, cargo: { x: -0.15, z: 0 }, tangent: walk19Pin.tangent, colliders,
+  }), null);
 });
 
 test("wall slide follows the selected path segment tangent", () => {
