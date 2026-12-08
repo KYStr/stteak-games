@@ -1,5 +1,10 @@
 import { decideCombatAction, flankCandidates } from "./combat-driver.mjs";
 import { completeOnward } from "./onward.mjs";
+import {
+  approachInspectAnchor,
+  inspectRecovery,
+  needsInspectReposition,
+} from "./inspect-recovery.mjs";
 import assert from "node:assert/strict";
 import {
   walk,
@@ -285,34 +290,69 @@ async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
   assert.equal((await snapshot(p)).field.active, id);
   await captureWork(p, id);
 }
+async function repositionForInspect(p, id, anchor) {
+  await close(p);
+  const reached = await approachInspectAnchor({
+    anchor,
+    player: (await snapshot(p)).player,
+    walkTo: async (target, radius) => {
+      try {
+        await walk(p, target, radius);
+      } catch (error) {
+        if (
+          !(error instanceof NoReachableRouteError) &&
+          !error.message.startsWith("Native movement stalled after replanning:")
+        ) throw error;
+      }
+      return (await snapshot(p)).player;
+    },
+  });
+  if (!reached) return false;
+  await p.keyboard.press("KeyE");
+  await mode(p, "field");
+  assert.equal((await snapshot(p)).field.active, id, "Reopened inspection task");
+  return true;
+}
+
 async function inspect(p, step) {
-  const acquired = async () => {
-    const d = await snapshot(p);
-    return d.field.state.progress[d.field.active]?.includes(step);
-  };
-  await action(p, "field-focus", `[data-step="${step}"]`);
-  await waitForFieldStep(p, step);
-  await action(p, "field-inspect", `[data-step="${step}"]`);
-  if (await acquired()) return;
-  const refusal = await p.locator("#overlay").innerText();
-  if (/背面/.test(refusal)) {
-    for (let i = 0; i < 4; i++)
-      await action(p, "field-view", '[data-delta="1"]');
-    await waitForFieldStep(p, step);
-    await action(p, "field-inspect", `[data-step="${step}"]`);
-  } else if (/距離太遠/.test(refusal)) {
-    const d = await snapshot(p),
-      task = d.field.tasks.find((t) => t.id === d.field.active);
-    await action(p, "field-close");
-    await walk(p, { x: task.position.x, z: task.position.z }, 1.2);
-    await p.keyboard.press("KeyE");
-    await action(p, "field-focus", `[data-step="${step}"]`);
-    await waitForFieldStep(p, step);
-    await action(p, "field-inspect", `[data-step="${step}"]`);
+  const selector = `[data-step="${step}"]`;
+  let state = await snapshot(p);
+  const id = state.field.active;
+  const anchor = state.field.tasks.find((task) => task.id === id).position;
+  let refusal = "";
+  let rotateView = false;
+  let canInspect = true;
+
+  if (needsInspectReposition(state.player, anchor)) {
+    canInspect = await repositionForInspect(p, id, anchor);
   }
-  assert.ok(
-    await acquired(),
-    `Inspection ${step} refused: ${await p.locator("#overlay").innerText()}\n${JSON.stringify((await snapshot(p)).field)}`,
+
+  for (let attempt = 1; canInspect; attempt++) {
+    await action(p, "field-focus", selector);
+    // Focusing resets the view angle, including after a distance reposition.
+    if (rotateView) {
+      for (let i = 0; i < 4; i++)
+        await action(p, "field-view", '[data-delta="1"]');
+    }
+    await waitForFieldStep(p, step);
+    await action(p, "field-inspect", selector);
+    state = await snapshot(p);
+    if (state.field.state.progress[id]?.includes(step)) return;
+
+    const messages = await p.locator("#overlay .field-message").allTextContents();
+    refusal = messages[0] ?? "";
+    const recovery = inspectRecovery(refusal, attempt);
+    if (recovery === "stop") break;
+    if (recovery === "reposition") {
+      canInspect = await repositionForInspect(p, id, anchor);
+    } else {
+      rotateView = !rotateView;
+    }
+  }
+
+  const reason = canInspect ? "" : " (could not walk closer to the task anchor)";
+  assert.fail(
+    `Inspection ${step} refused${reason}: ${refusal || await p.locator("#overlay").innerText()}\n${JSON.stringify((await snapshot(p)).field)}`,
   );
 }
 
