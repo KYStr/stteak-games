@@ -342,9 +342,35 @@ export function supplyModeReadyFrame(startSim) {
     d.challenge?.activeSeconds - startSim >= 2;
 }
 
-async function pressSupply(p) {
+// Only a live planning read for walk-start supply carries this marker.
+const freshWalkSupplyFocus = Symbol("freshWalkSupplyFocus");
+
+function knownSupplyBefore(known) {
+  const { player, mode, mission, field, challenge, stats, profile, fieldEffects,
+    [freshWalkSupplyFocus]: focus, walkPrompt } = known ?? {};
+  const supplies = {
+    itemsUsed: stats?.itemsUsed,
+    medicine: profile?.supplies?.medicine,
+    medkit: profile?.inventory?.medkit,
+    item: profile?.equipment?.item,
+    healCharges: fieldEffects?.healCharges,
+  };
+  // Body and canvas already accept game keys. Other focus targets need the blur.
+  if (mode !== "playing" || !(player?.hp > 0) || supplies.itemsUsed !== 0 ||
+      (supplies.item === "medkit" && !(supplies.medkit > 0)) ||
+      !["BODY", "CANVAS"].includes(focus) ||
+      [mission, field?.onward?.index, challenge?.activeSeconds, player.x, player.z,
+        walkPrompt, ...Object.values(supplies)].includes(undefined)) return;
+  return {
+    mode, mission, onward: field.onward.index, hp: player.hp, simTime: challenge.activeSeconds,
+    pos: { x: player.x, z: player.z }, focus, prompt: walkPrompt.trim(), matched: true,
+    interactionId: undefined, supplies,
+  };
+}
+
+async function pressSupply(p, known) {
   p = currentPage(p);
-  let before = await p.evaluate(interactionStateFrame, { blur: true });
+  let before = knownSupplyBefore(known) ?? await p.evaluate(interactionStateFrame, { blur: true });
   const initialMode = before.mode;
   const skipped = (pressOutcome) => ({ applied: false, state: before, initialMode, pressOutcome });
   if (before.mode !== "playing" && before.mode !== "dead" &&
@@ -398,7 +424,7 @@ export async function useSupplyIfNeeded(p, guardZone = false, known, movingFirst
   const due = supplyThresholdMet(hp, item === "medkit", guardZone || supplyThreatened(d.enemies));
   const available = supplyAvailable(d);
   const traces = campaignTraces(p);
-  const press = due && available && !movingFirst ? await pressSupply(p) : undefined;
+  const press = due && available && !movingFirst ? await pressSupply(p, known) : undefined;
   const row = {
     simTime: d.challenge?.activeSeconds,
     hp,
@@ -2094,6 +2120,7 @@ function walkPlanningFrame(walkId) {
     ...dustDiagnostics(),
     walkArrivalLatch: state?.walkId === walkId ? state.arrivalLatch : null,
     walkPrompt: document.querySelector("#context")?.textContent ?? "",
+    walkSupplyFocus: document.activeElement?.tagName,
   };
 }
 
@@ -2363,15 +2390,15 @@ async function walkRoute(
   const useCache =
     !expectInteraction && replans === 0 && pad?.touch !== false && cached?.mode === "playing" &&
     cached.player && Array.isArray(cached.colliders);
-  const readPlanningState = async () => {
+  const readPlanningState = async (forSupply = false) => {
     const state = await p.evaluate(walkPlanningFrame, walkId);
-    const { walkArrivalLatch, walkPrompt, ...baseState } = state;
+    const { walkArrivalLatch, walkPrompt, walkSupplyFocus, ...baseState } = state;
     fullSnapshots.set(p, baseState);
-    return state;
+    return { ...baseState, walkArrivalLatch, walkPrompt, ...(forSupply && { [freshWalkSupplyFocus]: walkSupplyFocus }) };
   };
   let d = useCache
     ? { ...cached, walkArrivalLatch: null, walkPrompt: "" }
-    : await (expectInteraction || replans ? readPlanningState() : snapshot(p));
+    : await readPlanningState(true);
   const startRow = { ...walkStartRow(d, target), wallMs };
   const startThreat = interactionThreatEvidence(d.enemies);
   const startSupplyAvailable = supplyAvailable(d);
@@ -2463,41 +2490,154 @@ async function walkRoute(
     );
     return;
   }
-  referenceHp ??= d.player?.hp;
-  let initialPlan;
-  let promptBypass = false;
-  for (let attempt = 0;; attempt++) {
-    initialPlan = await planToAnchor(
-      d, replans ? "retry" : "initial", replans ? [] : undefined, target, undefined, promptBypass,
-    );
-    if (!initialPlan.outcome) break;
-    const redispatch = initialPlanRedispatchDecision({
-      decision: initialPlan.decision,
-      gap: initialPlan.state.player ? anchorGap(initialPlan.state) : undefined,
-      radius,
-      attempt,
+  const monitorTimeoutMs = 1500;
+  let commandGeneration = 0, capturePresses = 0;
+  const boundedEvaluate = async (read, timeoutMs = monitorTimeoutMs) => {
+    const started = Date.now();
+    const value = await boundedPromise(p.evaluate(read), timeoutMs);
+    const elapsedMs = Date.now() - started;
+    return { value, elapsedMs, timeoutMs, timedOut: value === undefined };
+  };
+  const attemptCapture = async (phase, generation, monitorCycle, prewarmState) => {
+    const surfaceRead = await boundedEvaluate(pageCaptureSurfaceStatus);
+    if (generation !== commandGeneration) return;
+    const surface = surfaceRead.value;
+    const state = prewarmState ?? d;
+    const reason = captureReadinessDecision(surface);
+    const row = {
+      event: "captureAttempt", phase, ...(monitorCycle === undefined ? {} : { monitorCycle }),
+      mode: surface?.mode ?? state.mode ?? null, element: surface?.element ?? null,
+      pointerId: surface?.pointerId ?? null, captured: false, inputMethod: null,
+      canvasVisible: surface?.canvasVisible ?? false, padVisible: surface?.padVisible ?? false,
+      padHit: surface?.padHit ?? false, point: surface?.point ?? null,
+      padRect: surface?.padRect ?? null, stopReason: surface?.stopReason ?? null,
+      surfaceElapsedMs: surfaceRead.elapsedMs, surfaceTimedOut: surfaceRead.timedOut,
+      timeoutMs: surfaceRead.timeoutMs, reason, simTime: state.challenge.activeSeconds,
+    };
+    if (reason !== "ready") {
+      traces.page.append(walkId, [row]);
+      return row;
+    }
+    if (surface.stopReason === "missing") {
+      row.reason = "controller-missing";
+      traces.page.append(walkId, [row]);
+      return row;
+    }
+    if (surface.pointerId == null) {
+      await releaseSteeringMouse(p);
+      if (generation !== commandGeneration) return;
+      capturePresses++;
+      row.inputMethod = await pressSteeringMouse(p, surface.point);
+    }
+    const [statusRead, verifiedRead] = await Promise.all([
+      boundedEvaluate(pageSteeringStatus),
+      boundedEvaluate(pageCaptureSurfaceStatus),
+    ]);
+    const verification = captureVerificationDecision({
+      status: statusRead.value, surface: verifiedRead.value, mode: (prewarmState ?? d).mode,
     });
-    if (redispatch === "complete") return;
-    assert.equal(redispatch, "redispatch", "initial walk plan cancelled before dispatch");
-    promptBypass = true;
-    tracePlanning("walkPlanRedispatch", initialPlan.state, "initial", {
-      decision: initialPlan.decision,
-      attempt: attempt + 1,
-      promptBypass,
-    });
-    d = await readPlanningState();
+    row.mode = verification.mode;
+    row.pointerId = verification.pointerId;
+    row.captured = verification.captured;
+    row.reason = verification.reason;
+    row.statusElapsedMs = statusRead.elapsedMs;
+    row.statusTimedOut = statusRead.timedOut;
+    row.verifiedSurfaceElapsedMs = verifiedRead.elapsedMs;
+    row.verifiedSurfaceTimedOut = verifiedRead.timedOut;
+    row.verifiedElement = verifiedRead.value?.element ?? null;
+    traces.page.append(walkId, [row]);
+    return row;
+  };
+  const runPrewarm = async (state, boundedPrewarm) => {
+    const prewarm = async (phase) => {
+      const statusRead = await boundedEvaluate(pageSteeringStatus);
+      const status = statusRead.value;
+      const decision = capturePrewarmDecision(status);
+      traces.page.append(walkId, [{
+        event: "capturePrewarm", phase, decision, pointerId: status?.pointerId ?? null,
+        statusElapsedMs: statusRead.elapsedMs, statusTimedOut: statusRead.timedOut,
+        timeoutMs: statusRead.timeoutMs,
+        simTime: state.challenge.activeSeconds, hp: state.player.hp, pos: { x: state.player.x, z: state.player.z },
+      }]);
+      const outsideField = status?.mode != null && !["playing", "field"].includes(status.mode);
+      return { decision, timedOut: statusRead.timedOut, outsideField };
+    };
+    let prewarmStatus = await prewarm("initial");
+    for (let reads = 1; !boundedPrewarm && reads < 3 && prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
+      prewarmStatus = await prewarm("retry");
+    }
+    if (!prewarmStatus.outsideField && prewarmStatus.decision === "press") {
+      for (let attempts = 0; attempts < 3; attempts++) {
+        const attempt = await attemptCapture("prewarm", commandGeneration, undefined, state);
+        if (attempt?.mode === "dead" || boundedPrewarm ||
+            !attempt || attempt.captured || attempt.inputMethod) break;
+        if ((await prewarm("retry")).outsideField) break;
+        if (!["status-timeout", "canvas-hidden", "pad-hidden", "pad-obstructed", "mode"]
+              .includes(attempt.reason)) break;
+      }
+    }
+  };
+  let prewarmPending;
+  if (pad?.touch !== false) {
+    traces.page.append(walkId, [startRow]);
+    if (criticalHpBypass) traces.page.append(walkId, [{
+      ...startRow, event: "criticalHpBoundedPrewarm",
+      ...startThreat, supplyAvailable: startSupplyAvailable,
+    }]);
+    prewarmPending = runPrewarm(d, criticalHpBypass);
+    prewarmPending.catch(() => {});
   }
-  let { path, coverRoute } = initialPlan;
-  d = initialPlan.state;
-  const from = d.player;
-  traces.poll.append(walkId, [{
-    event: "coverRoute", simTime: d.challenge?.activeSeconds, hp: from.hp, ...coverRoute,
-  }]);
+
+  let path, coverRoute, from, route, walkCoverPoints;
   const moveBeforeSupply = () => coverRoute.reason === "no-lower-exposure-route" && d.player.hp < 25;
-  await useSupplyIfNeeded(p, coverRoute.routed, d, moveBeforeSupply());
-  if (!useCache && !pad) {
-    const touch = await p.locator("body").evaluate((el) => el.classList.contains("touch"));
-    touchPads.set(p, pad = { touch });
+  let setupReady = false;
+  try {
+    referenceHp ??= d.player?.hp;
+    let initialPlan;
+    let promptBypass = false;
+    for (let attempt = 0;; attempt++) {
+      initialPlan = await planToAnchor(
+        d, replans ? "retry" : "initial", replans ? [] : undefined, target, undefined, promptBypass,
+      );
+      if (!initialPlan.outcome) break;
+      const redispatch = initialPlanRedispatchDecision({
+        decision: initialPlan.decision,
+        gap: initialPlan.state.player ? anchorGap(initialPlan.state) : undefined,
+        radius,
+        attempt,
+      });
+      if (redispatch === "complete") return;
+      assert.equal(redispatch, "redispatch", "initial walk plan cancelled before dispatch");
+      promptBypass = true;
+      tracePlanning("walkPlanRedispatch", initialPlan.state, "initial", {
+        decision: initialPlan.decision,
+        attempt: attempt + 1,
+        promptBypass,
+      });
+      d = await readPlanningState(true);
+    }
+    ({ path, coverRoute } = initialPlan);
+    d = initialPlan.state;
+    from = d.player;
+    traces.poll.append(walkId, [{
+      event: "coverRoute", simTime: d.challenge?.activeSeconds, hp: from.hp, ...coverRoute,
+    }]);
+    await useSupplyIfNeeded(p, coverRoute.routed, d, moveBeforeSupply());
+    delete d[freshWalkSupplyFocus];
+    if (!useCache && !pad) {
+      const touch = await p.locator("body").evaluate((el) => el.classList.contains("touch"));
+      touchPads.set(p, pad = { touch });
+    }
+    if (pad?.touch !== false) {
+      route = [path[0], ...subdividePath(path)];
+      walkCoverPoints = coverWaypoints(route, d.enemies, d.colliders);
+      setupReady = true;
+    }
+  } finally {
+    if (!setupReady && prewarmPending) {
+      await prewarmPending.catch(() => {});
+      if (capturePresses) await releaseSteeringMouse(p).catch(() => {});
+    }
   }
   if (pad?.touch !== false) {
     let retry = false, simCycleEMA, lastPollSim;
@@ -2505,8 +2645,6 @@ async function walkRoute(
     let pageInstalled = false, pageTrace, pageFallback = false;
     // The onward corner callback reads colliders, so onSample walks use full polls.
     const sample = onSample ? snapshot : movementSnapshot;
-    let route = [path[0], ...subdividePath(path)];
-    let walkCoverPoints = coverWaypoints(route, d.enemies, d.colliders);
     let end = route.at(-1);
     let budgetRoute = route;
     let escortDecision;
@@ -2790,7 +2928,7 @@ async function walkRoute(
       if (Math.hypot(previous.x - d.player.x, previous.z - d.player.z) > 0.05)
         await keyBurst(previous, 500);
     };
-    let commandGeneration = 0, ackWallTimer;
+    let ackWallTimer;
     const stopPage = async (reason) => {
       commandGeneration++;
       clearTimeout(ackWallTimer);
@@ -3002,9 +3140,8 @@ async function walkRoute(
         if (burst.arrived) return "complete";
       }
     };
-    const runPageSteering = async ({ boundedPrewarm = false } = {}) => {
+    const runPageSteering = async () => {
       const arrivalTol = 0.06;
-      const monitorTimeoutMs = 1500;
       const ackWallDeadlineMs = 1500;
       let commandedAtSim, lastInterventionSim, recordedPressure;
       let ackOverdue, ackOverdueSignal, ackOverdueElapsedMs, lastFreshSampleWallMs;
@@ -3013,64 +3150,9 @@ async function walkRoute(
       let lastStuckPoint, identicalStuckCount = 0;
       let detourSidesTried = new Set();
       let ack, captureInput, capturePending, captureFailure;
-      let capturePresses = 0, captureCycle = 0, captureReinstalled = false;
+      let captureCycle = 0, captureReinstalled = false;
       let captureAttempts = 0, captureStatusTimeouts = 0;
       let readinessDeadline;
-      const boundedEvaluate = async (read, timeoutMs = monitorTimeoutMs) => {
-        const started = Date.now();
-        const value = await boundedPromise(p.evaluate(read), timeoutMs);
-        const elapsedMs = Date.now() - started;
-        return { value, elapsedMs, timeoutMs, timedOut: value === undefined };
-      };
-      const attemptCapture = async (phase, generation, monitorCycle) => {
-        const surfaceRead = await boundedEvaluate(pageCaptureSurfaceStatus);
-        if (generation !== commandGeneration) return;
-        const surface = surfaceRead.value;
-        const reason = captureReadinessDecision(surface);
-        const row = {
-          event: "captureAttempt", phase, ...(monitorCycle === undefined ? {} : { monitorCycle }),
-          mode: surface?.mode ?? d.mode ?? null, element: surface?.element ?? null,
-          pointerId: surface?.pointerId ?? null, captured: false, inputMethod: null,
-          canvasVisible: surface?.canvasVisible ?? false, padVisible: surface?.padVisible ?? false,
-          padHit: surface?.padHit ?? false, point: surface?.point ?? null,
-          padRect: surface?.padRect ?? null, stopReason: surface?.stopReason ?? null,
-          surfaceElapsedMs: surfaceRead.elapsedMs, surfaceTimedOut: surfaceRead.timedOut,
-          timeoutMs: surfaceRead.timeoutMs, reason, simTime: d.challenge.activeSeconds,
-        };
-        if (reason !== "ready") {
-          traces.page.append(walkId, [row]);
-          return row;
-        }
-        if (surface.stopReason === "missing") {
-          row.reason = "controller-missing";
-          traces.page.append(walkId, [row]);
-          return row;
-        }
-        if (surface.pointerId == null) {
-          await releaseSteeringMouse(p);
-          if (generation !== commandGeneration) return;
-          capturePresses++;
-          row.inputMethod = await pressSteeringMouse(p, surface.point);
-        }
-        const [statusRead, verifiedRead] = await Promise.all([
-          boundedEvaluate(pageSteeringStatus),
-          boundedEvaluate(pageCaptureSurfaceStatus),
-        ]);
-        const verification = captureVerificationDecision({
-          status: statusRead.value, surface: verifiedRead.value, mode: d.mode,
-        });
-        row.mode = verification.mode;
-        row.pointerId = verification.pointerId;
-        row.captured = verification.captured;
-        row.reason = verification.reason;
-        row.statusElapsedMs = statusRead.elapsedMs;
-        row.statusTimedOut = statusRead.timedOut;
-        row.verifiedSurfaceElapsedMs = verifiedRead.elapsedMs;
-        row.verifiedSurfaceTimedOut = verifiedRead.timedOut;
-        row.verifiedElement = verifiedRead.value?.element ?? null;
-        traces.page.append(walkId, [row]);
-        return row;
-      };
       const startCapture = (phase, generation, monitorCycle) => {
         if (captureInput) return captureInput;
         captureAttempts++;
@@ -3264,33 +3346,7 @@ async function walkRoute(
           return ack.reason === "keyboard" ? "keyboard" : "fallback";
         }
       };
-      const prewarm = async (phase) => {
-        const statusRead = await boundedEvaluate(pageSteeringStatus);
-        const status = statusRead.value;
-        const decision = capturePrewarmDecision(status);
-        traces.page.append(walkId, [{
-          event: "capturePrewarm", phase, decision, pointerId: status?.pointerId ?? null,
-          statusElapsedMs: statusRead.elapsedMs, statusTimedOut: statusRead.timedOut,
-          timeoutMs: statusRead.timeoutMs,
-          simTime: d.challenge.activeSeconds, hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
-        }]);
-        const outsideField = status?.mode != null && !["playing", "field"].includes(status.mode);
-        return { decision, timedOut: statusRead.timedOut, outsideField };
-      };
-      let prewarmStatus = await prewarm("initial");
-      for (let reads = 1; !boundedPrewarm && reads < 3 && prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
-        prewarmStatus = await prewarm("retry");
-      }
-      if (!prewarmStatus.outsideField && prewarmStatus.decision === "press") {
-        for (let attempts = 0; attempts < 3; attempts++) {
-          const attempt = await attemptCapture("prewarm", commandGeneration);
-          if (attempt?.mode === "dead" || boundedPrewarm) break;
-          if ((await prewarm("retry")).outsideField) break;
-          if (!attempt || attempt.captured || attempt.inputMethod ||
-              !["status-timeout", "canvas-hidden", "pad-hidden", "pad-obstructed", "mode"]
-                .includes(attempt.reason)) break;
-        }
-      }
+      await prewarmPending;
       commandPath();
 
       const assertArrivalInteraction = (status) => {
@@ -3894,12 +3950,7 @@ async function walkRoute(
     };
     let result;
     try {
-      traces.page.append(walkId, [startRow]);
-      if (criticalHpBypass) traces.page.append(walkId, [{
-        ...startRow, event: "criticalHpBoundedPrewarm",
-        ...startThreat, supplyAvailable: startSupplyAvailable,
-      }]);
-      result = await runPageSteering({ boundedPrewarm: criticalHpBypass });
+      result = await runPageSteering();
       if (result === "complete") return;
       if (result === "fallback" || result === "exposure-fallback") {
         pageFallback = true;
@@ -3975,19 +4026,19 @@ async function walkRoute(
       return;
     }
   }
-  const route = [];
+  const keyboardRoute = [];
   for (let i = 1; i < path.length; i++) {
     const a = path[i - 1],
       b = path[i],
       n = Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / 0.75);
     for (let j = 1; j <= n; j++)
-      route.push({
+      keyboardRoute.push({
         x: a.x + ((b.x - a.x) * j) / n,
         z: a.z + ((b.z - a.z) * j) / n,
       });
   }
-  for (const waypoint of route) {
-    const preciseArrival = expectInteraction?.requireAnchor && waypoint === route.at(-1);
+  for (const waypoint of keyboardRoute) {
+    const preciseArrival = expectInteraction?.requireAnchor && waypoint === keyboardRoute.at(-1);
     let tries = 0;
     const clock = new ProgressClock({
       label: "keyboard movement",

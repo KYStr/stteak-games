@@ -1394,8 +1394,200 @@ test("a walk pre-warms an existing controller before sending the page command", 
   const trace = await walkWithPrewarm(readyCaptureSurface, 9);
   assert.deepEqual(trace.filter((row) => row.event === "capturePrewarm")
     .map(({ phase, decision, pointerId }) => [phase, decision, pointerId]),
-  [["initial", "press", null], ["retry", "confirmed", 9]]);
+  [["initial", "press", null]]);
+  assert.deepEqual(trace.filter(({ event }) => event === "captureAttempt")
+    .map(({ phase, mode, captured, pointerId }) => [phase, mode, captured, pointerId]),
+  [["prewarm", "playing", true, 9]]);
   assert.equal(trace.some((row) => row.event === "captureRetry"), false);
+});
+
+const b5doWalk32Start = { x: -13.614435706643052, z: -7.629132682202325 };
+const b5doWalk32Target = { x: -13, z: 5 };
+const b5doWalk32Sim = 33.49866666666627;
+
+function b5doWalk32Page({ incompletePlanningState, unreachable, verificationError } = {}) {
+  // The ford is blocked and the walk ends beside the bypass collider.
+  const colliders = [
+    [-24.05, -0.895, -14.85, 0.895],
+    [-14.9, -0.8, -11.1, 0.8],
+    [-11.15, -0.895, -9.75, 0.895],
+    [-10.695, -4.75, -8.905, 0.05],
+    [-9.85, -5.595, 0.05, -3.805],
+    [-0.895, -4.75, 0.895, 0.05],
+    [-0.05, -0.895, 10.15, 0.895],
+    [13.85, -0.895, 24.05, 0.895],
+    [-11, 0, -9, 2],
+    [-13.6, 4.4, -12.4, 5.6],
+  ].map(([left, near, right, far]) => ({
+    min: { x: left, y: 0, z: near }, max: { x: right, y: 1.5, z: far },
+  }));
+  const state = {
+    mode: "playing", mission: "broken-water", player: { ...b5doWalk32Start, hp: 31 }, camera: 0,
+    challenge: { activeSeconds: b5doWalk32Sim }, field: { onward: { index: 0 } },
+    stats: { itemsUsed: 0 }, fieldEffects: { healCharges: 0 },
+    profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 }, supplies: { medicine: 0 } },
+    enemies: [{ x: -7.6, z: 0.3, hp: 90, shotLineClear: true, windup: 0 }],
+    colliders,
+  };
+  const events = [];
+  const globals = {
+    dustDiagnostics: () => structuredClone(state),
+    document: {
+      activeElement: { tagName: "CANVAS" },
+      querySelector: () => ({ textContent: "" }),
+    },
+  };
+  let turn, started = false, setupTurns = 0, pointerId = null, route, arrivalLatch;
+  // Concurrent CDP calls share a turn. At 0.55 sim seconds per turn, the
+  // recorded 6.15-second setup spans about 11 turns of burst damage.
+  const nextTurn = () => turn ??= new Promise((resolve) => setImmediate(() => {
+    turn = undefined;
+    if (started && !route) {
+      state.challenge.activeSeconds += 0.55;
+      state.player.hp -= [0, 5, 6][setupTurns++ % 3];
+    }
+    resolve();
+  }));
+  const page = {
+    locator: () => ({ evaluate: async () => { await nextTurn(); return true; } }),
+    mouse: {
+      async move() {},
+      async down() { events.push("mouse-down"); pointerId = 1; },
+      async up() { events.push("mouse-up"); pointerId = null; },
+    },
+    keyboard: {
+      async press(key) {
+        assert.equal(key, "KeyF");
+        events.push("supply-press");
+        await nextTurn();
+        state.player.hp += 31;
+        state.stats.itemsUsed++;
+      },
+    },
+    async waitForFunction(read, arg) {
+      if (read === supplyAppliedFrame) {
+        await nextTurn();
+        await nextTurn();
+        assert.equal(read(arg, state), true);
+        return { jsonValue: async () => true, dispose: async () => {} };
+      }
+      assert.equal(read, pageSteeringMonitorReady);
+      return { dispose: async () => {} };
+    },
+    async evaluate(read, arg) {
+      const event = read === interactionStateFrame
+        ? (arg?.blur ? "supply-before" : "supply-after")
+        : read.name;
+      events.push(event);
+      await nextTurn();
+      if (read.name === "walkPlanningFrame" || !read.name) {
+        const planning = read.name === "walkPlanningFrame";
+        const frame = structuredClone(runInNewContext(`(${read})`, globals)(arg));
+        started = true;
+        if (planning && incompletePlanningState) delete frame.profile.supplies.medicine;
+        if (planning && unreachable) {
+          frame.colliders = [{
+            min: { x: -22, y: 0, z: 1 },
+            max: { x: -6, y: 2, z: 10 },
+          }];
+        }
+        return frame;
+      }
+      if (read === interactionStateFrame) {
+        const frame = structuredClone(runInNewContext(`(${read})`, globals)(arg));
+        events.push(`${event}-done`);
+        return frame;
+      }
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(pointerId);
+      if (read === pageSteeringStatus) {
+        if (pointerId && verificationError) throw verificationError;
+        return { mode: "playing", ticks: 5, pointerId, arrivalLatch };
+      }
+      if (read === pageSteeringInstall) {
+        assert.equal(pointerId, 1);
+        route = arg.route;
+        return {
+          active: true, installed: true, captured: true, simTime: state.challenge.activeSeconds,
+          hp: state.player.hp, pos: { x: state.player.x, z: state.player.z },
+        };
+      }
+      if (read === movementFieldsOf) {
+        // Replay movement after the setup window using the installed route.
+        const arrived = simulatePageSteering(route, [], state.player).at(-1);
+        state.player = { ...arrived.player, hp: state.player.hp };
+        state.challenge.activeSeconds += arrived.sim;
+        arrivalLatch = { simTime: state.challenge.activeSeconds, hp: state.player.hp, gap: arrived.gap };
+        return read(state);
+      }
+      assert.equal(read, pageSteeringStop);
+      return { trace: [] };
+    },
+  };
+  return { page, state, events };
+}
+
+test("B5do walk 32 overlaps setup, verifies capture once, and reaches the bypass with HP to spare", async () => {
+  const { page, state, events } = b5doWalk32Page();
+  await walk(page, b5doWalk32Target);
+  const setup = events.slice(0, events.indexOf("pageSteeringInstall"));
+  assert.equal(setup[0], "walkPlanningFrame");
+  assert.equal(setup[1], "pageSteeringStatus");
+  assert.ok(setup.indexOf("supply-press") < setup.lastIndexOf("pageSteeringStatus"));
+  assert.ok(setup.lastIndexOf("pageSteeringStatus") < setup.indexOf("supply-after-done"));
+  assert.equal(setup.filter((event) => event === "pageSteeringStatus").length, 2);
+  assert.equal(events.includes("supply-before"), false);
+  const trace = {};
+  attachCampaignWalkTraces(page, trace);
+  assert.deepEqual(trace.campaignPageTrace.filter(({ event }) => event === "capturePrewarm")
+    .map(({ phase, decision }) => [phase, decision]), [["initial", "press"]]);
+  assert.deepEqual(trace.campaignPageTrace.filter(({ event }) => event === "captureAttempt")
+    .map(({ phase, mode, captured, pointerId }) => [phase, mode, captured, pointerId]),
+  [["prewarm", "playing", true, 1]]);
+  const [{ walkId, ...use }] = trace.campaignPollTrace.filter(({ event }) => event === "supplyUse");
+  const supplies = { itemsUsed: 0, medicine: 0, medkit: 1, item: "medkit", healCharges: 0 };
+  assert.deepEqual(use, {
+    mode: "playing", mission: "broken-water", onward: 0, hp: 31, simTime: b5doWalk32Sim,
+    pos: b5doWalk32Start, focus: "CANVAS", prompt: "", matched: true, interactionId: undefined,
+    supplies, event: "supplyUse", applied: true, suppliesAfter: { ...supplies, itemsUsed: 1 },
+  });
+  assert.ok(Math.hypot(state.player.x - b5doWalk32Target.x, state.player.z - b5doWalk32Target.z) <= 1.6);
+  assert.ok(state.player.hp >= 20 + 10, `arrival HP ${state.player.hp} should beat B5do's 20 by at least 10`);
+  await releaseSteeringMouse(page);
+});
+
+test("B5do walk 32 reads supply state before pressing when known state is absent", async () => {
+  const { page, events } = b5doWalk32Page();
+  assert.equal(await useSupplyIfNeeded(page, true), true);
+  assert.ok(events.includes("supply-before"));
+  assert.ok(events.indexOf("supply-before-done") < events.indexOf("supply-press"));
+});
+
+test("B5do walk 32 rechecks stale supply state before pressing", async () => {
+  const { page, state, events } = b5doWalk32Page();
+  const known = await snapshot(page);
+  state.stats.itemsUsed = 1;
+  assert.equal(await useSupplyIfNeeded(page, true, known), false);
+  assert.ok(events.includes("supply-before"));
+  assert.equal(events.includes("supply-press"), false);
+  assert.equal(interactionTrace(page).find(({ event }) => event === "supplyDecision").pressOutcome,
+    "already-used-before-press");
+});
+
+test("B5do walk 32 rechecks supply state when the fresh planning read lacks a trace field", async () => {
+  const { page, events } = b5doWalk32Page({ incompletePlanningState: true });
+  await walk(page, b5doWalk32Target);
+  assert.ok(events.includes("supply-before"));
+  assert.ok(events.indexOf("supply-before-done") < events.indexOf("supply-press"));
+  const [use] = interactionTrace(page).filter(({ event }) => event === "supplyUse");
+  assert.equal(use.supplies.medicine, 0);
+  await releaseSteeringMouse(page);
+});
+
+test("failed walk planning settles in-flight prewarm and releases a mouse pressed before verification failed", async () => {
+  const { page, events } = b5doWalk32Page({ unreachable: true, verificationError: Error("verification failed") });
+  await assert.rejects(walk(page, b5doWalk32Target), /No reachable route/);
+  assert.deepEqual(events.filter((event) => event.startsWith("mouse-")), ["mouse-down", "mouse-up"]);
+  assert.equal(events.includes("pageSteeringInstall"), false);
 });
 
 test("a walk retries prewarm capture after transient surface status timeouts", async () => {
