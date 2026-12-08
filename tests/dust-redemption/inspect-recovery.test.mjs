@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { inspect } from "./campaign.mjs";
+import { fieldStepReadyFrame, interactionStateFrame, overlayClickFrame, overlayWaitFrame } from "./driver.mjs";
 import {
   anchorGap,
   approachInspectAnchor,
   inspectRecovery,
+  inspectRepositionDecision,
   inspectRingPoints,
   needsInspectReposition,
   SAFE_INSPECT_GAP,
@@ -13,6 +16,73 @@ const anchor = { x: -13, z: 11 };
 const b5coPlayer = { x: -14.544, z: 9.617 };
 const distanceRefusal = "角色距離太遠；返回現場走近零件。";
 const viewRefusal = "目前看見的是背面；轉動物件或操作視角，讓刻記朝向鏡頭。";
+
+test("critical exposed inspections only attempt in place within the interaction radius", () => {
+  const critical = { hp: 11, healingAvailable: false, exposed: true };
+  for (const gap of [1.34, 1.6]) {
+    assert.equal(inspectRepositionDecision({ ...critical, gap }), "inspect-in-place");
+  }
+  assert.equal(inspectRepositionDecision({ ...critical, gap: 2.07 }), "refuse");
+  for (const safe of [{ hp: 25 }, { hp: 44 }, { healingAvailable: true }, { exposed: false }]) {
+    assert.equal(inspectRepositionDecision({ ...critical, ...safe, gap: 2.07 }), "reposition");
+  }
+});
+
+function waterReservePage(gap, { refusal = "", telegraph = false } = {}) {
+  const actions = [];
+  const id = "water-reserve";
+  const step = "inspect-reserve";
+  const state = {
+    player: { hp: 11, x: -10 + gap, z: 5 },
+    stats: { itemsUsed: 1 },
+    profile: { inventory: { medkit: 1 }, equipment: { item: "medkit" } },
+    fieldEffects: { healCharges: 0 },
+    enemies: [{ hp: 100, shotLineClear: !telegraph, windup: telegraph ? 0.5 : 0 }],
+    field: { active: id, tasks: [{ id, position: { x: -10, z: 5 } }], state: { progress: {} } },
+  };
+  const page = {
+    async evaluate(frame, args) {
+      if (frame === interactionStateFrame) return { mode: "field", hp: state.player.hp };
+      if (frame === overlayClickFrame) {
+        const action = args.selector.match(/data-action="([^"]+)"/)?.[1];
+        assert.ok(["field-focus", "field-inspect"].includes(action), `Unexpected action ${action}`);
+        actions.push(action);
+        if (action === "field-inspect" && !refusal) state.field.state.progress[id] = [step];
+        return { clicked: true };
+      }
+      assert.equal(frame.toString(), "() => dustDiagnostics()");
+      return structuredClone(state);
+    },
+    async waitForFunction(frame) {
+      assert.ok([overlayWaitFrame, fieldStepReadyFrame].includes(frame));
+      return { jsonValue: async () => "ready", dispose: async () => {} };
+    },
+    locator(selector) {
+      if (selector === "#overlay .field-message") return { allTextContents: async () => [refusal] };
+      assert.equal(selector, "#overlay");
+      return { innerText: async () => "決定維修槽的最後一桶" };
+    },
+  };
+  return { page, step, actions };
+}
+
+test("B5da water-reserve replay inspects in place with the medkit already spent", async () => {
+  const { page, step, actions } = waterReservePage(1.34);
+  await inspect(page, step);
+  assert.deepEqual(actions, ["field-focus", "field-inspect"]);
+});
+
+test("inspect beyond interaction range fails without closing the field panel or walking", async () => {
+  const { page, step, actions } = waterReservePage(2.07, { telegraph: true });
+  await assert.rejects(inspect(page, step), /could not walk closer to the task anchor/);
+  assert.deepEqual(actions, []);
+});
+
+test("a distance refusal during a critical exposed inspect stops without repositioning", async () => {
+  const { page, step, actions } = waterReservePage(1.34, { refusal: distanceRefusal });
+  await assert.rejects(inspect(page, step), new RegExp(distanceRefusal));
+  assert.deepEqual(actions, ["field-focus", "field-inspect"]);
+});
 
 test("pre-inspect proximity catches the B5co gap and accepts a 1 m approach", () => {
   assert.equal(needsInspectReposition(b5coPlayer, anchor), true);

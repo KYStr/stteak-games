@@ -13,6 +13,13 @@ export function needsInspectReposition(player, anchor) {
   return anchorGap(player, anchor) > SAFE_INSPECT_GAP;
 }
 
+export function inspectRepositionDecision({ hp, healingAvailable, exposed, gap }) {
+  if (hp < 25 && !healingAvailable && exposed) {
+    return gap <= 1.6 ? "inspect-in-place" : "refuse";
+  }
+  return "reposition";
+}
+
 export function inspectRecovery(refusal, attempt) {
   if (attempt >= MAX_INSPECT_ATTEMPTS) return "stop";
   if (/距離太遠/.test(refusal)) return "reposition";

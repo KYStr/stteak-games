@@ -1,8 +1,10 @@
 import { decideCombatAction, flankCandidates } from "./combat-driver.mjs";
 import { completeOnward } from "./onward.mjs";
 import {
+  anchorGap,
   approachInspectAnchor,
   inspectRecovery,
+  inspectRepositionDecision,
   needsInspectReposition,
 } from "./inspect-recovery.mjs";
 import assert from "node:assert/strict";
@@ -13,6 +15,7 @@ import {
   mode,
   interact,
   interactionThreatEvidence,
+  supplyTraceFields,
   useSupplyIfNeeded,
   coverHopIfExposed,
   waitForFieldStep,
@@ -300,11 +303,31 @@ async function open(p, id, position, approachRadius = position ? 0.4 : 1.8) {
   assert.equal((await snapshot(p)).field.active, id);
   await captureWork(p, id);
 }
+function inspectRepositionGate(state, id, anchor, phase) {
+  const supplies = supplyTraceFields(state);
+  const threat = interactionThreatEvidence(state.enemies);
+  const gap = anchorGap(state.player, anchor);
+  const hp = state.player.hp;
+  const healingAvailable = (supplies.itemsUsed === 0 && supplies.medkit > 0) || supplies.healCharges > 0;
+  const decision = inspectRepositionDecision({
+    hp, healingAvailable, exposed: threat.exposed || threat.telegraph, gap,
+  });
+  if (decision !== "reposition") {
+    console.log("Inspect reposition", JSON.stringify({
+      id, phase, decision, simTime: state.challenge?.activeSeconds, hp, gap, supplies, ...threat,
+    }));
+  }
+  return decision;
+}
+
 async function repositionForInspect(p, id, anchor) {
+  if (inspectRepositionGate(await snapshot(p), id, anchor, "before-close") !== "reposition") return false;
   await close(p);
+  const state = await snapshot(p);
+  if (inspectRepositionGate(state, id, anchor, "before-walk") !== "reposition") return false;
   const reached = await approachInspectAnchor({
     anchor,
-    player: (await snapshot(p)).player,
+    player: state.player,
     walkTo: async (target, radius) => {
       try {
         await walk(p, target, radius);
@@ -324,7 +347,7 @@ async function repositionForInspect(p, id, anchor) {
   return true;
 }
 
-async function inspect(p, step) {
+export async function inspect(p, step) {
   const selector = `[data-step="${step}"]`;
   let state = await snapshot(p);
   const id = state.field.active;
@@ -334,7 +357,9 @@ async function inspect(p, step) {
   let canInspect = true;
 
   if (needsInspectReposition(state.player, anchor)) {
-    canInspect = await repositionForInspect(p, id, anchor);
+    const decision = inspectRepositionGate(state, id, anchor, "initial");
+    canInspect = decision !== "refuse";
+    if (decision === "reposition") canInspect = await repositionForInspect(p, id, anchor);
   }
 
   for (let attempt = 1; canInspect; attempt++) {
@@ -354,6 +379,7 @@ async function inspect(p, step) {
     const recovery = inspectRecovery(refusal, attempt);
     if (recovery === "stop") break;
     if (recovery === "reposition") {
+      if (inspectRepositionGate(await snapshot(p), id, anchor, "recovery") !== "reposition") break;
       canInspect = await repositionForInspect(p, id, anchor);
     } else {
       rotateView = !rotateView;

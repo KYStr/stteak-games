@@ -285,7 +285,7 @@ function supplyThreatened(enemies) {
   return exposed || telegraph;
 }
 
-function supplyTraceFields(d) {
+export function supplyTraceFields(d) {
   return {
     itemsUsed: d.stats?.itemsUsed ?? null,
     medicine: d.profile?.supplies?.medicine ?? null,
