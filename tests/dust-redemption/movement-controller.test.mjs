@@ -1322,10 +1322,13 @@ test("an active controller without capture can retry capture after the command",
   }), null);
 });
 
-async function walkWithPrewarm(surfaceStatus, expectedPointerId, steeringStatus =
-  (pointerId) => ({ ticks: 5, pointerId, pressuredTicks: 5 })) {
-  const target = { x: 1, z: 0 };
-  let player = { x: 0, z: 0, hp: 91 };
+async function walkWithPrewarm(
+  surfaceStatus,
+  expectedPointerId,
+  steeringStatus = (pointerId) => ({ ticks: 5, pointerId, pressuredTicks: 5 }),
+  { target = { x: 1, z: 0 }, startState } = {},
+) {
+  let player = startState?.player ?? { x: 0, z: 0, hp: 91 };
   let pointerId = null;
   let commands = 0, sim = 3;
   const keys = fakeFallbackKeyboard((dx) => { player.x += dx; });
@@ -1354,11 +1357,21 @@ async function walkWithPrewarm(surfaceStatus, expectedPointerId, steeringStatus 
         player = { ...player, ...target };
         return { active: true, captured: true, simTime: sim, hp: player.hp, pos: target };
       }
+      if (read === pageKeyboardBurst && startState) {
+        const before = { ...player };
+        const dx = target.x - player.x;
+        const dz = target.z - player.z;
+        const gap = Math.hypot(dx, dz);
+        const displacement = Math.min(config.maxDisplacement, gap);
+        player = { ...player, x: player.x + dx * displacement / gap, z: player.z + dz * displacement / gap };
+        sim += 0.15;
+        return { before, after: player, displacement, simDelta: 0.15, frames: 2 };
+      }
       if (read === pageSteeringStop) return { arrived: true, trace: [] };
       if (read === movementFieldsOf) sim += 0.15;
       const state = {
-        mode: "playing", player, challenge: { activeSeconds: sim }, field: {},
-        camera: 0, stats: { itemsUsed: 0 }, colliders: [],
+        mode: "playing", challenge: { activeSeconds: sim }, field: {},
+        camera: 0, stats: { itemsUsed: 0 }, colliders: [], ...startState, player,
       };
       return read === movementFieldsOf ? read(state) : state;
     },
@@ -1408,7 +1421,7 @@ test("a dead prewarm capture stops after one attempt without a retry status read
     .map(({ phase }) => phase), ["initial"]);
 });
 
-test("B5dg post-bypass cover hop uses the pre-decided point and moves before capture or ack", async () => {
+test("B5dg post-bypass cover hop uses the pre-decided point and moves after bounded prewarm fails", async () => {
   const start = { x: -11.643899204893291, z: 4.993903178390921 };
   const target = { x: start.x, z: start.z - 2.5 };
   const state = {
@@ -1431,8 +1444,11 @@ test("B5dg post-bypass cover hop uses the pre-decided point and moves before cap
   const page = {
     locator: () => ({ evaluate: async () => true }),
     async evaluate(read, config) {
-      assert.ok(![pageSteeringStatus, pageCaptureSurfaceStatus, pageSteeringInstall].includes(read),
-        "critical movement must not wait for prewarm or dispatch a walk command");
+      if (read === pageSteeringStatus) return { ticks: 5, pointerId: null };
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(null, { padHit: false });
+      if (read === pageSteeringInstall)
+        return { active: false, installed: false, captured: false, simTime: state.challenge.activeSeconds };
+      if (read === pageSteeringStop) return { trace: [] };
       if (read === pageKeyboardBurst) {
         bursts.push(config.keys);
         const before = { ...state.player };
@@ -1459,8 +1475,8 @@ test("B5dg post-bypass cover hop uses the pre-decided point and moves before cap
   assert.equal(bypass.supplyAvailable, false);
   assert.equal(bypass.exposed, true);
   assert.equal(bypass.telegraph, true);
-  assert.ok(!traces.campaignPageTrace.some(({ event }) =>
-    ["capturePrewarm", "captureAttempt", "walkCommand", "walkCommandAck"].includes(event)));
+  assert.equal(traces.campaignPageTrace.filter(({ event }) => event === "capturePrewarm").length, 1);
+  assert.equal(traces.campaignPageTrace.filter(({ event }) => event === "captureAttempt").length, 1);
   state.player = { ...start, hp: 20 };
   state.colliders = [];
   assert.equal(await coverHopIfExposed(page, planned), "continue");
@@ -1469,6 +1485,48 @@ test("B5dg post-bypass cover hop uses the pre-decided point and moves before cap
   assert.equal(staleHop.precomputed, false);
   assert.equal(staleHop.coverPoint, null);
 });
+
+for (const ready of [true, false]) {
+  test(`B5di walk 36 uses bounded prewarm with ${ready ? "a healthy" : "an unready"} capture surface`, async () => {
+    const target = { x: -13, z: -7 };
+    const startState = {
+      player: { x: -8.666, z: 5.031, hp: 20 },
+      stats: { itemsUsed: 1 },
+      profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 } },
+      enemies: [{ x: -8, z: 3, hp: 100, shotLineClear: true, windup: 0.5 }],
+    };
+    const trace = await walkWithPrewarm(
+      ready ? readyCaptureSurface : () => readyCaptureSurface(null, { padHit: false }),
+      ready ? 9 : null, undefined, { target, startState },
+    );
+    const rows = (name) => trace.filter(({ event }) => event === name);
+    const [bounded] = rows("criticalHpBoundedPrewarm");
+    assert.equal(bounded.hp, 20);
+    assert.equal(bounded.supplyAvailable, false);
+    assert.equal(bounded.exposed, true);
+    assert.equal(bounded.telegraph, true);
+    assert.deepEqual(rows("capturePrewarm").map(({ phase, decision }) => [phase, decision]),
+      [["initial", "press"]]);
+    const attempts = rows("captureAttempt");
+    assert.deepEqual(attempts.map(({ phase, captured }) => [phase, captured]), [["prewarm", ready]]);
+    const [command] = rows("walkCommand");
+    const [ack] = rows("walkCommandAck");
+    assert.deepEqual(command.target, target);
+    assert.ok(trace.indexOf(attempts[0]) < trace.indexOf(command));
+    assert.ok(trace.indexOf(command) < trace.indexOf(ack));
+    assert.equal(ack.captured, ready);
+    if (ready) {
+      assert.deepEqual(ack.pos, target);
+      assert.equal(rows("fallbackKeyState").length, 0);
+      assert.equal(rows("criticalHpKeyboardBypass").length, 0);
+    } else {
+      const bypasses = rows("criticalHpKeyboardBypass");
+      assert.equal(bypasses.length, 1);
+      assert.ok(trace.indexOf(ack) < trace.indexOf(bypasses[0]));
+      assert.ok(rows("fallbackKeyState").some(({ keys }) => keys.length > 0));
+    }
+  });
+}
 
 test("a walk sends the page command after three unready prewarm attempts", { timeout: 1000 }, async () => {
   const trace = await walkWithPrewarm(() => undefined, null);

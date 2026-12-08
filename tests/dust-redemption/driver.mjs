@@ -3002,7 +3002,7 @@ async function walkRoute(
         if (burst.arrived) return "complete";
       }
     };
-    const runPageSteering = async () => {
+    const runPageSteering = async ({ boundedPrewarm = false } = {}) => {
       const arrivalTol = 0.06;
       const monitorTimeoutMs = 1500;
       const ackWallDeadlineMs = 1500;
@@ -3278,13 +3278,13 @@ async function walkRoute(
         return { decision, timedOut: statusRead.timedOut, outsideField };
       };
       let prewarmStatus = await prewarm("initial");
-      for (let reads = 1; reads < 3 && prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
+      for (let reads = 1; !boundedPrewarm && reads < 3 && prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
         prewarmStatus = await prewarm("retry");
       }
       if (!prewarmStatus.outsideField && prewarmStatus.decision === "press") {
         for (let attempts = 0; attempts < 3; attempts++) {
           const attempt = await attemptCapture("prewarm", commandGeneration);
-          if (attempt?.mode === "dead") break;
+          if (attempt?.mode === "dead" || boundedPrewarm) break;
           if ((await prewarm("retry")).outsideField) break;
           if (!attempt || attempt.captured || attempt.inputMethod ||
               !["status-timeout", "canvas-hidden", "pad-hidden", "pad-obstructed", "mode"]
@@ -3896,10 +3896,10 @@ async function walkRoute(
     try {
       traces.page.append(walkId, [startRow]);
       if (criticalHpBypass) traces.page.append(walkId, [{
-        ...startRow, event: "criticalHpKeyboardBypass",
+        ...startRow, event: "criticalHpBoundedPrewarm",
         ...startThreat, supplyAvailable: startSupplyAvailable,
       }]);
-      result = criticalHpBypass ? "fallback" : await runPageSteering();
+      result = await runPageSteering({ boundedPrewarm: criticalHpBypass });
       if (result === "complete") return;
       if (result === "fallback" || result === "exposure-fallback") {
         pageFallback = true;
@@ -3909,6 +3909,10 @@ async function walkRoute(
           if (await replanOriginal("keyboard-assist-exposure")) return;
           budgetRoute = route;
         }
+        if (criticalHpBypass) traces.page.append(walkId, [{
+          ...startRow, event: "criticalHpKeyboardBypass",
+          ...startThreat, supplyAvailable: startSupplyAvailable,
+        }]);
         if ((await runKeyboardSteering()) === "complete") return;
       }
       if (result === "retry") retry = true;
