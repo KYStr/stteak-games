@@ -793,7 +793,7 @@ export function keyboardBurstEscalation(burst, refocused = false) {
 }
 
 export function keyboardAssistAbortDecision({ ack, hp, previousHp, displacement }) {
-  if (ack?.installed === false && ack.captured === false) return "uncaptured";
+  if (ack?.installed === false && ack.captured === false && ack.active !== true) return "uncaptured";
   if (displacement < 0.05 && (hp < 35 || hp < previousHp)) return "exposure";
   return null;
 }

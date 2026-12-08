@@ -812,6 +812,9 @@ test("keyboard assist aborts on uncaptured input or no movement under exposure",
   assert.equal(keyboardAssistAbortDecision({ ...exposed, hp: 72, previousHp: 73 }), "exposure");
   assert.equal(keyboardAssistAbortDecision({ ...exposed, hp: 35, previousHp: 35 }), null);
   assert.equal(keyboardAssistAbortDecision({ ack: { installed: false, captured: false } }), "uncaptured");
+  assert.equal(keyboardAssistAbortDecision({
+    ack: { installed: false, captured: false, active: false, reason: "keyboard" },
+  }), "uncaptured");
   assert.equal(keyboardAssistAbortDecision({ ack: { installed: true, captured: false } }), null);
 });
 
@@ -1252,11 +1255,18 @@ test("capture pre-warm distinguishes a captured pointer, a missing controller, a
     assert.equal(capturePrewarmDecision(status), "install");
 });
 
-test("a walk pre-warms an existing controller before sending the page command", async () => {
+test("an active controller without capture can retry capture after the command", () => {
+  assert.equal(keyboardAssistAbortDecision({
+    ack: { installed: false, captured: false, active: true },
+  }), null);
+});
+
+async function walkWithPrewarm(surfaceStatus, expectedPointerId) {
   const target = { x: 1, z: 0 };
   let player = { x: 0, z: 0, hp: 91 };
   let pointerId = null;
-  let commands = 0;
+  let commands = 0, sim = 3;
+  const keys = fakeFallbackKeyboard((dx) => { player.x += dx; });
   const page = {
     locator: () => ({
       evaluate: async () => true,
@@ -1267,19 +1277,25 @@ test("a walk pre-warms an existing controller before sending the page command", 
       down: async () => { pointerId = 9; },
       up: async () => { pointerId = null; },
     },
+    keyboard: keys.keyboard,
+    waitForTimeout: keys.waitForTimeout,
     async evaluate(read, config) {
-      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(pointerId);
+      if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
+      if (read === pageCaptureSurfaceStatus) return surfaceStatus(pointerId);
       if (read === pageSteeringStatus) return { ticks: 5, pointerId, pressuredTicks: 5 };
       if (read === pageSteeringInstall) {
         commands++;
-        assert.equal(pointerId, 9);
+        assert.equal(pointerId, expectedPointerId);
         assert.deepEqual(config.target, target);
+        if (pointerId === null)
+          return { active: false, installed: false, captured: false, reason: "keyboard", simTime: sim };
         player = { ...player, ...target };
-        return { active: true, captured: true, simTime: 3, hp: player.hp, pos: target };
+        return { active: true, captured: true, simTime: sim, hp: player.hp, pos: target };
       }
       if (read === pageSteeringStop) return { arrived: true, trace: [] };
+      if (read === movementFieldsOf) sim += 0.15;
       const state = {
-        mode: "playing", player, challenge: { activeSeconds: 3 }, field: {},
+        mode: "playing", player, challenge: { activeSeconds: sim }, field: {},
         camera: 0, stats: { itemsUsed: 0 }, colliders: [],
       };
       return read === movementFieldsOf ? read(state) : state;
@@ -1287,14 +1303,52 @@ test("a walk pre-warms an existing controller before sending the page command", 
   };
   await walk(page, target, 0);
   assert.equal(commands, 1);
-  assert.deepEqual({ x: player.x, z: player.z }, target);
+  if (expectedPointerId === null) {
+    assert.ok(Math.hypot(player.x - target.x, player.z - target.z) <= 0.06);
+  } else {
+    assert.deepEqual({ x: player.x, z: player.z }, target);
+  }
   const traces = {};
   attachCampaignWalkTraces(page, traces);
-  assert.deepEqual(traces.campaignPageTrace.filter((row) => row.event === "capturePrewarm")
+  await releaseSteeringMouse(page);
+  return traces.campaignPageTrace;
+}
+
+test("a walk pre-warms an existing controller before sending the page command", async () => {
+  const trace = await walkWithPrewarm(readyCaptureSurface, 9);
+  assert.deepEqual(trace.filter((row) => row.event === "capturePrewarm")
     .map(({ phase, decision, pointerId }) => [phase, decision, pointerId]),
   [["initial", "press", null], ["retry", "confirmed", 9]]);
-  assert.equal(traces.campaignPageTrace.some((row) => row.event === "captureRetry"), false);
-  await releaseSteeringMouse(page);
+  assert.equal(trace.some((row) => row.event === "captureRetry"), false);
+});
+
+test("a walk retries prewarm capture after transient surface status timeouts", async () => {
+  let surfaceReads = 0;
+  const trace = await walkWithPrewarm((pointerId) =>
+    ++surfaceReads <= 2 ? undefined : readyCaptureSurface(pointerId), 9);
+  assert.deepEqual(trace.filter(({ event }) => event === "captureAttempt")
+    .map(({ phase, reason, captured }) => [phase, reason, captured]), [
+    ["prewarm", "status-timeout", false],
+    ["prewarm", "status-timeout", false],
+    ["prewarm", "captured", true],
+  ]);
+  assert.equal(trace.some(({ event }) =>
+    ["captureFailure", "captureRetry", "fallbackKeyState"].includes(event)), false);
+});
+
+test("a walk sends the page command after three unready prewarm attempts", { timeout: 1000 }, async () => {
+  const trace = await walkWithPrewarm(() => undefined, null);
+  const commandIndex = trace.findIndex(({ event }) => event === "walkCommand");
+  assert.ok(commandIndex >= 0);
+  const attempts = trace.filter(({ event }) => event === "captureAttempt");
+  assert.equal(attempts.length, 3);
+  for (const attempt of attempts) {
+    assert.equal(attempt.phase, "prewarm");
+    assert.equal(attempt.reason, "status-timeout");
+    assert.equal(attempt.inputMethod, null);
+    assert.ok(trace.indexOf(attempt) < commandIndex);
+  }
+  assert.ok(trace.some(({ event, keys }) => event === "fallbackKeyState" && keys.length > 0));
 });
 
 function declinedPageSteering(read) {

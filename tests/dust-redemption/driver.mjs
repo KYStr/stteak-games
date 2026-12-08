@@ -3144,8 +3144,13 @@ async function walkRoute(
         return decision;
       };
       if (await prewarm("initial") === "press") {
-        await attemptCapture("prewarm", commandGeneration);
-        await prewarm("retry");
+        for (let attempts = 0; attempts < 3; attempts++) {
+          const attempt = await attemptCapture("prewarm", commandGeneration);
+          await prewarm("retry");
+          if (!attempt || attempt.captured || attempt.inputMethod ||
+              !["status-timeout", "canvas-hidden", "pad-hidden", "pad-obstructed", "mode"]
+                .includes(attempt.reason)) break;
+        }
       }
       commandPath();
 
