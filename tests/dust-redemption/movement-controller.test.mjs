@@ -1261,7 +1261,8 @@ test("an active controller without capture can retry capture after the command",
   }), null);
 });
 
-async function walkWithPrewarm(surfaceStatus, expectedPointerId) {
+async function walkWithPrewarm(surfaceStatus, expectedPointerId, steeringStatus =
+  (pointerId) => ({ ticks: 5, pointerId, pressuredTicks: 5 })) {
   const target = { x: 1, z: 0 };
   let player = { x: 0, z: 0, hp: 91 };
   let pointerId = null;
@@ -1282,7 +1283,7 @@ async function walkWithPrewarm(surfaceStatus, expectedPointerId) {
     async evaluate(read, config) {
       if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
       if (read === pageCaptureSurfaceStatus) return surfaceStatus(pointerId);
-      if (read === pageSteeringStatus) return { ticks: 5, pointerId, pressuredTicks: 5 };
+      if (read === pageSteeringStatus) return steeringStatus(pointerId, commands);
       if (read === pageSteeringInstall) {
         commands++;
         assert.equal(pointerId, expectedPointerId);
@@ -1349,6 +1350,118 @@ test("a walk sends the page command after three unready prewarm attempts", { tim
     assert.ok(trace.indexOf(attempt) < commandIndex);
   }
   assert.ok(trace.some(({ event, keys }) => event === "fallbackKeyState" && keys.length > 0));
+});
+
+test("a timed-out install prewarm rechecks for an already captured controller", { timeout: 5000 }, async () => {
+  let reads = 0;
+  const trace = await walkWithPrewarm(
+    () => assert.fail("an already captured controller needs no prewarm press"), null,
+    () => ++reads === 1 ? new Promise(() => {}) : { ticks: 5, pointerId: 9 });
+  assert.deepEqual(trace.filter(({ event }) => event === "capturePrewarm")
+    .map(({ phase, decision, statusTimedOut, pointerId }) => [phase, decision, statusTimedOut, pointerId]),
+  [["initial", "install", true, null], ["retry", "confirmed", false, 9]]);
+  assert.equal(trace.some(({ event }) => event === "captureAttempt"), false);
+});
+
+test("a walk dispatches after three timed-out install prewarm reads", { timeout: 8000 }, async () => {
+  const trace = await walkWithPrewarm(
+    () => assert.fail("an unknown controller needs no prewarm press"), null,
+    (_, commands) => commands ? {} : new Promise(() => {}));
+  const commandIndex = trace.findIndex(({ event }) => event === "walkCommand");
+  assert.ok(commandIndex >= 0);
+  const reads = trace.filter(({ event }) => event === "capturePrewarm");
+  assert.deepEqual(reads.map(({ phase, decision, statusTimedOut }) => [phase, decision, statusTimedOut]),
+    [["initial", "install", true], ["retry", "install", true], ["retry", "install", true]]);
+  assert.ok(reads.every((row) => trace.indexOf(row) < commandIndex));
+});
+
+async function walkWithPendingAck({ takeDamage = false } = {}) {
+  const target = { x: 1, z: 0 };
+  let player = { x: 0, z: 0, hp: 82 };
+  let installed = false, stopped = false, bursts = 0, itemsUsed = 0;
+  let blockedPoll = false, fallbackBursts = 0, sim = 3;
+  const keys = fakeFallbackKeyboard((dx) => {
+    if (stopped) {
+      fallbackBursts++;
+      player = { ...player, x: player.x + dx };
+    } else if (++bursts === 1 && takeDamage) {
+      player = { ...player, x: player.x + 0.08, hp: 34 };
+    }
+  });
+  const stops = [];
+  const page = {
+    locator: () => ({
+      evaluate: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    }),
+    mouse: { move: async () => {}, down: async () => {}, up: async () => {} },
+    keyboard: {
+      ...keys.keyboard,
+      async press(key) {
+        assert.equal(key, "KeyF");
+        assert.equal(stopped, false);
+        itemsUsed++;
+        player = { ...player, hp: 82 };
+      },
+    },
+    waitForTimeout: keys.waitForTimeout,
+    async waitForFunction(read) {
+      assert.equal(read, supplyAppliedFrame);
+      return { jsonValue: async () => itemsUsed === 1, dispose: async () => {} };
+    },
+    async evaluate(read, reason) {
+      if (read === pageSteeringStatus) return {};
+      if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
+      if (read === pageSteeringInstall) {
+        installed = true;
+        return new Promise(() => {});
+      }
+      if (read === pageSteeringStop) {
+        stopped = true;
+        stops.push(reason);
+        return { trace: [] };
+      }
+      if (read === movementFieldsOf) {
+        if (installed && !blockedPoll) {
+          blockedPoll = true;
+          return new Promise(() => {});
+        }
+        sim += 0.05;
+      }
+      const state = {
+        mode: "playing", player, challenge: { activeSeconds: sim }, field: {},
+        camera: 0, stats: { itemsUsed }, colliders: [],
+        profile: { equipment: { item: "medkit" }, inventory: { medkit: 1 - itemsUsed } },
+      };
+      if (read === interactionStateFrame) {
+        return { mode: state.mode, hp: player.hp, supplies: { itemsUsed, medkit: 1 - itemsUsed, item: "medkit" } };
+      }
+      return read === movementFieldsOf ? read(state) : state;
+    },
+  };
+  await walk(page, target, 0);
+  assert.ok(Math.hypot(player.x - target.x, player.z - target.z) <= 0.06);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  await releaseSteeringMouse(page);
+  assert.equal(traces.campaignPageTrace.some(({ event }) => event === "walkCommandAck"), false);
+  return { ...traces, bursts, fallbackBursts, stops };
+}
+
+test("keyboard assist evaluates and uses supply while the walk command is pending", { timeout: 6500 }, async () => {
+  const { campaignPageTrace, campaignPollTrace } = await walkWithPendingAck({ takeDamage: true });
+  assert.ok(campaignPageTrace.some(({ event }) => event === "keyboardAssist"));
+  assert.ok(campaignPollTrace.some(({ event, hp, applied }) =>
+    event === "supplyDecision" && hp === 34 && applied));
+});
+
+test("three consecutive stalled assist bursts hand the walk to keyboard fallback", { timeout: 6500 }, async () => {
+  const { campaignPageTrace, bursts, fallbackBursts, stops } = await walkWithPendingAck();
+  const stall = campaignPageTrace.find(({ event }) => event === "keyboardAssistStall");
+  assert.equal(stall?.bursts, 3);
+  assert.equal(bursts, 3);
+  assert.deepEqual(stops, ["fallback"]);
+  assert.ok(fallbackBursts > 0);
 });
 
 function declinedPageSteering(read) {

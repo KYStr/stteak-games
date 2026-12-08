@@ -2587,6 +2587,7 @@ async function walkRoute(
       assert.equal(focus?.focused, true, "Movement keyboard focus could not be verified");
       return focus;
     };
+    const keyBurstSampleTimeoutMs = 1500;
     const keyBurst = async (point, maxMs = 120, pace = 1, supply = false) => {
       const before = d.player;
       const startSim = d.challenge?.activeSeconds;
@@ -2659,7 +2660,8 @@ async function walkRoute(
           await releaseKeys();
         }
       }
-      d = await (expectInteraction ? readPlanningState() : sample(p));
+      d = expectInteraction ? await readPlanningState()
+        : (await boundedPromise(sample(p), keyBurstSampleTimeoutMs)) ?? d;
       calibrateKeyboard(lastKeyboardBurst?.after ?? d.player,
         burstEndSim ?? d.challenge?.activeSeconds);
       const arrived = expectInteraction && planningDecision(d) !== "plan";
@@ -2892,7 +2894,7 @@ async function walkRoute(
       const monitorTimeoutMs = 1500;
       const ackWallDeadlineMs = 1500;
       let commandedAtSim, lastInterventionSim, recordedPressure;
-      let ackOverdue, ackOverdueSignal, ackOverdueElapsedMs;
+      let ackOverdue, ackOverdueSignal, ackOverdueElapsedMs, lastFreshSampleWallMs;
       let firstMonitor = true, pageDamageSeen = 0;
       let recoveryBacktrack;
       let ack, captureInput, capturePending, captureFailure;
@@ -2995,6 +2997,18 @@ async function walkRoute(
         captureFailure = true;
         signalCaptureFailure();
       };
+      const recordFreshSample = (sample, generation) => {
+        if (sample && generation === commandGeneration) lastFreshSampleWallMs = Date.now();
+        return sample;
+      };
+      const checkSampleStall = () => {
+        const wallElapsedMs = Date.now() - lastFreshSampleWallMs;
+        if (!ackOverdue || ack || captureFailure || wallElapsedMs <= 2 * monitorTimeoutMs) return;
+        traces.page.append(walkId, [{
+          event: "ackStall", reason: "no-fresh-sample", wallElapsedMs,
+        }]);
+        markCaptureFailure();
+      };
       let stallBaseline, reinstalledForStall = false;
       const commandPath = (reinstall = false, captureReinstall = false) => {
         stallBaseline = undefined;
@@ -3036,6 +3050,7 @@ async function walkRoute(
         };
         const generation = ++commandGeneration;
         const commandSentWallMs = Date.now();
+        lastFreshSampleWallMs = commandSentWallMs;
         ackOverdue = false;
         const commandSim = commandedAtSim;
         clearTimeout(ackWallTimer);
@@ -3082,7 +3097,10 @@ async function walkRoute(
         void pending.then((command) => {
           if (generation === commandGeneration) clearTimeout(ackWallTimer);
           if (!command) {
-            if (generation === commandGeneration) markCaptureFailure();
+            if (generation === commandGeneration) {
+              checkSampleStall();
+              if (!captureFailure) markCaptureFailure();
+            }
             return;
           }
           const commandAckWallMs = Date.now();
@@ -3141,9 +3159,13 @@ async function walkRoute(
           timeoutMs: statusRead.timeoutMs,
           simTime: d.challenge.activeSeconds, hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
         }]);
-        return decision;
+        return { decision, timedOut: statusRead.timedOut };
       };
-      if (await prewarm("initial") === "press") {
+      let prewarmStatus = await prewarm("initial");
+      for (let reads = 1; reads < 3 && prewarmStatus.decision === "install" && prewarmStatus.timedOut; reads++) {
+        prewarmStatus = await prewarm("retry");
+      }
+      if (prewarmStatus.decision === "press") {
         for (let attempts = 0; attempts < 3; attempts++) {
           const attempt = await attemptCapture("prewarm", commandGeneration);
           await prewarm("retry");
@@ -3213,6 +3235,7 @@ async function walkRoute(
         const generation = commandGeneration;
         const attemptsBeforePoll = captureAttempts;
         let latestStatus = await boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs);
+        recordFreshSample(latestStatus, generation);
         if (latestStatus && await checkArrivalLatch(latestStatus)) return { result: "arrived" };
         const ackResult = await handleAck();
         if (ackResult) return { result: ackResult };
@@ -3221,9 +3244,10 @@ async function walkRoute(
           return processMonitor(undefined, latestStatus, generation, attemptsBeforePoll);
         const movement = poll(monitorTimeoutMs, () => generation === commandGeneration).then((reading) => {
           checkAckLatency(generation, reading?.state.challenge?.activeSeconds);
-          return reading;
+          return recordFreshSample(reading, generation);
         });
         const statusRead = boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs).then((status) => {
+          recordFreshSample(status, generation);
           latestStatus = status ?? latestStatus;
           checkAckLatency(generation, status?.simTime);
           return latestStatus;
@@ -3442,6 +3466,7 @@ async function walkRoute(
           await stopPage("fallback");
           return { result: "exposure-fallback" };
         };
+        let stalledBursts = 0;
         for (let i = 0; i < 60; i++) {
           const ackResult = await handleAck();
           if (ackResult) return { result: ackResult };
@@ -3452,20 +3477,37 @@ async function walkRoute(
             await stopPage("fallback");
             return { result: "fallback" };
           }
+          if (!moveBeforeSupply() && needsSupply(d)) await useSupplyIfNeeded(p, false, d);
           const before = d.player;
           const previousHp = before.hp;
+          const beforeSim = d.challenge?.activeSeconds;
           const burst = await keyBurst(steering.lookahead);
+          if (d.challenge?.activeSeconds > beforeSim) lastFreshSampleWallMs = Date.now();
           if (burst.arrived) return { result: "complete" };
           const burstAbort = await abortForExposure(previousHp, burst.displacement);
           if (burstAbort) return burstAbort;
+          checkSampleStall();
+          if (captureFailure) return { result: await handleAck() };
+          stalledBursts = burst.displacement < 0.05 ? stalledBursts + 1 : 0;
+          if (stalledBursts >= 3) {
+            traces.page.append(walkId, [{
+              event: "keyboardAssistStall", bursts: stalledBursts, displacement: burst.displacement,
+              simTime: d.challenge?.activeSeconds,
+            }]);
+            await stopPage("fallback");
+            return { result: "fallback" };
+          }
           const attemptsBeforePoll = captureAttempts;
           const sample = await Promise.race([
             Promise.all([
-              poll(250, () => generation === commandGeneration),
-              boundedPromise(p.evaluate(pageSteeringStatus), 250),
+              poll(monitorTimeoutMs, () => generation === commandGeneration)
+                .then((reading) => recordFreshSample(reading, generation)),
+              boundedPromise(p.evaluate(pageSteeringStatus), monitorTimeoutMs)
+                .then((status) => recordFreshSample(status, generation)),
             ]),
             captureFailed,
           ]);
+          checkSampleStall();
           if (!sample || captureFailure) return { result: await handleAck() };
           if (generation !== commandGeneration) return {};
           const [reading, status] = sample;
