@@ -2145,6 +2145,41 @@ function fieldHealInReach(d) {
     Math.hypot(player.x - px, player.z - pz) < 2.4;
 }
 
+export function fieldHealMoveKeys(player, target, camera = 0) {
+  if (!finitePoint(player) || !finitePoint(target)) return null;
+  const keys = keyboardKeysForVector(target.x - player.x, target.z - player.z, camera, 0);
+  return keys.length ? keys : null;
+}
+
+function startFieldHealMove(p, keys, state, target, traces, walkId) {
+  const startedWallMs = Date.now();
+  let holdWallMs;
+  const elapsed = () => holdWallMs ?? Date.now() - startedWallMs;
+  const presses = keys.map(async (key) => p.keyboard.down(key));
+  const ready = Promise.allSettled(presses);
+  let released;
+  const stop = (reason) => {
+    if (released) return released;
+    clearTimeout(timer);
+    holdWallMs = elapsed();
+    released = Promise.allSettled(presses.map(async (press, index) => {
+      await press;
+      await p.keyboard.up(keys[index]);
+    })).then((results) => {
+      traces.page.append(walkId, [{
+        event: "fieldHealMove",
+        reason: results.some(({ status }) => status === "rejected") ? "error" : reason,
+        simTime: state.challenge?.activeSeconds, hp: state.player.hp, keys,
+        gap: Math.hypot(target.x - state.player.x, target.z - state.player.z),
+        holdWallMs,
+      }]);
+    });
+    return released;
+  };
+  const timer = setTimeout(() => void stop("wall-cap"), 1000);
+  return { ready, stop, elapsed };
+}
+
 function fieldHealAppliedFrame({ hp, healCharges }, d = dustDiagnostics()) {
   if (d.player?.hp > hp || d.fieldEffects?.healCharges < healCharges) return true;
   return d.mode === "dead" || d.player?.hp <= 0 ? "dead" : false;
@@ -2412,6 +2447,21 @@ export function walkStartRow(d, target) {
 async function walkRoute(
   p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp, expectInteraction,
 ) {
+  const fieldHealMove = {};
+  try {
+    return await runWalkRoute(
+      p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp,
+      expectInteraction, fieldHealMove,
+    );
+  } finally {
+    await fieldHealMove.hold?.stop("walk-ended");
+  }
+}
+
+async function runWalkRoute(
+  p, target, radius, replans, onSample, traces, walkId, escortWait, referenceHp,
+  expectInteraction, fieldHealMove,
+) {
   const wallMs = Date.now();
   const cached = fullSnapshots.get(p);
   let pad = touchPads.get(p);
@@ -2457,19 +2507,28 @@ async function walkRoute(
   if (useCache && fieldHealInReach(d)) d = await readPlanningState(true);
   if (fieldHealInReach(d) && d.walkPrompt?.includes("保留淨水")) {
     const before = { hp: d.player.hp, healCharges: d.fieldEffects.healCharges };
+    const keys = fieldHealMoveKeys(d.player, target, d.camera);
     await p.keyboard.press("KeyE");
-    try {
-      const result = await p.waitForFunction(fieldHealAppliedFrame, before,
-        { polling: "raf", timeout: 5000 });
-      await result.dispose();
-    } catch (error) {
-      if (error.name !== "TimeoutError") throw error;
+    if (keys) {
+      // CDP keyboard input can displace the player while the planning read
+      // waits on Runtime.evaluate. Keep moving through the page command dispatch.
+      fieldHealMove.hold = startFieldHealMove(p, keys, d, target, traces, walkId);
+      await fieldHealMove.hold.ready;
+    } else {
+      try {
+        const result = await p.waitForFunction(fieldHealAppliedFrame, before,
+          { polling: "raf", timeout: 5000 });
+        await result.dispose();
+      } catch (error) {
+        if (error.name !== "TimeoutError") throw error;
+      }
     }
     d = await readPlanningState(true);
     traces.poll.append(walkId, [{
       event: "fieldHealUse", simTime: d.challenge?.activeSeconds,
       hpBefore: before.hp, hpAfter: d.player?.hp,
       healChargesBefore: before.healCharges, healChargesAfter: d.fieldEffects?.healCharges,
+      keys: keys ?? [], moveHoldWallMs: fieldHealMove.hold?.elapsed() ?? 0,
     }]);
   }
   const anchorGap = (state) => Math.hypot(state.player.x - target.x, state.player.z - target.z);
@@ -3238,7 +3297,7 @@ async function walkRoute(
       const startCapture = (phase, generation, monitorCycle) => {
         if (captureInput) return captureInput;
         captureAttempts++;
-        const pending = attemptCapture(phase, generation, monitorCycle).then((attempt) => {
+        const pending = attemptCapture(phase, generation, monitorCycle).then(async (attempt) => {
           if (generation !== commandGeneration || !attempt) return;
           if (attempt.captured || attempt.reason === "arrival") {
             capturePending = false;
@@ -3246,7 +3305,7 @@ async function walkRoute(
           } else if (!captureReinstalled && (attempt.reason === "controller-missing" ||
               (attempt.inputMethod && ack?.captured === false))) {
             captureReinstalled = true;
-            commandPath(true, true);
+            await commandPath(true, true);
           } else if (attempt.reason === "status-timeout" && !attempt.inputMethod) {
             captureStatusTimeouts++;
             if (captureStatusTimeouts >= 6) {
@@ -3353,7 +3412,7 @@ async function walkRoute(
           holdWallMs: Date.now() - startedWallMs,
         }]);
       };
-      const commandPath = (reinstall = false, captureReinstall = false) => {
+      const commandPath = async (reinstall = false, captureReinstall = false) => {
         stallBaseline = undefined;
         if (!reinstall) reinstalledForStall = false;
         commandedAtSim = d.challenge.activeSeconds;
@@ -3437,6 +3496,13 @@ async function walkRoute(
         }]);
         const install = p.evaluate(pageSteeringInstall, config);
         const pending = boundedPromise(install, 2 * monitorTimeoutMs);
+        if (fieldHealMove.hold) {
+          // Join the drink hold before the ack pre-arm can press the same keys.
+          void pending.catch(() => {});
+          const hold = fieldHealMove.hold;
+          await hold.stop("command-dispatched");
+          fieldHealMove.hold = undefined;
+        }
         // B5dx: do not stand still on the locked aim point while the ack
         // is pending at critical hp — pre-arm keyboard movement now, in
         // parallel with the install evaluate; the ack handler takes over
@@ -3510,7 +3576,7 @@ async function walkRoute(
         }]);
         throw new Error("Walking interrupted: dead during prewarm capture");
       }
-      commandPath();
+      await commandPath();
 
       const assertArrivalInteraction = (status) => {
         const exhausted = status?.arrivalInteractExhausted ??
@@ -3754,7 +3820,7 @@ async function walkRoute(
               hp: d.player.hp, pos: { x: d.player.x, z: d.player.z },
             }]);
             reinstalledForStall = true;
-            commandPath(true);
+            await commandPath(true);
             monitorCycles = 0;
             progress = new WaypointProgress();
             steeringFrom = d.player;
@@ -3937,7 +4003,7 @@ async function walkRoute(
             hp: d.player.hp,
             pos: { x: d.player.x, z: d.player.z },
           }]);
-          commandPath();
+          await commandPath();
           monitorCycles = 0;
           reading = await readSteering();
           if (reading.result) return reading.result;
@@ -4193,6 +4259,7 @@ async function walkRoute(
       return;
     }
   }
+  if (fieldHealMove.hold) await fieldHealMove.hold.stop("keyboard-takeover");
   const keyboardRoute = [];
   for (let i = 1; i < path.length; i++) {
     const a = path[i - 1],

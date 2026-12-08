@@ -33,6 +33,7 @@ import {
   progressWaitFrame,
   waitForProgress,
   walkStartRow,
+  fieldHealMoveKeys,
   pageSteeringMonitorReady,
   supplyAppliedFrame,
   supplyModeReadyFrame,
@@ -5216,101 +5217,153 @@ test("arrival interaction retries are bounded and account for danger", () => {
   assert.equal(arrivalInteractRetryDecision({ ...live, matched: false }), "fail");
 });
 
+const b5e0Start = { x: -8.964, z: 5.015 };
+const fieldHealTarget = { x: -13, z: -7 };
+const fieldHealPrompt = "取用保留淨水 · 恢復 20 生命";
+const drinkMoveKeys = ["ArrowRight", "ArrowUp"];
+
+test("fieldHealMoveKeys aims the B5e0 displacement at camera sector zero", () => {
+  assert.deepEqual(fieldHealMoveKeys(b5e0Start, fieldHealTarget, 0), drinkMoveKeys);
+  assert.equal(fieldHealMoveKeys(b5e0Start, b5e0Start, 0), null);
+  assert.equal(fieldHealMoveKeys(null, fieldHealTarget, 0), null);
+  assert.equal(fieldHealMoveKeys(b5e0Start, null, 0), null);
+});
+
+function fieldHealWalkStub({
+  start = { x: -8.484, z: 5.197 }, hp = 20, healPosition = [start.x, start.z],
+  healCharges = 1, prompt = fieldHealPrompt, sniper = false, commandState = { hp, healCharges },
+}) {
+  const simStart = sniper ? 74.36366666667037 : 65.67;
+  const state = {
+    mode: "playing", mission: "broken-water", camera: 0,
+    player: { ...start, hp },
+    challenge: { activeSeconds: simStart },
+    stats: { itemsUsed: 1 },
+    profile: { equipment: { item: "medkit" }, inventory: { medkit: 0 }, supplies: { medicine: 0 } },
+    fieldEffects: { healCharges, healPosition },
+    enemies: [{ x: -8, z: 3, hp: 100, shotLineClear: true }],
+    colliders: [],
+  };
+  const calls = [];
+  const held = new Set();
+  let route, arrivalLatch, drank = false, shotResolved = false;
+  const resolveShot = () => {
+    if (!sniper || !drank || shotResolved) return;
+    shotResolved = true;
+    state.challenge.activeSeconds = 75.24706666667055;
+    if (drinkMoveKeys.every((key) => held.has(key))) {
+      // Model one meter of displacement along the camera-zero keyboard sector.
+      state.player.z -= 1;
+    }
+    if (Math.hypot(state.player.x - start.x, state.player.z - start.z) < 0.7) {
+      state.player.hp = Math.max(0, state.player.hp - 24);
+      if (state.player.hp === 0) state.mode = "dead";
+    }
+  };
+  const page = {
+    locator: () => ({ evaluate: async () => true }),
+    keyboard: {
+      async press(key) {
+        calls.push(`press:${key}`);
+        assert.equal(key, "KeyE");
+        assert.equal(route, undefined);
+        drank = true;
+        state.player.hp += 20;
+        state.fieldEffects.healCharges--;
+      },
+      async down(key) {
+        calls.push(`down:${key}`);
+        assert.ok(!held.has(key), `duplicate down for ${key}`);
+        held.add(key);
+      },
+      async up(key) {
+        calls.push(`up:${key}`);
+        assert.ok(held.delete(key), `up without down for ${key}`);
+      },
+    },
+    async waitForTimeout(ms) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    },
+    async waitForFunction(read) {
+      calls.push(`wait:${read.name}`);
+      resolveShot();
+      assert.equal(read, pageSteeringMonitorReady);
+      return { dispose: async () => {} };
+    },
+    async evaluate(read, arg) {
+      calls.push(`eval:${read.name}`);
+      resolveShot();
+      if (!read.name) return structuredClone(state);
+      if (read.name === "walkPlanningFrame") {
+        return {
+          ...structuredClone(state), walkPrompt: drank ? "" : prompt, walkSupplyFocus: "CANVAS",
+        };
+      }
+      if (read === pageSteeringStatus) return { mode: state.mode, ticks: 5, pointerId: 1, arrivalLatch };
+      if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(1);
+      if (read === pageSteeringInstall) {
+        assert.equal(route, undefined);
+        assert.deepEqual({
+          hp: state.player.hp, healCharges: state.fieldEffects.healCharges,
+        }, commandState);
+        assert.deepEqual([...held], drank ? drinkMoveKeys : []);
+        route = arg.route;
+        assert.deepEqual(route.at(-1), fieldHealTarget);
+        state.challenge.activeSeconds += 2.53;
+        if (!sniper) state.player.hp -= 11;
+        if (state.player.hp <= 0) state.mode = "dead";
+        return {
+          active: true, installed: true, captured: true,
+          simTime: state.challenge.activeSeconds, hp: state.player.hp, pos: start,
+        };
+      }
+      if (read === movementFieldsOf) {
+        assert.ok(route);
+        assert.equal(state.mode, "playing");
+        Object.assign(state.player, route.at(-1));
+        arrivalLatch = { simTime: state.challenge.activeSeconds, hp: state.player.hp, gap: 0 };
+        return read(state);
+      }
+      assert.equal(read, pageSteeringStop);
+      return { trace: [], arrivalLatch };
+    },
+  };
+  return { page, state, calls, held, arrived: () => Boolean(arrivalLatch) };
+}
+
+function assertDrinkMoveOrder(calls) {
+  const press = calls.indexOf("press:KeyE");
+  assert.ok(press >= 0);
+  assert.deepEqual(calls.slice(press + 1, press + 4), [
+    ...drinkMoveKeys.map((key) => `down:${key}`), "eval:walkPlanningFrame",
+  ]);
+  const command = calls.indexOf("eval:pageSteeringInstall");
+  assert.ok(command > press);
+  assert.ok(calls.findIndex((call) => call.startsWith("up:")) > command);
+}
+
 test("B5dt walk 35 drinks reserved water before prewarm and survives the ack bleed", async (t) => {
   const start = { x: -8.484, z: 5.197 };
-  const target = { x: -13, z: -7 };
-  const fieldHealPrompt = "取用保留淨水 · 恢復 20 生命";
   for (const scenario of [
-    { name: "walk 35", hp: 11, drinks: true },
+    { name: "walk 35", hp: 11, drinks: true, commandState: { hp: 31, healCharges: 0 } },
     { name: "distant station", healPosition: [-13, -7] },
     { name: "empty station", healCharges: 0 },
     { name: "full health", hp: 100 },
     { name: "different prompt", prompt: "交付淨水" },
   ]) {
     await t.test(scenario.name, async () => {
-      const state = {
-        mode: "playing", mission: "broken-water", camera: 0,
-        player: { ...start, hp: scenario.hp ?? 20 },
-        challenge: { activeSeconds: 65.67 },
-        stats: { itemsUsed: 1 },
-        profile: { equipment: { item: "medkit" }, inventory: { medkit: 0 }, supplies: { medicine: 0 } },
-        fieldEffects: {
-          healCharges: scenario.healCharges ?? 1,
-          healPosition: scenario.healPosition ?? [start.x, start.z],
-        },
-        enemies: [{ x: -8, z: 3, hp: 100, shotLineClear: true }],
-        colliders: [],
-      };
-      const before = { hp: state.player.hp, healCharges: state.fieldEffects.healCharges };
-      const commandState = scenario.drinks ? { hp: 31, healCharges: 0 } : before;
-      const keys = [];
-      let route, arrivalLatch, acked = false;
-      const page = {
-        locator: () => ({ evaluate: async () => true }),
-        keyboard: {
-          async press(key) {
-            keys.push(key);
-            assert.equal(key, "KeyE");
-            assert.equal(route, undefined);
-            state.player.hp += 20;
-            state.fieldEffects.healCharges--;
-          },
-        },
-        async waitForFunction(read, arg, options) {
-          if (read !== pageSteeringMonitorReady) {
-            assert.equal(read.name, "fieldHealAppliedFrame");
-            assert.deepEqual(arg, before);
-            assert.ok(options.timeout > 0 && Number.isFinite(options.timeout));
-            assert.equal(read(arg, state), true);
-          }
-          return { dispose: async () => {} };
-        },
-        async evaluate(read, arg) {
-          if (!read.name) return structuredClone(state);
-          if (read.name === "walkPlanningFrame") {
-            return {
-              ...structuredClone(state),
-              walkPrompt: keys.length ? "" : scenario.prompt ?? fieldHealPrompt,
-              walkSupplyFocus: "CANVAS",
-            };
-          }
-          if (read === pageSteeringStatus) {
-            assert.deepEqual(keys, scenario.drinks ? ["KeyE"] : []);
-            return { mode: state.mode, ticks: 5, pointerId: 1, arrivalLatch };
-          }
-          if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(1);
-          if (read === pageSteeringInstall) {
-            assert.equal(route, undefined);
-            assert.deepEqual({
-              hp: state.player.hp, healCharges: state.fieldEffects.healCharges,
-            }, commandState);
-            route = arg.route;
-            assert.deepEqual(route.at(-1), target);
-            state.challenge.activeSeconds += 2.53;
-            state.player.hp -= 11;
-            if (state.player.hp <= 0) state.mode = "dead";
-            acked = true;
-            return {
-              active: true, installed: true, captured: true,
-              simTime: state.challenge.activeSeconds, hp: state.player.hp, pos: start,
-            };
-          }
-          if (read === movementFieldsOf) {
-            assert.ok(acked);
-            assert.equal(state.mode, "playing");
-            Object.assign(state.player, route.at(-1));
-            arrivalLatch = { simTime: state.challenge.activeSeconds, hp: state.player.hp, gap: 0 };
-            return read(state);
-          }
-          assert.equal(read, pageSteeringStop);
-          return { trace: [], arrivalLatch };
-        },
-      };
-
-      await walk(page, target, 0);
-      assert.deepEqual(keys, scenario.drinks ? ["KeyE"] : []);
-      assert.equal(state.player.hp, commandState.hp - 11);
-      assert.ok(arrivalLatch);
+      const { page, calls, held, state, arrived } = fieldHealWalkStub({ ...scenario, start });
+      await walk(page, fieldHealTarget, 0);
+      if (scenario.drinks) {
+        assertDrinkMoveOrder(calls);
+        assert.deepEqual(calls.filter((call) => call.startsWith("up:")),
+          drinkMoveKeys.map((key) => `up:${key}`));
+      } else {
+        assert.ok(calls.every((call) => !call.startsWith("press:")));
+      }
+      assert.equal(held.size, 0);
+      assert.equal(state.player.hp, (scenario.commandState?.hp ?? scenario.hp ?? 20) - 11);
+      assert.ok(arrived());
       const traces = {};
       attachCampaignWalkTraces(page, traces);
       const uses = traces.campaignPollTrace.filter(({ event }) => event === "fieldHealUse");
@@ -5328,4 +5381,37 @@ test("B5dt walk 35 drinks reserved water before prewarm and survives the ack ble
       }
     });
   }
+});
+
+test("B5e0 walk 36 drinks and moves off the sniper's locked aim point", async () => {
+  const scenario = { start: b5e0Start, hp: 2, sniper: true, commandState: { hp: 22, healCharges: 0 } };
+  const { page, calls, held, state, arrived } = fieldHealWalkStub(scenario);
+  await walk(page, fieldHealTarget, 0);
+  assertDrinkMoveOrder(calls);
+  assert.equal(held.size, 0);
+  assert.ok(arrived());
+  assert.equal(state.player.hp, 22);
+  const traces = {};
+  attachCampaignWalkTraces(page, traces);
+  const use = traces.campaignPollTrace.find(({ event }) => event === "fieldHealUse");
+  assert.deepEqual(
+    [use.hpBefore, use.hpAfter, use.healChargesBefore, use.healChargesAfter, use.keys],
+    [2, 22, 1, 0, drinkMoveKeys],
+  );
+  const move = traces.campaignPageTrace.find(({ event }) => event === "fieldHealMove");
+  assert.equal(move.reason, "command-dispatched");
+  assert.deepEqual(move.keys, drinkMoveKeys);
+  assert.equal(move.gap, Math.hypot(fieldHealTarget.x - b5e0Start.x, fieldHealTarget.z - b5e0Start.z));
+  assert.ok(use.moveHoldWallMs >= 0 && use.moveHoldWallMs <= move.holdWallMs);
+  assert.ok(move.holdWallMs < 1000);
+
+  // Replay the old press-then-read order with the same burst and no displacement.
+  const control = fieldHealWalkStub(scenario);
+  await control.page.keyboard.press("KeyE");
+  assert.equal(control.state.player.hp, 22);
+  const shot = await control.page.evaluate(function walkPlanningFrame() {});
+  assert.equal(shot.mode, "dead");
+  assert.equal(shot.player.hp, 0);
+  assert.equal(shot.fieldEffects.healCharges, 0);
+  assert.deepEqual({ x: shot.player.x, z: shot.player.z }, b5e0Start);
 });
