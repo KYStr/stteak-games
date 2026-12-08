@@ -82,7 +82,6 @@ import {
   ackLatencyFailureDue,
   ackWallLatencyDue,
   ackWindowPrearmDecision,
-  openWalkRefusalDecision,
   keyboardAssistDecision,
   pressureWatchdogSuppressed,
   stuckDecision,
@@ -2196,22 +2195,11 @@ test("B5dx walk above critical hp does not pre-arm and takes the ack-window burs
   assert.equal(events.filter(([name]) => name === "key-down").length, 0);
 });
 
-test("B5dz open-walk refusal requires critical hp, no healing, exposure, distance, and interaction", () => {
-  const doomed = { hp: 11, healingAvailable: false, exposed: true, gap: 23.4, expectInteraction: true };
-  assert.equal(openWalkRefusalDecision(doomed), "refuse");
-  for (const hp of [25, 28, 82, 0, undefined])
-    assert.equal(openWalkRefusalDecision({ ...doomed, hp }), null);
-  assert.equal(openWalkRefusalDecision({ ...doomed, healingAvailable: true }), null);
-  assert.equal(openWalkRefusalDecision({ ...doomed, exposed: false }), null);
-  for (const gap of [4, 10]) assert.equal(openWalkRefusalDecision({ ...doomed, gap }), null);
-  for (const expectInteraction of [false, undefined])
-    assert.equal(openWalkRefusalDecision({ ...doomed, expectInteraction }), null);
-});
-
-async function walkB5dyWalk60Geometry({ hp, surfaceMode }) {
-  const target = { x: 11, z: 6.3 };
+async function walkB5dyWalk60Geometry({
+  hp, surfaceMode, position = { x: -11.704, z: 11.962 }, target = { x: 11, z: 6.3 },
+}) {
   const sim = 41.15;
-  let player = { x: -11.704, z: 11.962, hp };
+  let player = { ...position, hp };
   let pointerId = null, installed = false, arrivalLatch = null;
   const events = [];
   const held = new Set();
@@ -2249,8 +2237,8 @@ async function walkB5dyWalk60Geometry({ hp, surfaceMode }) {
       if (read === pageSteeringStatus)
         return { mode: "playing", ticks: 5, pointerId, arrivalLatch, pressuredTicks: installed ? 3 : 0 };
       if (read === pageSteeringInstall) {
-        if (hp < 25 || surfaceMode === "dead")
-          assert.fail("walkCommand must not be sent for a refused or dead walk");
+        if (surfaceMode === "dead")
+          assert.fail("walkCommand must not be sent for a dead walk");
         assert.equal(pointerId, 9);
         assert.deepEqual(config.target, target);
         events.push(["command"]);
@@ -2279,13 +2267,12 @@ async function walkB5dyWalk60Geometry({ hp, surfaceMode }) {
   });
   const traces = {};
   try {
-    if (hp < 25) await assert.rejects(run(), /Refused open walk/);
-    else if (surfaceMode === "dead") await assert.rejects(run(), /dead during prewarm/);
+    if (surfaceMode === "dead") await assert.rejects(run(), /dead during prewarm/);
     else {
       await run();
       assert.deepEqual({ x: player.x, z: player.z }, target);
     }
-    if (hp < 25 || surfaceMode === "dead")
+    if (surfaceMode === "dead")
       assert.equal(pointerId, null, "a failed walk must release the steering mouse");
     assert.equal(held.size, 0, "the walk must release steering keys");
   } finally {
@@ -2295,17 +2282,34 @@ async function walkB5dyWalk60Geometry({ hp, surfaceMode }) {
   return { traces, events };
 }
 
-test("B5dz critical-hp open walk with no supply is refused before prewarm", async () => {
-  const { traces, events } = await walkB5dyWalk60Geometry({ hp: 11, surfaceMode: "playing" });
-  const { campaignPageTrace, campaignPollTrace } = traces;
-  assert.equal(campaignPageTrace.find(({ event }) => event === "walkStart")?.hp, 11);
-  const refusal = campaignPageTrace.find(({ event }) => event === "walkRefused");
-  assert.equal(refusal?.reason, "critical-hp-no-supply");
-  assert.ok(Math.abs(refusal.gap - 23.4) < 0.01);
-  assert.ok(campaignPollTrace.some(({ event }) => event === "walkRefused"));
-  assert.equal(campaignPageTrace.some(({ event }) =>
-    ["walkCommand", "capturePrewarm", "captureAttempt", "ackWindowPrearm"].includes(event)), false);
-  assert.deepEqual(events, []);
+test("B5e5 B5e4 walk 9 at hp 23 proceeds and resolves", async () => {
+  const position = { x: 7.291, z: 4.999 };
+  const target = { x: -15, z: -8 };
+  const { traces: { campaignPageTrace, campaignPollTrace }, events } =
+    await walkB5dyWalk60Geometry({ hp: 23, surfaceMode: "playing", position, target });
+  const start = campaignPollTrace.find(({ event }) => event === "walkStart");
+  assert.equal(start?.hp, 23);
+  assert.deepEqual(start?.pos, position);
+  assert.deepEqual(start?.target, target);
+  assert.equal(campaignPageTrace.filter(({ event }) => event === "walkCommand").length, 1);
+  assert.equal(campaignPageTrace.some(({ event }) => event === "walkRefused"), false);
+  assert.equal(campaignPollTrace.some(({ event }) => event === "walkRefused"), false);
+  assert.deepEqual(events.filter(([event]) => event === "command"), [["command"]]);
+  assert.ok(events.some(([event]) => event === "key-down"));
+});
+
+test("B5e5 B5dy walk 60 at hp 11 prewarms and proceeds", async () => {
+  const { traces: { campaignPageTrace, campaignPollTrace } } =
+    await walkB5dyWalk60Geometry({ hp: 11, surfaceMode: "playing" });
+  const commands = campaignPageTrace.filter(({ event }) => event === "walkCommand");
+  assert.equal(commands.length, 1);
+  assert.equal(campaignPageTrace.some(({ event }) => event === "walkRefused"), false);
+  assert.equal(campaignPollTrace.some(({ event }) => event === "walkRefused"), false);
+  const prewarmIndex = campaignPageTrace.findIndex(({ event }) => event === "capturePrewarm");
+  assert.ok(prewarmIndex >= 0 && prewarmIndex < campaignPageTrace.indexOf(commands[0]));
+  assert.equal(campaignPageTrace[prewarmIndex].hp, 11);
+  assert.ok(campaignPageTrace.some(({ event, phase, captured }) =>
+    event === "captureAttempt" && phase === "prewarm" && captured === true));
 });
 
 test("B5dz death-mode prewarm capture aborts before the walk command", async () => {
