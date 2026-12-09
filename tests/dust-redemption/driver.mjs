@@ -3332,9 +3332,9 @@ async function runWalkRoute(
       // itself is fast in wall time (255-840 ms across B5ds/B5du/B5dw) but
       // the sim runs ~5x wall, so the window costs 0.77-3.18 sim s standing
       // still — exactly the window guard windups resolve in (B5dw walk 35:
-      // 25 hp in 1.77 sim s). Keyboard input goes through the CDP Input
-      // domain, not the Runtime.evaluate queue the install ack waits on, so
-      // it can move the player off the locked aim point during the wait.
+      // 25 hp in 1.77 sim s). Dispatch keyboard input before the install
+      // evaluate so it can move the player off the locked aim point during
+      // the wait.
       // Best-effort only: any failure is traced and the walk proceeds on
       // the normal page-steering path. Bounded to one hold per command, at
       // most 1000 ms wall (below the 1500 ms ack-overdue assist), and the
@@ -3360,12 +3360,13 @@ async function runWalkRoute(
         const owned = [];
         if (keys.length) {
           try {
-            for (const key of keys) {
-              if (heldKeys.has(key)) continue;
+            const presses = await Promise.allSettled(keys.filter((key) => !heldKeys.has(key)).map(async (key) => {
               await p.keyboard.down(key);
               heldKeys.add(key);
               owned.push(key);
-            }
+            }));
+            const failedPress = presses.find(({ status }) => status === "rejected");
+            if (failedPress) throw failedPress.reason;
             reason = "ack-arrived";
             while (generation === commandGeneration && !ack &&
                 Date.now() - startedWallMs < ackWindowPrearmWallCapMs) {
@@ -3473,23 +3474,18 @@ async function runWalkRoute(
           target: (recoveryRoute ?? route).at(-1),
           commandSentWallMs, commandAckWallMs: null,
         }]);
-        const install = p.evaluate(pageSteeringInstall, config);
-        const pending = boundedPromise(install, 2 * monitorTimeoutMs);
         if (fieldHealMove.hold) {
           // Join the drink hold before the ack pre-arm can press the same keys.
-          void pending.catch(() => {});
           const hold = fieldHealMove.hold;
           await hold.stop("command-dispatched");
           fieldHealMove.hold = undefined;
         }
-        // B5dx: do not stand still on the locked aim point while the ack
-        // is pending at critical hp — pre-arm keyboard movement now, in
-        // parallel with the install evaluate; the ack handler takes over
-        // page steering when it resolves. The walk joins the pre-arm in
-        // walkRoute's finally, so no keys are still held (and its trace
-        // row is recorded) by the time the walk returns.
+        // B5ec: send the B5dx key-downs before the install evaluate can
+        // queue input behind it. walkRoute joins the pre-arm in its finally.
         if (!suppressPrearm && ackWindowPrearmDecision({ hp: d.player?.hp }) === "prearm")
           ackPrearmPending = prearmAckWindow(generation, commandSim, d.player.hp);
+        const install = p.evaluate(pageSteeringInstall, config);
+        const pending = boundedPromise(install, 2 * monitorTimeoutMs);
         void pending.then((command) => {
           if (generation === commandGeneration) clearTimeout(ackWallTimer);
           if (!command) {

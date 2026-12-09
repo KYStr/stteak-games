@@ -2045,6 +2045,7 @@ const b5dxWalk35Sim = 64.41;
 
 async function walkWithDelayedAck({
   hp, position = b5dxWalk35Start, target = b5dxWalk35Target, replaySettleDrift = false,
+  ackDelayWallMs = 377, ackDelaySim = 1.77,
 }) {
   let player = { ...position, hp };
   let pointerId = null, commands = 0, sim = b5dxWalk35Sim, installed = false;
@@ -2084,6 +2085,8 @@ async function walkWithDelayedAck({
     keyboard: {
       async down(key) {
         assert.match(key, /^Arrow/);
+        // Input dispatched behind an in-flight install reaches the page after its ack.
+        if (!installed && installPending) await installPending;
         held.add(key);
         events.push(["key-down", key, Date.now()]);
       },
@@ -2104,11 +2107,11 @@ async function walkWithDelayedAck({
     async waitForTimeout(ms) {
       // Real wall wait: the pre-arm loop polls on this, so a fake that
       // returned immediately would spin sim time forward thousands of
-      // times before the 377 ms ack resolved. Before installation, the
+      // times before the install ack resolved. Before installation, the
       // fake applies keyboard movement at 4 m/s wall time.
       await new Promise((resolve) => setTimeout(resolve, ms));
       if (!installed) moveHeldKeys(ms);
-      sim += ms / 1000 * (1.77 / 0.377);
+      sim += ms / 1000 * (ackDelaySim / (ackDelayWallMs / 1000));
     },
     async waitForFunction(read) {
       if (read === pageSteeringMonitorReady)
@@ -2116,7 +2119,8 @@ async function walkWithDelayedAck({
       assert.fail(`unexpected waitForFunction predicate: ${read?.name ?? read}`);
     },
     async evaluate(read, config) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (read !== pageSteeringInstall)
+        await new Promise((resolve) => setTimeout(resolve, 0));
       if (read === pageKeyboardFocus) return { focused: true, activeTag: "CANVAS" };
       if (read === pageCaptureSurfaceStatus) return readyCaptureSurface(pointerId);
       // Live, the monitor's evaluates queue behind the pending install
@@ -2139,20 +2143,20 @@ async function walkWithDelayedAck({
         arrivalLatch = undefined;
         attemptStart = player;
         const commandSim = sim;
-        // The B5dw ack: 377 ms wall, 1.77 sim s, captured but not installed.
+        // Start the queue at dispatch, before yielding to other input.
         installPending = new Promise((resolve) => setTimeout(() => {
           installed = true;
-          sim = Math.max(sim, commandSim + 1.77);
+          sim = Math.max(sim, commandSim + ackDelaySim);
           const displacement = Math.hypot(player.x - attemptStart.x, player.z - attemptStart.z);
           if (!replaySettleDrift && displacement < 0.5)
-            player = { ...player, hp: player.hp - 25 };
+            player = { ...player, hp: Math.max(0, player.hp - 25) };
           if (replaySettleDrift) latchArrival();
           events.push(["ack", Date.now(), displacement, player.hp]);
           resolve({
             active: true, installed: false, captured: true, simTime: sim,
             hp: player.hp, pos: { x: player.x, z: player.z },
           });
-        }, 377));
+        }, ackDelayWallMs));
         return installPending;
       }
       if (read === pageSteeringStop) return { arrived: true, trace: [] };
@@ -2212,6 +2216,19 @@ test("B5dx walk above critical hp does not pre-arm and takes the ack-window burs
   const [ackEvent] = events.filter(([name]) => name === "ack");
   assert.equal(ackEvent[2], 0);
   assert.equal(events.filter(([name]) => name === "key-down").length, 0);
+});
+
+test("B5ec walk 34 moves before the install ack and survives at 20 hp", { timeout: 8000 }, async () => {
+  const { campaignPageTrace, events, player } = await walkWithDelayedAck({
+    hp: 20, position: { x: 4.754, z: 11.464 }, target: { x: -8.7, z: 5 },
+    ackDelayWallMs: 553, ackDelaySim: 2.60,
+  });
+  const ack = campaignPageTrace.find(({ event }) => event === "walkCommandAck");
+  assert.equal(ack?.hp, 20);
+  assert.ok(Math.abs(ack.ackLatencySim - 2.60) < 0.05);
+  const ackEvent = events.find(([name]) => name === "ack");
+  assert.ok(ackEvent[2] >= 0.5, `displacement at ack ${ackEvent[2]} should clear the locked aim point`);
+  assert.equal(player.hp, 20);
 });
 
 const walk38Target = { x: -18, z: -15.2 };
@@ -5570,7 +5587,12 @@ function fieldHealWalkStub({
         assert.deepEqual({
           hp: state.player.hp, healCharges: state.fieldEffects.healCharges,
         }, commandState);
-        assert.deepEqual([...held], drank ? drinkMoveKeys : []);
+        const hpAtCommand = hp + (drank ? 20 : 0);
+        const waypoint = arg.route[1];
+        const prearmKeys = hpAtCommand <= 25 && waypoint
+          ? keyboardKeysForVector(waypoint.x - start.x, waypoint.z - start.z, 0)
+          : [];
+        assert.deepEqual([...held], prearmKeys);
         route = arg.route;
         assert.deepEqual(route.at(-1), fieldHealTarget);
         state.challenge.activeSeconds += 2.53;
@@ -5603,7 +5625,8 @@ function assertDrinkMoveOrder(calls) {
   ]);
   const command = calls.indexOf("eval:pageSteeringInstall");
   assert.ok(command > press);
-  assert.ok(calls.findIndex((call) => call.startsWith("up:")) > command);
+  const firstUp = calls.findIndex((call) => call.startsWith("up:"));
+  assert.ok(firstUp > press && firstUp < command);
 }
 
 test("B5dt walk 35 drinks reserved water before prewarm and survives the ack bleed", async (t) => {
