@@ -181,6 +181,7 @@ export function enterRoom(state, roomId, risk = 'steady') {
   state.phase = 'combat'; state.roomElapsed = 0; state.roomHits = 0; state.wave = 0;
   state.enemies = []; state.projectiles = []; state.effects = []; state.pendingWaves = [];state.waveArrival=null;
   Object.assign(state.player, { x: 0, z: 6.8, angle: Math.PI, action: 'idle', actionTime: 0, attack: null, invuln: .7, charge: 0, cooldown: 0, heldTime: 0, wasBlocking: false, energy: state.player.maxEnergy });
+  if (boss && state.difficulty === 'standard' && state.player.hp < state.player.maxHp * 0.5) state.player.hp = state.player.maxHp * 0.5;
   state.rewardOptions = []; state.rewardChoices = []; state.routeOptions = []; state.routeChoices = [];
   if (boss) {
     state.enemies.push(enemyAt(state, crownType(state), 0, -4.7));

@@ -23,7 +23,7 @@ export const ROUTES = [
 ];
 export const DIFFICULTIES = [
   { id: 'pilgrim', name: '行旅', description: '傷害降低 30%，反擊窗口較寬；王座前搖 +20%、恢復 +15%、王座傷害另減 15%。', enemyDamage: .7, enemyHp: .9, parryWindow: .32, bossWindupMultiplier: 1.2, bossRecoveryMultiplier: 1.15, bossDamageMultiplier: .85 },
-  { id: 'standard', name: '守誓', description: '原始戰鬥節奏，靠讀招與距離取勝。', enemyDamage: 1, enemyHp: 1, parryWindow: .22, bossWindupMultiplier: 1, bossRecoveryMultiplier: 1, bossDamageMultiplier: 1 },
+  { id: 'standard', name: '守誓', description: '原始戰鬥節奏，靠讀招與距離取勝。', enemyDamage: 1, enemyHp: 1, parryWindow: .22, bossWindupMultiplier: 1.1, bossRecoveryMultiplier: 1.15, bossDamageMultiplier: 0.9 },
 ];
 const PILGRIMAGE_POOLS = [ROOMS.slice(0,4).map(r=>r.id),ROOMS.slice(4,8).map(r=>r.id),ROOMS.slice(8,12).map(r=>r.id)];
 export const CHAPTERS = ['初誓 · 守住餘火','交火 · 穿越灰燼','解封 · 王座之前'];
