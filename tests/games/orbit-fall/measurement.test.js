@@ -200,3 +200,28 @@ test('actual main.animate keeps about 600 physics steps over 10 seconds while th
   assert.ok(Math.max(...outcomes.map(result => result.steps)) - Math.min(...outcomes.map(result => result.steps)) <= 1);
   t.diagnostic(JSON.stringify(outcomes));
 });
+
+test('actual animate bounds repeated stalls and bills skipped ticks without carrying debt', async () => {
+  const main = await readFile(new URL('../../../public/games/orbit-fall/main.js', import.meta.url), 'utf8');
+  const start = main.indexOf('function animate(now)');
+  const end = main.indexOf("addEventListener('keydown'", start);
+  const frameClock = new Float64Array(9);
+  let steps = 0, billed = 0, now = 0;
+  const sandbox = vm.createContext({
+    ready: true, started: true, modal: null, run: {status:'running'}, measurement: null,
+    frameClock, updateSamples: [], frameSamples: [], totalActiveFrames: 0, sampleCursor: 0,
+    performance: {now:()=>now}, requestAnimationFrame() {}, zeroInput: {}, movement: {},
+    inputState:()=>({}), physics: {}, tickResult: {}, audio: {update() {}}, state: {},
+    view: {render() {}, update() {}}, updateHud() {}, $:()=>({classList:{remove() {}}}),
+    chargeTime(seconds) { billed += seconds; }, step() { steps++; billed += 1/60; }
+  });
+  vm.runInContext(main.slice(start,end), sandbox);
+  for (const ms of [999,999,250,900,1000,17,17]) {
+    const before = steps;
+    sandbox.animate(now += ms);
+    assert.equal(steps-before, ms >= 100 ? 6 : 1);
+    assert.ok(frameClock[3] >= 0 && frameClock[3] < 1/60);
+    assert.ok(Math.abs(billed + frameClock[3] - now/1000) < 1e-8);
+    assert.ok(Math.abs(frameClock[8] + steps/60 - billed) < 1e-8);
+  }
+});

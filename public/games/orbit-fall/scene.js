@@ -1,3 +1,4 @@
+import {AdaptiveQuality} from './settings.js';
 import * as THREE from './vendor/three.module.js';
 import {createAstronaut,animateAstronaut,createRoomKit,createDevice,setDeviceState,animateDevice,cacheDeviceNodes,createRoomDetails} from './models.js';
 import {pressureState} from './pressure.js';
@@ -71,27 +72,41 @@ export class StationView {
     this.canvas=canvas;this.settings=settings;this.scene=new THREE.Scene();this.scene.background=new THREE.Color('#06131f');this.scene.fog=new THREE.FogExp2('#071421',.014);
     this.renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});this.renderer.outputColorSpace=THREE.SRGBColorSpace;this.renderer.toneMapping=THREE.ACESFilmicToneMapping;this.renderer.toneMappingExposure=1.15;
     const gl=this.renderer.getContext(),debug=gl.getExtension('WEBGL_debug_renderer_info');this.software=/swiftshader|llvmpipe|software/i.test(debug?gl.getParameter(debug.UNMASKED_RENDERER_WEBGL):'');
-    this.renderer.shadowMap.enabled=settings.quality!=='low'&&!this.software;this.renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+    this.quality=new AdaptiveQuality(settings.quality);this.renderer.shadowMap.type=THREE.PCFSoftShadowMap;
     this.camera=new THREE.PerspectiveCamera(44,1,.1,300);this.camera.position.set(15,17,22);this.target=new THREE.Vector3(0,2,0);this.cameraPose=new Float64Array(6).fill(NaN);this.mode='fixed';this.yaw=0;
     this.scene.add(new THREE.HemisphereLight('#c6e9ee','#18304a',2));
     this.key=new THREE.DirectionalLight('#d1ebff',3.1);this.key.position.set(3,15,8);this.key.castShadow=true;this.key.shadow.mapSize.set(1024,1024);Object.assign(this.key.shadow.camera,{left:-12,right:12,top:12,bottom:-12,near:1,far:45});this.key.shadow.bias=-.001;this.scene.add(this.key);
     const amber=new THREE.PointLight('#ffb86d',35,30,2);amber.position.set(-6,7,-5);this.scene.add(amber);const cyan=new THREE.PointLight('#71c4d8',32,28,2);cyan.position.set(7,4,4);this.scene.add(cyan);
     const stars=new Float32Array(900);for(let i=0;i<300;i++){const a=i*2.39996,r=65+(i%17);stars[i*3]=Math.cos(a)*r;stars[i*3+1]=10+(i%31)*2;stars[i*3+2]=Math.sin(a)*r}
-    const sg=new THREE.BufferGeometry();sg.setAttribute('position',new THREE.BufferAttribute(stars,3));this.scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:'#bfd3e7',size:.14,sizeAttenuation:true})));
+    const sg=this.stars=new THREE.BufferGeometry();sg.setAttribute('position',new THREE.BufferAttribute(stars,3));this.scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:'#bfd3e7',size:.14,sizeAttenuation:true})));
     const planet=new THREE.Mesh(new THREE.SphereGeometry(24,40,24),new THREE.MeshStandardMaterial({color:'#253f56',roughness:.95,metalness:.1}));planet.position.set(-45,-11,-70);this.scene.add(planet);
-    const ring=new THREE.Mesh(new THREE.TorusGeometry(32,.2,8,120),new THREE.MeshBasicMaterial({color:'#7a9bab'}));ring.rotation.x=1.2;ring.position.copy(planet.position);this.scene.add(ring);
+    const ring=this.planetRing=new THREE.Mesh(new THREE.TorusGeometry(32,.2,8,120),new THREE.MeshBasicMaterial({color:'#7a9bab'}));ring.rotation.x=1.2;ring.position.copy(planet.position);this.scene.add(ring);
     this.skinnedDepthMaterial=new THREE.MeshDepthMaterial({depthPacking:THREE.RGBADepthPacking});
     this.astronaut=createAstronaut();if(this.software){useVertexLighting(this.astronaut);batchSuit(this.astronaut);}
     this.astronaut.traverse(o=>{
       if(o.isSkinnedMesh&&o.castShadow)o.customDepthMaterial=this.skinnedDepthMaterial;
     });
-    this.astronaut.scale.setScalar(.75);this.scene.add(this.astronaut);this.raycaster=new THREE.Raycaster();this.pointer=new THREE.Vector2();this.devices=[];this.cache=new Map();this.roomGroup=null;this.beam=null;this.lastFrame=performance.now();this.resize();
+    this.astronaut.scale.setScalar(.75);this.scene.add(this.astronaut);this.raycaster=new THREE.Raycaster();this.pointer=new THREE.Vector2();this.devices=[];this.cache=new Map();this.roomGroup=null;this.beam=null;this.resize();
     this.resizeObserver=new ResizeObserver(()=>this.resize());this.resizeObserver.observe(canvas);
     this.markerLayer=document.createElement('div');this.markerLayer.id='world-markers';canvas.parentElement.append(this.markerLayer);
     this.playerMarker=document.createElement('span');this.playerMarker.className='player-marker';this.playerMarker.textContent='▽ 你';this.markerLayer.append(this.playerMarker);
     this.altitudeLine=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]),new THREE.LineBasicMaterial({color:'#8dc5d0',transparent:true,opacity:.5,depthTest:false}));this.scene.add(this.altitudeLine);this.labels=[];this.projection=new THREE.Vector3();this.playerPosition=new THREE.Vector3();this.debrisScratch=[0,0,0];this.pressureScratch={};
   }
-  resize(){const w=this.canvas.clientWidth,h=this.canvas.clientHeight;this.viewport={width:w,height:h};this.markerSizesDirty=true;this.renderer.setPixelRatio(this.software?Math.min(1,(this.settings.quality==='low'?640:Math.max(960,w*2/3))*(this.settings.quality==='low'?(this.renderScale||1):Math.max(1,this.renderScale||1))/w):Math.min(devicePixelRatio||1,this.settings.quality==='low'?1:1.6));this.renderer.setSize(w,h,false);this.camera.aspect=w/h;this.camera.updateProjectionMatrix();this.renderer.shadowMap.enabled=this.settings.quality!=='low'&&!this.software;this.dirty=true}
+  resize(){
+    this.quality.select(this.settings.quality);
+    const tier=this.quality.level,w=this.canvas.clientWidth,h=this.canvas.clientHeight;
+    if(!w||!h||this.contextLost)return;
+    this.viewport={width:w,height:h};this.markerSizesDirty=true;
+    const limit=this.software?Math.min(1,(tier.name==='low'?640:tier.name==='mid'?800:Math.max(960,w*2/3))/w):Infinity;
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio||1,tier.dpr,limit));
+    this.renderer.setSize(w,h,false);
+    this.camera.aspect=w/h;this.camera.updateProjectionMatrix();
+    this.key.castShadow=this.renderer.shadowMap.enabled=tier.shadows&&!this.software;
+    this.stars.setDrawRange(0,tier.stars);
+    this.planetRing.visible=tier.ring;
+    this.dirty=true;
+  }
+
   addDevice(kind,pos,data={},state='offline'){const mesh=createDevice(kind,state);if(this.software)useVertexLighting(mesh);batchDevice(mesh,this.software);mesh.position.fromArray(pos);this.roomGroup.add(mesh);const d={kind,mesh,pos:new THREE.Vector3(...pos),anchor:{x:0,y:0,anchorX:0,width:100,height:24,hidden:false,displaced:false,avoidX:NaN},...data};mesh.userData.interaction=d;this.devices.push(d);return d}
   createMarkers(){for(const l of this.labels)l.remove();this.labels=[];this.dockingMarkerOrder=0;this.dockingMarkerCenter=null;this.clampedMarkerCenters={target:null,crate:null};this.markerSizesDirty=true;this.markerItems=[];this.playerAnchor={x:0,y:0,anchorX:0,width:45,height:20,hidden:false};this.markerItems.push(this.playerAnchor);for(const d of this.devices){if(d.id==='oxygen'||d.id==='light-target')continue;const el=document.createElement('span');el.className='world-marker';el.textContent=d.id==='tools'?'◆ 裝備架 · F':d.id==='exit'?'↗ 艙門':d.id==='signal'?'≋ 訊號':d.id==='crate'?`▣ ${this.puzzle?.activeObjectId?.replace('crate-cell-','電芯 ')||'電池'}`:d.id==='target'?`▧ 插座 ${this.puzzle?.phaseIndex!==undefined?this.puzzle.phaseIndex+1:''}`:d.id==='ending'?'◆ 能源終端':d.id==='hazard'?(this.room.hazard==='arc'?'⚡ 電弧':this.room.hazard==='debris'?'◇ 碎片':'≋ 洩漏'):d.id.startsWith('mirror')?`鏡 ${d.index+1}`:d.id.startsWith('valve')?`閥 ${d.index+1}`:d.label;if(d.id==='crate'||d.id==='target'){const line=document.createElement('span');line.className='marker-leader';line.dataset.marker=d.id;line.hidden=true;line.setAttribute('aria-hidden','true');this.markerLayer.append(line);this.labels.push(line);d.markerLeader=line}this.markerLayer.append(el);this.labels.push(el);d.marker=el;d.markerPower=undefined;d.markerAngle=undefined;d.direct=undefined;d.anchor.avoidX=NaN;d.anchor.lastX=NaN;d.anchor.lastY=NaN;d.anchor.element=el;d.anchor.device=d;this.initMarkerTransform(d.anchor);this.markerItems.push(d.anchor)}this.playerAnchor.element=this.playerMarker;this.initMarkerTransform(this.playerAnchor);this.leaderData=new Float64Array(this.markerItems.length*4).fill(NaN);this.markerData=new Float64Array(this.markerItems.length*MARKER_STRIDE);for(let i=0;i<this.markerItems.length;i++){this.markerItems[i].offset=i*MARKER_STRIDE;this.markerData[i*MARKER_STRIDE+5]=NaN;this.markerData[i*MARKER_STRIDE+8]=NaN;this.markerData[i*MARKER_STRIDE+9]=NaN}} // 換房時同時清除貼邊避讓記憶，其他文字及leader建立方式不變。
   initMarkerTransform(point){if(typeof CSSTranslate!=='function')return;point.cssX=CSS.px(0);point.cssY=CSS.px(0);point.cssTransform=new CSSTransformValue([new CSSTranslate(point.cssX,point.cssY),new CSSTranslate(CSS.percent(-50),CSS.percent(-100))]);const d=point.device;if(d?.markerLeader){d.leaderX=CSS.px(0);d.leaderY=CSS.px(0);d.leaderAngle=CSS.rad(0);d.leaderScale=new CSSScale(1,1);d.leaderTransform=new CSSTransformValue([new CSSTranslate(d.leaderX,d.leaderY),new CSSRotate(d.leaderAngle),d.leaderScale])}}
@@ -152,15 +167,7 @@ export class StationView {
   nearestData(pos,ignoreCargo=false){let best=null,min=Infinity;for(let i=0;i<this.devices.length;i++){const d=this.devices[i];if((ignoreCargo&&d.id==='crate')||d.id==='hazard'||d.id==='target'||d.id==='light-target'||d.id.startsWith('crate-cell-')||d.id.startsWith('chamber-')||d.disabled)continue;const dx=d.pos.x-pos[0],dy=d.pos.y-pos[1],dz=d.pos.z-pos[2],dist=dx*dx+dy*dy+dz*dz,range=d.range??3;if(dist<range*range&&dist<min){best=d;min=dist}}return best}
   pick(x,y){const rect=this.canvas.getBoundingClientRect();this.pointer.set((x-rect.left)/rect.width*2-1,-(y-rect.top)/rect.height*2+1);this.raycaster.setFromCamera(this.pointer,this.camera);const hits=this.raycaster.intersectObjects(this.devices.map(d=>d.mesh),true);for(const hit of hits){let p=hit.object;while(p){if(p.userData.interaction)return p.userData.interaction;p=p.parent}}return null}
   update(physics,run,puzzleState,time,dt,input){
-    const stamp=performance.now(),frameMs=Math.min(250,stamp-this.lastFrame);this.lastFrame=stamp;
-    if(run.paused)this.frameAverage=0;
-    else if(this.software){
-      this.frameAverage=this.frameAverage?this.frameAverage*.95+frameMs*.05:frameMs;
-      if(stamp-(this.lastTune||0)>5000){
-        const scale=this.renderScale||1,min=this.settings.quality==='low'?.85:1,next=this.frameAverage>38?Math.max(min,scale-.1):this.frameAverage<24?Math.min(1.2,scale+.1):scale;
-        if(next!==scale){this.renderScale=next;this.resize()}this.lastTune=stamp;
-      }
-    }
+    const stamp=performance.now();
     this.needsRender=false;if(this.contextLost||(run.paused&&!this.dirty))return;this.dirty=false;this.needsRender=true;
     const p=physics.playerPositionData,v=physics.playerVelocityData;this.astronaut.position.set(p[0],p[1],p[2]);const moving=Math.hypot(v[0],v[2])>.15;if(moving)this.astronaut.rotation.y=Math.atan2(v[0],v[2]);
     animateAstronaut(this.astronaut,run.status==='failed'?'damaged':physics.anchored?'anchored':input.brake?'brake':input.thrusting?'thrust':'idle',this.settings.reducedMotion?0:time,run.paused?0:dt);
@@ -188,7 +195,19 @@ export class StationView {
   }
   releaseRoom(group){const geometries=new Set(),materials=new Set();group.traverse(o=>{if(o.geometry)geometries.add(o.geometry);if(o.userData.uniqueStateMaterial&&o.material)materials.add(o.material);if(o.material?.transparent&&o.material.opacity===.28)materials.add(o.material)});for(const g of geometries)g.dispose();for(const m of materials)m.dispose();group.removeFromParent()}
   clearRoomCache(){for(const item of this.cache.values())this.releaseRoom(item.group);this.cache.clear()}
-  render(){if(this.needsRender&&!this.contextLost){this.renderCount=(this.renderCount||0)+1;this.renderer.render(this.scene,this.camera);this.needsRender=false}}
+  render(now,interval,start,active){
+    if(!this.needsRender||this.contextLost)return;
+    // Pair the previous frame's CPU cost with its presentation interval.
+    // Resize before drawing so the switch never presents a cleared buffer.
+    if(active&&this.quality.sample(now,interval,this.lastWork||0))this.resize();
+    this.renderCount=(this.renderCount||0)+1;
+    this.renderer.render(this.scene,this.camera);
+    this.lastWork=active?performance.now()-start:0;
+    this.needsRender=false;
+  }
   dispose(){this.resizeObserver.disconnect();this.markerLayer.remove();const gs=new Set(),ms=new Set(),ts=new Set();const collect=g=>g.traverse(o=>{if(o.geometry)gs.add(o.geometry);for(const m of Array.isArray(o.material)?o.material:o.material?[o.material]:[]){ms.add(m);for(const v of Object.values(m))if(v?.isTexture)ts.add(v)}});collect(this.scene);for(const c of this.cache.values())collect(c.group);for(const t of ts)t.dispose();for(const m of ms)m.dispose();for(const g of gs)g.dispose();this.cache.clear();this.skinnedDepthMaterial?.dispose();this.renderer.dispose()}
-  telemetry(){if(!this.gpu){const gl=this.renderer.getContext(),ext=gl.getExtension('WEBGL_debug_renderer_info');this.gpu={vendor:ext?gl.getParameter(ext.UNMASKED_VENDOR_WEBGL):gl.getParameter(gl.VENDOR),renderer:ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)}}return {updateMs:this.updateMs,renderCount:this.renderCount,roomCache:this.cache.size,gpu:this.gpu,drawCalls:this.renderer.info.render.calls,triangles:this.renderer.info.render.triangles,geometries:this.renderer.info.memory.geometries,textures:this.renderer.info.memory.textures,quality:this.settings.quality,software:this.software,drawingBuffer:[this.canvas.width,this.canvas.height],dpr:this.renderer.getPixelRatio(),camera:this.mode}}
+  telemetry(){if(!this.gpu){const gl=this.renderer.getContext(),ext=gl.getExtension('WEBGL_debug_renderer_info');this.gpu={vendor:ext?gl.getParameter(ext.UNMASKED_VENDOR_WEBGL):gl.getParameter(gl.VENDOR),renderer:ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)}}return {updateMs:this.updateMs,renderCount:this.renderCount,roomCache:this.cache.size,gpu:this.gpu,drawCalls:this.renderer.info.render.calls,triangles:this.renderer.info.render.triangles,geometries:this.renderer.info.memory.geometries,textures:this.renderer.info.memory.textures,quality:this.quality.level.name,qualityMode:this.quality.mode,
+    emaMs:this.quality.emaMs,workMs:this.quality.workMs,reason:this.quality.reason,
+    effects:this.planetRing.visible?'planet-ring':'minimal',shadows:this.renderer.shadowMap.enabled,
+    particleCap:this.stars.drawRange.count,software:this.software,drawingBuffer:[this.canvas.width,this.canvas.height],dpr:this.renderer.getPixelRatio(),camera:this.mode}}
 }

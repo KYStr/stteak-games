@@ -22,7 +22,7 @@ test('corrupt settings JSON falls back while the existing story still loads and 
   const storage = storyStorage(); storage.setItem(SETTINGS_KEY, '{broken');
   const initialized = initializeSettings(() => storage, true);
   assert.equal(initialized.storage, storage); assert.equal(initialized.status, 'invalid');
-  assert.deepEqual(initialized.settings, { music: 0.28, sfx: 0.55, quality: 'high', reducedMotion: true, assist: true, directHints: false });
+  assert.deepEqual(initialized.settings, { music: 0.28, sfx: 0.55, quality: 'auto', reducedMotion: true, assist: true, directHints: false });
   const loaded = loadRun(initialized.storage);
   assert.equal(loaded.ok, true); assert.deepEqual(loaded.run.solvedPuzzles, ['puzzle-momentum-1']); assert.deepEqual(loaded.run.signals, ['signal-1']);
   loaded.run.elapsed = 75;
@@ -70,7 +70,7 @@ test('bad field types and unknown or prototype keys cannot pollute runtime setti
 });
 
 test('finite volumes are clamped and invalid fields fall back independently', () => {
-  assert.deepEqual(sanitizeSettings({ schema: 1, music: -3, sfx: 4, quality: 'ultra', reducedMotion: false, assist: true, directHints: false }, true), { music: 0, sfx: 1, quality: 'high', reducedMotion: false, assist: true, directHints: false });
+  assert.deepEqual(sanitizeSettings({ schema: 1, music: -3, sfx: 4, quality: 'ultra', reducedMotion: false, assist: true, directHints: false }, true), { music: 0, sfx: 1, quality: 'auto', reducedMotion: false, assist: true, directHints: false });
   assert.equal(sanitizeSettings({ music: 0.4, sfx: false }).music, 0.4);
   assert.equal(sanitizeSettings({ music: 0.4, sfx: false }).sfx, 0.55);
 });
