@@ -107,10 +107,10 @@ export function markerCandidateFits(items,index,x,y,data){
  }
  return true;
 }
-export function placeRuntimeMarkers(items,width,data){
- if(!data){const workspace=markerWorkspace(items);placeRuntimeMarkers(items,width,workspace);for(let i=0;i<items.length;i++)for(let f=0;f<MARKER_FIELDS.length;f++)items[i][MARKER_FIELDS[f]]=workspace[i*MARKER_STRIDE+f];return}
+export function placeRuntimeMarkers(items,width,data,height=0){
+ if(!data){const workspace=markerWorkspace(items);placeRuntimeMarkers(items,width,workspace,height);for(let i=0;i<items.length;i++)for(let f=0;f<MARKER_FIELDS.length;f++)items[i][MARKER_FIELDS[f]]=workspace[i*MARKER_STRIDE+f];return}
  for(let i=0;i<items.length;i++){
-  const p=items[i],pi=i*MARKER_STRIDE;data[pi+0]=data[pi+2];p.displaced=false;p.crowded=false;if(p.hidden)continue;
+  const p=items[i],pi=i*MARKER_STRIDE;if(p.fixed)continue;data[pi+0]=data[pi+2];p.displaced=false;p.crowded=false;if(p.hidden)continue;
   const min=Math.max(55,data[pi+3]/2+8),max=Math.min(width-55,width-data[pi+3]/2-8);
   if(min>max){p.crowded=true;continue}
   let preferred=data[pi+2];
@@ -125,7 +125,20 @@ export function placeRuntimeMarkers(items,width,data){
    if(candidate<min-1e-7||candidate>max+1e-7||!markerCandidateFits(items,i,candidate,data[pi+1],data))continue;
    const d=Math.abs(candidate-preferred);if(d<distance-1e-7||Math.abs(d-distance)<1e-7&&candidate<best){best=candidate;distance=d}
   }
-  p.crowded=!Number.isFinite(best);data[pi+0]=p.crowded?preferred:best;p.displaced=Math.abs(data[pi+0]-data[pi+2])>.1;data[pi+5]=p.displaced?data[pi+0]:NaN;
+  // A full horizontal band can occur at the top of a follow view.
+  // Search adjacent rows without changing the leader's projected endpoint.
+  const originalY=data[pi+1];
+  if(!Number.isFinite(best)&&height){
+   const step=data[pi+4]+10;
+   for(let row=1;row*step<height&&!Number.isFinite(best);row++){
+    for(let side=-1;side<=1;side+=2){
+     const y=originalY+row*side*step;
+     if(y<130||y>height-100||!markerCandidateFits(items,i,preferred,y,data))continue;
+     data[pi+1]=y;best=preferred;break;
+    }
+   }
+  }
+  p.crowded=!Number.isFinite(best);data[pi+0]=p.crowded?preferred:best;p.displaced=data[pi+1]!==originalY||Math.abs(data[pi+0]-data[pi+2])>.1;data[pi+5]=p.displaced?data[pi+0]:NaN;
  }
 }
 

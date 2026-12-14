@@ -12,6 +12,7 @@ export function sanitizeSettings(raw, prefersReducedMotion = false) {
   for (const key of ['music', 'sfx']) if (owns(raw, key) && Number.isFinite(raw[key])) settings[key] = Math.max(0, Math.min(1, raw[key]));
   if (owns(raw, 'quality') && ['auto', 'low', 'mid', 'high'].includes(raw.quality)) settings.quality = raw.quality;
   for (const key of ['reducedMotion', 'assist', 'directHints']) if (owns(raw, key) && typeof raw[key] === 'boolean') settings[key] = raw[key];
+  if (owns(raw,'muted') && raw.muted === true) settings.muted=true;
   return settings;
 }
 

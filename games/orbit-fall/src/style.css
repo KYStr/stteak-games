@@ -40,3 +40,80 @@ input[type=number],select{font:inherit;color:#e4eef0;background:#10232e;border:1
 
 #world-markers .player-marker[data-contact=impact]{background:#ffb777;color:#280f04;outline:2px solid #ff7238}
 #world-markers .player-marker[data-contact=dock]{background:#7cf8df;color:#022820;outline:2px solid #26ac99}
+
+/* Keep text at native CSS resolution across all drawing-buffer tiers. */
+:root{font-family:"Segoe UI","Microsoft JhengHei","PingFang TC","Noto Sans TC",sans-serif;font-variant-numeric:tabular-nums}
+button{transition:background-color .14s,border-color .14s,transform .1s}
+button:disabled{opacity:1;background:#0b1923;color:#9aafb9;border-color:#354d58;cursor:not-allowed;transform:none}
+button:disabled::before{content:"— ";color:#8fa9b6}
+button:enabled:hover:not(.primary){background:#244553;border-color:#90bbc6}
+button:enabled:active{border-color:#ffdfac;transform:translateY(1px)}
+.panel :focus-visible,#game button:focus-visible{outline:3px solid #ffce89;outline-offset:3px;box-shadow:0 0 0 3px #07121b}
+.panel label:has(:checked){color:#a6f0e7}
+.panel input[type=checkbox]{accent-color:#88e1d3;width:18px;height:18px;margin:0}
+.panel label:has(input){cursor:pointer}
+.panel .meta,.panel .grid small,.brand small,.vitals small{color:#bdd1da}
+.panel .meta,.panel .grid small{font-family:inherit;font-size:13px;line-height:1.6}
+.panel .meta{margin-bottom:0}
+.panel .actions button{min-height:44px;font-size:15px}
+.panel .keygrid,.keygrid b{font-size:14px}
+.panel h2{font-weight:600}
+.eyebrow,.mission-strip{font-family:inherit;font-size:13px;letter-spacing:.14em;color:#f1c487}
+.start-panel .actions .primary{font-size:17px}
+.start-panel .actions button:last-child:nth-child(odd){grid-column:1/-1}
+.panel{animation:panel-in .16s ease-out}
+@keyframes panel-in{from{opacity:.7;transform:translateY(5px)}to{opacity:1;transform:none}}
+.reduce-motion *{animation:none!important;transition:none!important}
+.reduce-motion button:active,.reduce-motion [aria-pressed=true]{transform:none}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}button:active,button[aria-pressed=true]{transform:none}}
+.world-marker,.player-marker{z-index:1;line-height:1.35;font-family:inherit;font-size:clamp(13px,1vw,16px);font-weight:600}
+.world-marker{background:#061722fa;border-color:#638693}
+.world-marker[data-device=target]{color:#ffda9e;border-color:#e9b672}
+.world-marker[data-device=crate]{color:#affff3;border-color:#6bd8cd}
+.telemetry,.proximity,.objective,.vitals,.brand{background:#06151ff2;border-radius:5px}
+.telemetry,.vitals,.brand{padding:9px 13px}
+.telemetry{font:500 13px/1.4 "Segoe UI","Microsoft JhengHei",sans-serif;color:#d0e3ec}
+.controls button{font-size:14px;min-height:44px}
+kbd{font-size:12px;opacity:.92}
+#toast{max-width:42vw;top:102px;background:#102e39fa;color:#f2ffff;line-height:1.5}
+#tutorial:not(:empty){margin-top:12px;padding-top:10px;border-top:1px solid #45616c;color:#acf4eb}
+@media(min-width:901px) and (min-height:601px){
+ .hud{padding:18px 24px;gap:16px}
+ .brand{gap:2px}
+ .brand small{font-size:13px}
+ .objective{left:24px;top:116px;width:24vw;max-width:380px;padding:14px 16px;border-left:2px solid #e6b779}
+ .objective h1{font-size:clamp(19px,1.4vw,24px);font-weight:600;line-height:1.4;margin:8px 0}
+ .objective p,.proximity,#toast{font-size:clamp(14px,1vw,17px);line-height:1.55}
+ #progress{font:600 clamp(13px,.9vw,16px)/1.5 "Segoe UI","Microsoft JhengHei",sans-serif;letter-spacing:.04em;margin-top:10px;color:#ffd08e}
+ .telemetry{left:24px;bottom:84px}
+ .proximity{bottom:124px;max-width:48vw}
+ .settings{display:grid;grid-template-columns:1fr 1fr;column-gap:20px;align-items:center}
+ .settings label{gap:8px}
+ .settings input[type=range]{min-width:80px}
+ .settings small{line-height:1.6}
+ .pause-panel,.help-panel{width:760px}
+ .panel:not(.start-panel){padding:26px 34px}
+ .panel .settings{margin-top:16px;padding-top:8px}
+ .panel .actions{margin-top:16px}
+ .start-panel .lead{line-height:1.5}
+}
+@media(min-width:901px) and (max-height:780px){
+ .start-panel{padding:20px 30px}
+ .start-panel h2{line-height:1.1}
+ .start-panel p,.start-panel .meta{margin:12px 0 0}
+ .start-panel .actions .primary{padding:10px}
+ .panel .actions{gap:8px}
+ .panel label{padding:7px 0}
+ .panel h2{margin:10px 0}
+}
+@media(max-width:900px){.brand,.vitals{padding:4px}.objective{padding:8px}#toast{top:85px;max-width:90%}.controls button{font-size:12px}}
+@media(pointer:coarse) and (min-width:901px) and (min-height:601px){
+ .telemetry{left:155px;bottom:96px}
+}
+.start-panel .actions #story-backup{grid-column:1/-1}
+.start-panel .actions #preferences:nth-last-child(2):nth-child(even){grid-column:1/-1}
+@media(min-width:901px){
+ .overlay[data-screen=start]{touch-action:none}
+ .start-panel{touch-action:pan-y}
+ .overlay[data-screen=start]::after{content:"拖曳環視  /  ←  →";position:absolute;right:6vw;bottom:6vh;color:#d4e6ec;font-size:14px;letter-spacing:.12em;pointer-events:none}
+}

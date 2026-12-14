@@ -339,7 +339,7 @@ export class StationView {
     this.renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});this.renderer.outputColorSpace=THREE.SRGBColorSpace;this.renderer.toneMapping=THREE.ACESFilmicToneMapping;this.renderer.toneMappingExposure=1.09;
     const gl=this.renderer.getContext(),debug=gl.getExtension('WEBGL_debug_renderer_info');this.software=/swiftshader|llvmpipe|software/i.test(debug?gl.getParameter(debug.UNMASKED_RENDERER_WEBGL):'');
     this.quality=new AdaptiveQuality(settings.quality);this.renderer.shadowMap.type=THREE.PCFSoftShadowMap;
-    this.camera=new THREE.PerspectiveCamera(44,1,.1,300);this.camera.position.set(15,17,22);this.target=new THREE.Vector3(0,2,0);this.cameraPose=new Float64Array(6).fill(NaN);this.mode='fixed';this.yaw=0;
+    this.camera=new THREE.PerspectiveCamera(44,1,.1,300);this.camera.position.set(15,17,22);this.target=new THREE.Vector3(0,2,0);this.cameraPose=new Float64Array(6).fill(NaN);this.mode='fixed';this.yaw=0;this.title=false;this.titleAngle=0;
     this.scene.add(new THREE.HemisphereLight('#c6e9ee','#334564',1.55));
     this.key=new THREE.DirectionalLight('#fff1d9',3.45);this.key.position.set(-6,15,7);this.key.castShadow=true;this.key.shadow.mapSize.set(1024,1024);Object.assign(this.key.shadow.camera,{left:-12,right:12,top:12,bottom:-12,near:1,far:34});this.key.shadow.bias=-.00045;this.key.shadow.normalBias=.025;this.scene.add(this.key);
     const rim=new THREE.DirectionalLight(0x78dfff,1.85);
@@ -359,20 +359,33 @@ export class StationView {
     });
     this.astronaut.scale.setScalar(.75);this.scene.add(this.astronaut);this.raycaster=new THREE.Raycaster();this.pointer=new THREE.Vector2();this.devices=[];this.cache=new Map();this.roomGroup=null;this.beam=null;
     this.resizeObserver=new ResizeObserver(()=>this.resize());this.resizeObserver.observe(canvas);
+    // Reserve painted HUD bounds. Only measure after content or viewport changes.
+    this.hudBlocks=Array.from(document.querySelectorAll('.objective,.telemetry,.proximity,#joystick,.vertical,#toast'),element=>({element,fixed:true}));
+    this.hudObserver=new ResizeObserver(()=>{this.hudDirty=true});
+    for(const block of this.hudBlocks)this.hudObserver.observe(block.element);
+    this.bodyBlock={fixed:true};
     this.markerLayer=document.createElement('div');this.markerLayer.id='world-markers';canvas.parentElement.append(this.markerLayer);
     this.playerMarker=document.createElement('span');this.playerMarker.className='player-marker';this.playerMarker.textContent='▽ 你';this.markerLayer.append(this.playerMarker);
     this.effects=new ContactEffects(this.scene,this.playerMarker);this.resize();
     this.altitudeLine=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]),new THREE.LineBasicMaterial({color:'#8dc5d0',transparent:true,opacity:.5,depthTest:false}));this.scene.add(this.altitudeLine);this.labels=[];this.projection=new THREE.Vector3();this.playerPosition=new THREE.Vector3();this.debrisScratch=[0,0,0];this.pressureScratch={};
   }
+  frameTitle(enabled,angle=0){
+    this.title=enabled;
+    this.titleAngle=THREE.MathUtils.clamp(angle,-.48,.48);
+    const {width,height}=this.viewport;
+    if(enabled&&width>900)this.camera.setViewOffset(width,height,-width*.202,0,width,height);
+    else this.camera.clearViewOffset();
+    this.dirty=true;
+  }
   resize(){
     this.quality.select(this.settings.quality);
     const tier=this.quality.level,w=this.canvas.clientWidth,h=this.canvas.clientHeight;
     if(!w||!h||this.contextLost)return;
-    this.viewport={width:w,height:h};this.markerSizesDirty=true;
+    this.hudDirty=true;this.viewport={width:w,height:h};this.markerSizesDirty=true;
     const limit=this.software?Math.min(1,(tier.name==='low'?640:tier.name==='mid'?800:Math.max(960,w*2/3))/w):Infinity;
     this.renderer.setPixelRatio(Math.min(devicePixelRatio||1,tier.dpr,limit));
     this.renderer.setSize(w,h,false);
-    this.camera.aspect=w/h;this.camera.updateProjectionMatrix();
+    this.camera.aspect=w/h;this.camera.updateProjectionMatrix();if(this.title)this.frameTitle(true,this.titleAngle);
     this.key.castShadow=this.renderer.shadowMap.enabled=tier.shadows&&!this.software;
     this.canvas.dataset.tier=tier.name;
     this.canvas.parentElement.classList.toggle('reduce-motion',this.settings.reducedMotion);
@@ -388,9 +401,10 @@ export class StationView {
   addDevice(kind,pos,data={},state='offline'){const mesh=dress(createDevice(kind,state));
     mesh.traverse(o=>{if(o.isMesh)o.castShadow=o.name.startsWith('door-panel')});
     if(this.software)useVertexLighting(mesh);batchDevice(mesh,this.software);mesh.position.fromArray(pos);this.roomGroup.add(mesh);const d={kind,mesh,pos:new THREE.Vector3(...pos),anchor:{x:0,y:0,anchorX:0,width:100,height:24,hidden:false,displaced:false,avoidX:NaN},...data};mesh.userData.interaction=d;this.devices.push(d);return d}
-  createMarkers(){for(const l of this.labels)l.remove();this.labels=[];this.dockingMarkerOrder=0;this.dockingMarkerCenter=null;this.clampedMarkerCenters={target:null,crate:null};this.markerSizesDirty=true;this.markerItems=[];this.playerAnchor={x:0,y:0,anchorX:0,width:45,height:20,hidden:false};this.markerItems.push(this.playerAnchor);for(const d of this.devices){if(d.id==='oxygen'||d.id==='light-target')continue;const el=document.createElement('span');el.className='world-marker';el.textContent=d.id==='tools'?'◆ 裝備架 · F':d.id==='exit'?'↗ 艙門':d.id==='signal'?'≋ 訊號':d.id==='crate'?`▣ ${this.puzzle?.activeObjectId?.replace('crate-cell-','電芯 ')||'電池'}`:d.id==='target'?`▧ 插座 ${this.puzzle?.phaseIndex!==undefined?this.puzzle.phaseIndex+1:''}`:d.id==='ending'?'◆ 能源終端':d.id==='hazard'?(this.room.hazard==='arc'?'⚡ 電弧':this.room.hazard==='debris'?'◇ 碎片':'≋ 洩漏'):d.id.startsWith('mirror')?`鏡 ${d.index+1}`:d.id.startsWith('valve')?`閥 ${d.index+1}`:d.label;if(d.id==='crate'||d.id==='target'){const line=document.createElement('span');line.className='marker-leader';line.dataset.marker=d.id;line.hidden=true;line.setAttribute('aria-hidden','true');this.markerLayer.append(line);this.labels.push(line);d.markerLeader=line}this.markerLayer.append(el);this.labels.push(el);d.marker=el;d.markerPower=undefined;d.markerAngle=undefined;d.direct=undefined;d.anchor.avoidX=NaN;d.anchor.lastX=NaN;d.anchor.lastY=NaN;d.anchor.element=el;d.anchor.device=d;this.initMarkerTransform(d.anchor);this.markerItems.push(d.anchor)}this.playerAnchor.element=this.playerMarker;this.initMarkerTransform(this.playerAnchor);this.leaderData=new Float64Array(this.markerItems.length*4).fill(NaN);this.markerData=new Float64Array(this.markerItems.length*MARKER_STRIDE);for(let i=0;i<this.markerItems.length;i++){this.markerItems[i].offset=i*MARKER_STRIDE;this.markerData[i*MARKER_STRIDE+5]=NaN;this.markerData[i*MARKER_STRIDE+8]=NaN;this.markerData[i*MARKER_STRIDE+9]=NaN}} // 換房時同時清除貼邊避讓記憶，其他文字及leader建立方式不變。
+  createMarkers(){for(const l of this.labels)l.remove();this.labels=[];this.dockingMarkerOrder=0;this.dockingMarkerCenter=null;this.clampedMarkerCenters={target:null,crate:null};this.markerSizesDirty=true;this.markerItems=this.hudBlocks.slice();this.hudDirty=true;this.playerAnchor={x:0,y:0,anchorX:0,width:45,height:20,hidden:false};this.markerItems.push(this.playerAnchor,this.bodyBlock);for(const d of this.devices){if(d.id==='oxygen'||d.id==='light-target')continue;const el=document.createElement('span');el.className='world-marker';el.dataset.device=d.id;el.textContent=d.id==='tools'?'◆ 裝備架 · F':d.id==='exit'?'↗ 艙門':d.id==='signal'?'≋ 訊號':d.id==='crate'?`▣ ${this.puzzle?.activeObjectId?.replace('crate-cell-','電芯 ')||'電池'}`:d.id==='target'?`▧ 插座 ${this.puzzle?.phaseIndex!==undefined?this.puzzle.phaseIndex+1:''}`:d.id==='ending'?'◆ 能源終端':d.id==='hazard'?(this.room.hazard==='arc'?'⚡ 電弧':this.room.hazard==='debris'?'◇ 碎片':'≋ 洩漏'):d.id.startsWith('mirror')?`鏡 ${d.index+1}`:d.id.startsWith('valve')?`閥 ${d.index+1}`:d.label;if(d.id==='crate'||d.id==='target'){const line=document.createElement('span');line.className='marker-leader';line.dataset.marker=d.id;line.hidden=true;line.setAttribute('aria-hidden','true');this.markerLayer.append(line);this.labels.push(line);d.markerLeader=line}this.markerLayer.append(el);this.labels.push(el);d.marker=el;d.markerPower=undefined;d.markerAngle=undefined;d.direct=undefined;d.anchor.avoidX=NaN;d.anchor.lastX=NaN;d.anchor.lastY=NaN;d.anchor.element=el;d.anchor.device=d;this.initMarkerTransform(d.anchor);if(d.markerLeader)this.markerItems.splice(this.hudBlocks.length+2,0,d.anchor);
+      else this.markerItems.push(d.anchor)}this.playerAnchor.element=this.playerMarker;this.initMarkerTransform(this.playerAnchor);this.leaderData=new Float64Array(this.markerItems.length*4).fill(NaN);this.markerData=new Float64Array(this.markerItems.length*MARKER_STRIDE);for(let i=0;i<this.markerItems.length;i++){this.markerItems[i].offset=i*MARKER_STRIDE;this.markerData[i*MARKER_STRIDE+5]=NaN;this.markerData[i*MARKER_STRIDE+8]=NaN;this.markerData[i*MARKER_STRIDE+9]=NaN}} // 換房時同時清除貼邊避讓記憶，其他文字及leader建立方式不變。
   initMarkerTransform(point){if(typeof CSSTranslate!=='function')return;point.cssX=CSS.px(0);point.cssY=CSS.px(0);point.cssTransform=new CSSTransformValue([new CSSTranslate(point.cssX,point.cssY),new CSSTranslate(CSS.percent(-50),CSS.percent(-100))]);const d=point.device;if(d?.markerLeader){d.leaderX=CSS.px(0);d.leaderY=CSS.px(0);d.leaderAngle=CSS.rad(0);d.leaderScale=new CSSScale(1,1);d.leaderTransform=new CSSTransformValue([new CSSTranslate(d.leaderX,d.leaderY),new CSSRotate(d.leaderAngle),d.leaderScale])}}
-  projectMarker(position,lift,out){const data=this.markerData,oi=out.offset,v=this.projection;v.copy(position);v.y+=lift;v.project(this.camera);const {width,height}=this.viewport;const x=(v.x*.5+.5)*width,y=(-v.y*.5+.5)*height;data[oi+0]=data[oi+2]=THREE.MathUtils.clamp(x,55,width-55);data[oi+1]=THREE.MathUtils.clamp(y,110,height-100);out.hidden=v.z>1;data[oi+6]=x;data[oi+7]=y}
+  projectMarker(position,lift,out){const data=this.markerData,oi=out.offset,v=this.projection;v.copy(position);v.y+=lift;v.project(this.camera);const {width,height}=this.viewport;const x=(v.x*.5+.5)*width,y=(-v.y*.5+.5)*height;data[oi+0]=data[oi+2]=THREE.MathUtils.clamp(x,55,width-55);data[oi+1]=THREE.MathUtils.clamp(y,130,height-100);out.hidden=v.z>1;data[oi+6]=x;data[oi+7]=y}
   placeMarker(point){const data=this.markerData,pi=point.offset,el=point.element;if(el.hidden!==point.hidden)el.hidden=point.hidden;const x=Math.round(data[pi+0]),y=Math.round(data[pi+1]);if(x!==data[pi+8]||y!==data[pi+9]){if(point.cssTransform){point.cssX.value=x;point.cssY.value=y;el.attributeStyleMap.set('transform',point.cssTransform)}else el.style.transform=`translate3d(${x}px,${y}px,0) translate(-50%,-100%)`;data[pi+8]=x;data[pi+9]=y}}
   updateMarkers(player,puzzleState){
     if(ArrayBuffer.isView(player))this.playerPosition.fromArray(player);else this.playerPosition.set(player.x,player.y,player.z);this.projectMarker(this.playerPosition,1.4,this.playerAnchor);
@@ -399,9 +413,23 @@ export class StationView {
       if(d.id==='power'&&d.markerPower!==puzzleState.circuitPowered){d.markerPower=puzzleState.circuitPowered;d.marker.textContent=d.markerPower?'光路供電 · F 斷電':'光路供電 · F 復電';this.markerSizesDirty=true}
       this.projectMarker(d.pos,d.id.startsWith('mirror')||d.id.startsWith('valve')?1.2:2.8,d.anchor);
     }
-    if(this.markerSizesDirty){for(let i=0;i<this.markerItems.length;i++){const p=this.markerItems[i],pi=p.offset,data=this.markerData;p.element.hidden=false;data[pi+3]=p.element.offsetWidth;data[pi+4]=p.element.offsetHeight}this.markerSizesDirty=false}
-    placeRuntimeMarkers(this.markerItems,this.viewport.width,this.markerData);
-    for(let i=0;i<this.markerItems.length;i++){const p=this.markerItems[i],pi=p.offset,data=this.markerData;this.placeMarker(p);const d=p.device;if(!d?.markerLeader)continue;const hidden=!p.displaced||p.hidden;if(d.markerLeader.hidden!==hidden)d.markerLeader.hidden=hidden;if(!d.markerLeader.hidden){const dx=data[pi+6]-data[pi+0],dy=data[pi+7]-data[pi+1];const angle=Math.atan2(dy,dx),length=Math.hypot(dx,dy),li=i*4,cache=this.leaderData;if(cache[li]===data[pi]&&cache[li+1]===data[pi+1]&&cache[li+2]===angle&&cache[li+3]===length)continue;cache[li]=data[pi];cache[li+1]=data[pi+1];cache[li+2]=angle;cache[li+3]=length;if(d.leaderTransform){d.leaderX.value=data[pi+0];d.leaderY.value=data[pi+1];d.leaderAngle.value=Math.atan2(dy,dx);d.leaderScale.x=Math.hypot(dx,dy);d.markerLeader.attributeStyleMap.set('transform',d.leaderTransform)}else d.markerLeader.style.transform=`translate3d(${data[pi+0]}px,${data[pi+1]}px,0) rotate(${Math.atan2(dy,dx)}rad) scaleX(${Math.hypot(dx,dy)})`}}
+    if(this.markerSizesDirty){for(let i=0;i<this.markerItems.length;i++){const p=this.markerItems[i],pi=p.offset,data=this.markerData;if(p.fixed)continue;p.element.hidden=false;data[pi+3]=p.element.offsetWidth+2;data[pi+4]=p.element.offsetHeight}this.markerSizesDirty=false}
+    const data=this.markerData,{width,height}=this.viewport;
+    if(this.hudDirty){
+      for(let i=0;i<this.hudBlocks.length;i++){
+        const b=this.hudBlocks[i],k=b.offset,r=b.element.getBoundingClientRect();
+        b.hidden=!r.width||!r.height;
+        data[k]=r.left+r.width/2;data[k+1]=r.bottom;data[k+3]=r.width;data[k+4]=r.height;
+      }
+      this.hudDirty=false;
+    }
+    // Keep labels off the suit even while easing between the two cameras.
+    const center=this.projection.copy(this.playerPosition).project(this.camera);
+    const k=this.bodyBlock.offset,scale=height/Math.max(1,this.camera.position.distanceTo(this.playerPosition));
+    data[k]=(center.x+1)*width/2;data[k+1]=(1-center.y)*height/2+scale;
+    data[k+3]=scale*1.4;data[k+4]=scale*2;
+    placeRuntimeMarkers(this.markerItems,width,data,height);
+    for(let i=0;i<this.markerItems.length;i++){const p=this.markerItems[i],pi=p.offset,data=this.markerData;if(p.fixed)continue;this.placeMarker(p);const d=p.device;if(!d?.markerLeader)continue;const hidden=!p.displaced||p.hidden;if(d.markerLeader.hidden!==hidden)d.markerLeader.hidden=hidden;if(!d.markerLeader.hidden){const dx=data[pi+6]-data[pi+0],dy=data[pi+7]-data[pi+1];const angle=Math.atan2(dy,dx),length=Math.hypot(dx,dy),li=i*4,cache=this.leaderData;if(cache[li]===data[pi]&&cache[li+1]===data[pi+1]&&cache[li+2]===angle&&cache[li+3]===length)continue;cache[li]=data[pi];cache[li+1]=data[pi+1];cache[li+2]=angle;cache[li+3]=length;if(d.leaderTransform){d.leaderX.value=data[pi+0];d.leaderY.value=data[pi+1];d.leaderAngle.value=Math.atan2(dy,dx);d.leaderScale.x=Math.hypot(dx,dy);d.markerLeader.attributeStyleMap.set('transform',d.leaderTransform)}else d.markerLeader.style.transform=`translate3d(${data[pi+0]}px,${data[pi+1]}px,0) rotate(${Math.atan2(dy,dx)}rad) scaleX(${Math.hypot(dx,dy)})`}}
   }
 
   load(room,puzzle,run){
@@ -478,9 +506,13 @@ export class StationView {
     this.beam.visible=count>0;if(count){beamPosition.needsUpdate=true;this.beam.geometry.setDrawRange(0,count);this.beam.material.color.setHex(physics.tethered?0x83d4e4:0xffc078)}
     this.effects.beam(this.beam,count,tier,this.stars,physics.tethered?null:optics);
     const goal=this.goalScratch ||=new THREE.Vector3(),look=this.lookScratch ||=new THREE.Vector3();
-    if(this.mode==='fixed'){const narrow=this.camera.aspect<.85;goal.set(narrow?22:15,narrow?25:17,narrow?32:22);look.set(0,2.5,0)}
+    if(this.title&&this.viewport.width>900){
+      const a=this.titleAngle;
+      goal.set(15*Math.cos(a)+22*Math.sin(a),17,22*Math.cos(a)-15*Math.sin(a));
+      look.set(0,2.5,0);
+    }else if(this.mode==='fixed'){const narrow=this.camera.aspect<.85;goal.set(narrow?22:15,narrow?25:17,narrow?32:22);look.set(0,2.5,0)}
     else {goal.set(p[0]+Math.sin(this.yaw)*7,p[1]+4,p[2]+Math.cos(this.yaw)*7);goal.x=THREE.MathUtils.clamp(goal.x,-8,8);goal.y=Math.min(goal.y,7.7);goal.z=THREE.MathUtils.clamp(goal.z,-7.7,12);look.set(p[0],p[1],p[2])}
-    const blend=this.settings.reducedMotion?1:1-Math.exp(-dt*6);this.camera.position.lerp(goal,blend);this.target.lerp(look,blend);
+    const blend=this.title||this.settings.reducedMotion?1:1-Math.exp(-dt*6);this.camera.position.lerp(goal,blend);this.target.lerp(look,blend);
     const pose=this.cameraPose,cp=this.camera.position,ct=this.target;
     if(pose[0]!==cp.x||pose[1]!==cp.y||pose[2]!==cp.z||pose[3]!==ct.x||pose[4]!==ct.y||pose[5]!==ct.z){this.camera.lookAt(ct);pose[0]=cp.x;pose[1]=cp.y;pose[2]=cp.z;pose[3]=ct.x;pose[4]=ct.y;pose[5]=ct.z}
     // Apply recoil after tracking. Never integrate it into the next camera goal.
@@ -515,9 +547,9 @@ export class StationView {
     this.lastWork=active?performance.now()-start:0;
     this.needsRender=false;
   }
-  dispose(){this.resizeObserver.disconnect();this.markerLayer.remove();const gs=new Set(),ms=new Set(),ts=new Set();const collect=g=>g.traverse(o=>{if(o.isInstancedMesh)o.dispose();if(o.geometry)gs.add(o.geometry);for(const m of Array.isArray(o.material)?o.material:o.material?[o.material]:[]){ms.add(m);for(const v of Object.values(m))if(v?.isTexture)ts.add(v)}});collect(this.scene);for(const c of this.cache.values())collect(c.group);for(const t of ts)t.dispose();for(const m of ms)m.dispose();for(const g of gs)g.dispose();this.cache.clear();this.skinnedDepthMaterial?.dispose();this.renderer.dispose()}
+  dispose(){this.resizeObserver.disconnect();this.hudObserver.disconnect();this.markerLayer.remove();const gs=new Set(),ms=new Set(),ts=new Set();const collect=g=>g.traverse(o=>{if(o.isInstancedMesh)o.dispose();if(o.geometry)gs.add(o.geometry);for(const m of Array.isArray(o.material)?o.material:o.material?[o.material]:[]){ms.add(m);for(const v of Object.values(m))if(v?.isTexture)ts.add(v)}});collect(this.scene);for(const c of this.cache.values())collect(c.group);for(const t of ts)t.dispose();for(const m of ms)m.dispose();for(const g of gs)g.dispose();this.cache.clear();this.skinnedDepthMaterial?.dispose();this.renderer.dispose()}
   telemetry(){if(!this.gpu){const gl=this.renderer.getContext(),ext=gl.getExtension('WEBGL_debug_renderer_info');this.gpu={vendor:ext?gl.getParameter(ext.UNMASKED_VENDOR_WEBGL):gl.getParameter(gl.VENDOR),renderer:ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)}}return {updateMs:this.updateMs,renderCount:this.renderCount,roomCache:this.cache.size,gpu:this.gpu,drawCalls:this.renderer.info.render.calls,triangles:this.renderer.info.render.triangles,geometries:this.renderer.info.memory.geometries,textures:this.renderer.info.memory.textures,quality:this.quality.level.name,qualityMode:this.quality.mode,
     emaMs:this.quality.emaMs,workMs:this.quality.workMs,reason:this.quality.reason,
     effects:this.planetRing.visible?'planet-ring':'minimal',shadows:this.renderer.shadowMap.enabled,
-    particleCap:this.quality.level.stars,software:this.software,drawingBuffer:[this.canvas.width,this.canvas.height],dpr:this.renderer.getPixelRatio(),camera:this.mode}}
+    particleCap:this.quality.level.stars,software:this.software,drawingBuffer:[this.canvas.width,this.canvas.height],dpr:this.renderer.getPixelRatio(),camera:this.mode,titleAngle:this.titleAngle,yaw:this.yaw}}
 }
