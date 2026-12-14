@@ -257,7 +257,7 @@ function buildAstronaut() {
 export function animateAstronaut(g,state='idle',time=0,dt=1/60) {
   if(!g.userData.mixer){const mixer=new THREE.AnimationMixer(g);g.userData.mixer=mixer;g.userData.actions={};for(const clip of g.animations||[]){const action=mixer.clipAction(clip);if(['brake','damaged'].includes(clip.name)){action.setLoop(THREE.LoopOnce,1);action.clampWhenFinished=true;}g.userData.actions[clip.name]=action;}}
   if(g.userData.animationState!==state){const old=g.userData.actions[g.userData.animationState],next=g.userData.actions[state]||g.userData.actions.idle;old?.fadeOut(.18);next?.reset().fadeIn(.18).play();g.userData.animationState=state;}
-  if(!g.userData.plumes){g.userData.plumes=[];g.traverse(o=>{if(o.name.startsWith('thruster-plume'))g.userData.plumes.push(o)})}g.userData.mixer.update(Math.max(0,Math.min(dt,.05)));for(let i=0;i<g.userData.plumes.length;i++){const o=g.userData.plumes[i];o.visible=state==='thrust';o.scale.y=.85+Math.sin(time*45)*.15;}
+  if(!g.userData.plumes){g.userData.plumes=[];g.traverse(o=>{if(o.name.startsWith('thruster-plume'))g.userData.plumes.push(o)})}g.userData.mixer.update(Math.max(0,Math.min(dt,.05)));for(let i=0;i<g.userData.plumes.length;i++){const o=g.userData.plumes[i];o.visible=state==='thrust';if(o.visible)o.scale.y=.85+Math.sin(time*45)*.15;}
 }
 /** Clears per-instance animation state. Shared library geometry/materials are retained
  * until the runtime is disposed; call disposeAssetLibrary when leaving the game. */

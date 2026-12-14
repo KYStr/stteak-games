@@ -123,6 +123,7 @@ export function placeRuntimeMarkers(items,width,data,height=0){
    if(n===-3)candidate=preferred;else if(n===-2)candidate=min;else if(n===-1)candidate=max;
    else{const q=items[n>>1],qi=(n>>1)*MARKER_STRIDE;if(q.hidden||data[pi+1]<=data[qi+1]-data[qi+4]-8||data[pi+1]-data[pi+4]>=data[qi+1]+8)continue;candidate=data[qi+0]+(n%2?1:-1)*((data[pi+3]+data[qi+3])/2+8)}
    if(candidate<min-1e-7||candidate>max+1e-7||!markerCandidateFits(items,i,candidate,data[pi+1],data))continue;
+   if(n===-3){best=preferred;break} // A valid preferred position already has zero cost.
    const d=Math.abs(candidate-preferred);if(d<distance-1e-7||Math.abs(d-distance)<1e-7&&candidate<best){best=candidate;distance=d}
   }
   // A full horizontal band can occur at the top of a follow view.

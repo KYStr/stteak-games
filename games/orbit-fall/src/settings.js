@@ -94,8 +94,9 @@ export class AdaptiveQuality {
     p[1] += (Math.min(16, work) - p[1]) * weight;
     p[2] = p[0] > 20 || p[1] > 3.75 ? p[2] + dt : 0;
     p[3] = p[0] < 17.5 && p[1] < 1.9 ? p[3] + dt : 0;
-    if (now - this.changedAt < 5000) return false;
-    const direction = p[2] >= 900 ? -1 : p[3] >= 8000 ? 1 : 0;
+    // Allow for presentation lag between a sampled RAF and the visible tier.
+    if (now - this.changedAt < 5300) return false;
+    const direction = p[2] >= 800 ? -1 : p[3] >= 8000 ? 1 : 0;
     if (!direction) return false;
     const next = tiers[tiers.indexOf(this.level) + direction];
     if (!next) return false;

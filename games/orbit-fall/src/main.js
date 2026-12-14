@@ -202,10 +202,11 @@ function contact(position,strength,dock=false){
 }
 function step(input){simulationSteps++;frameClock[2]+=1/60;frameClock[1]=Math.max(0,frameClock[1]-1/60);const room=roomById[run.roomId],p=activePuzzle;physicsOptions.assist=settings.assist;physicsOptions.hazard=room.hazard;physicsOptions.time=frameClock[2];physics.step(input,physicsOptions);
     if(state.contactCooldown)state.contactCooldown--;
-    if(physics.impactSpeed>.85&&state.contactCooldown<=0)
+    if(physics.impactSquared>.85*.85&&state.contactCooldown<=0)
       contact(physics.impactPosition,Math.min(1,.28+physics.impactSpeed*.18));
     tickResult.onRail=Boolean(physics.anchored&&physics.railGoal);if(chargeTime(1/60,input))return failureScreen();const pos=physics.playerPositionData;if(input.thrusting&&!physics.anchored)tutorialDone('thrust');if(input.brake&&run.tutorial.includes('thrust')){state.brakeTime=(state.brakeTime||0)+1/60;const v=physics.playerVelocityData;if(state.brakeTime>.25&&Math.hypot(v[0],v[1],v[2])<.3)tutorialDone('brake')}else state.brakeTime=0;const hazardProtected=state.bypass||(physics.anchored&&Boolean(physics.railGoal));const hit=!hazardProtected&&hazardContactData(room.hazard,pos,frameClock[2],p?.stage);if(!hazardProtected&&room.hazard==='debris'&&Math.abs(pos[2]+1)<1.5)run.hotCounters[6]+=1/60;if(hit&&frameClock[1]===0){frameClock[1]=1.5;const r=damage(run,p?.stage?.damage||18,room.hazard);run.stats.hazardHits=(run.stats.hazardHits||0)+1;contact(pos,1);audio.play('damage');toast('艙服受損！離開危險區。');if(r.failed)return failureScreen()}
-    if(p?.type==='momentum'&&(!run.solvedPuzzles.includes(p.id)||state.practice)){const c=physics.cratePositionData,v=physics.crateVelocityData;const dist=Math.hypot(c[0]-p.target[0],c[1]-p.target[1],c[2]-p.target[2]);if(dist<p.targetRadius&&Math.hypot(v[0],v[1],v[2])<p.maxDockSpeed){
+    if(p?.type==='momentum'&&(!run.solvedPuzzles.includes(p.id)||state.practice)){const c=physics.cratePositionData,v=physics.crateVelocityData;const x=c[0]-p.target[0],y=c[1]-p.target[1],z=c[2]-p.target[2];
+    if(x*x+y*y+z*z<p.targetRadius*p.targetRadius&&v[0]*v[0]+v[1]*v[1]+v[2]*v[2]<p.maxDockSpeed*p.maxDockSpeed){
       if(!state.hold&&state.contactCooldown<=0)contact(c,.52,true);
       state.hold+=1/60;
     }else state.hold=0;
