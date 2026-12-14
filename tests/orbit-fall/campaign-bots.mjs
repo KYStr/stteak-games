@@ -135,7 +135,7 @@ export function cargoBot(browser,url,kind,rate=1){
   if(rate===4)await page.evaluate(()=>selectLow());
   const start=await launch(page,'cargo',421);
   const trial=await page.evaluate(async kind=>{
-   const events=[],held=new Set(),begin=performance.now();
+   const events=[],dismissals=[],held=new Set(),begin=performance.now();
    let rng=421,inputs=0,last='',i=0;
    function set(wants){
     for(const k of held)if(!wants.has(k)){key(k==='Space'?' ':k,false);held.delete(k)}
@@ -145,6 +145,14 @@ export function cargoBot(browser,url,kind,rate=1){
     let s=snap();
     if(s.status!=='running')break;
     if(s.modal==='interruption'){clickSel('#resume');held.clear();continue}
+    // A random interaction near the starting hatch opens the map. Keep
+    // playing through ordinary overlays without consuming another RNG draw.
+    if(kind==='random'&&s.modal&&!['result','failure'].includes(s.modal)){
+     set(new Set());dismissals.push({modal:s.modal,elapsed:s.elapsed});
+     tap('Escape');await frame();
+     if(snap().modal===s.modal)break;
+     continue;
+    }
     if(s.modal)break;
     const phase=s.phaseIndex+'-'+s.tethered;
     if(last!==phase||i++%8===0){
@@ -163,7 +171,7 @@ export function cargoBot(browser,url,kind,rate=1){
     }else await wait(500);
    }
    set(new Set());
-   return {events,inputs,log:actionLog,end:snap(),wallMs:performance.now()-begin};
+   return {events,dismissals,inputs,log:actionLog,end:snap(),wallMs:performance.now()-begin};
   },kind);
   if(rate===4&&trial.end.status==='completed'){
    await page.click('#result-retry');
