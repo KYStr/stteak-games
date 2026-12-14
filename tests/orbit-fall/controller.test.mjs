@@ -464,3 +464,12 @@ test('travel uses 3.2m/s beyond 2.5m, tethered uses 2.8m/s, and pulses account f
  assert.deepEqual([...steeringFor({...moving,position:{x:0,y:2,z:-.5}},goal,.12,{horizon:2})],['Space'],'at exactly 2.5m the distance/horizon cap still applies');
  assert.ok(steeringFor({...moving,position:{x:0,y:2,z:-.499}},goal,.12,{horizon:2}).has('w'),'beyond 2.5m travel uses the raised cap');
 });
+
+test('D3 valve approach keeps the entire stopping radius outside the debris corridor',()=>{
+ const valve={id:'valve-2',position:[0,4.5,2],range:2.5};
+ for(const position of [{x:-.02064,y:4.48598,z:.45263},{x:-.04762,y:4.48907,z:.49844}]){
+  const s={roomId:'room-d3-airlock',repair:{type:'airlock'},position,devices:[valve]};
+  const {goal}=approachFor(s,valve);
+  assert.ok(Math.abs(goal[2]+1)>=1.5+.12||goal[1]>=6.3+.12,JSON.stringify(goal));
+ }
+});

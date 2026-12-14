@@ -234,10 +234,12 @@ export function nearestFor(s,point=[s.position.x,s.position.y,s.position.z]){
  return s.devices.filter(d=>eligible(s,d)&&distanceTo(point,d)<(d.range??3)).sort((a,b)=>distanceTo(point,a)-distanceTo(point,b))[0];
 }
 function airflowAt(s,point){return point[0]>3.8&&point[2]<1.2&&s.devices.some(d=>d.id==='hazard'&&d.position[0]===7&&d.position[2]===-5)}
-export function unsafeControlAt(s,point){
+// Keep the full arrival radius clear when planning. Validate actual positions at the original boundary.
+const deviceRadius=.12;
+export function unsafeControlAt(s,point,clearance=0){
  if(s.repair?.type==='momentum')return false;
  if(s.devices.some(d=>d.id==='hazard'&&d.position[0]===0&&d.position[1]===1&&d.position[2]===-4)&&point[1]<4&&Math.hypot(point[0],point[2]+4)<2.35)return true;
- return s.roomId==='room-d3-airlock'&&point[1]<6.3&&Math.abs(point[2]+1)<1.5;
+ return s.roomId==='room-d3-airlock'&&point[1]<6.3+clearance&&Math.abs(point[2]+1)<1.5+clearance;
 }
 export function approachFor(s,d){
  const [x,y,z]=d.position,height=Math.max(1.3,y),boxes=obstaclesFor(s),candidates=[];
@@ -246,7 +248,7 @@ export function approachFor(s,d){
  for(const goal of candidates){
   const distance=distanceTo(goal,d);if(Math.abs(goal[0])>7.5||Math.abs(goal[2])>7.5||distance>(d.range??3)-.5||!clearLine(goal,goal,boxes))continue;
   if(s.devices.some(other=>other.id!==d.id&&eligible(s,other)&&distanceTo(goal,other)<(other.range??3)&&distanceTo(goal,other)<distance+.5))continue;
-  try{const route=routeFor(s,goal);let prev=[s.position.x,s.position.y,s.position.z],cost=distance*2;for(const q of route){cost+=Math.hypot(...q.map((n,i)=>n-prev[i]));prev=q}if(airflowAt(s,goal)||unsafeControlAt(s,goal))cost+=1000;if(!best||cost<best.cost)best={goal,route,cost}}catch{}
+  try{const route=routeFor(s,goal);let prev=[s.position.x,s.position.y,s.position.z],cost=distance*2;for(const q of route){cost+=Math.hypot(...q.map((n,i)=>n-prev[i]));prev=q}if(airflowAt(s,goal)||unsafeControlAt(s,goal,deviceRadius))cost+=1000;if(!best||cost<best.cost)best={goal,route,cost}}catch{}
  }
  if(best)return best;throw Error('No reachable unambiguous device approach: '+JSON.stringify({id:d.id,room:s.roomId,position:s.position,device:d,boxes}));
 }
@@ -262,7 +264,7 @@ export function stoppedForDevice(s,id){
 }
 export async function device(page,id,replanAttempt=0){
  await dismissInterruption(page);let s=await snapshot(page);const phase=s.phaseIndex,solved=solvedCount(s),done=q=>phaseDone(q,phase,solved);let d=s.devices.find(d=>d.id===id);assert.ok(d,`Missing ${id}`);
- if(!canOperate(s,id)){const {goal}=approachFor(s,d);await fly(page,goal,{radius:.12,until:q=>done(q)||stoppedForDevice(q,id)});if(done(await snapshot(page)))return}
+ if(!canOperate(s,id)){const {goal}=approachFor(s,d);await fly(page,goal,{radius:deviceRadius,until:q=>done(q)||stoppedForDevice(q,id)});if(done(await snapshot(page)))return}
  await page.keyboard.down('Space');
  try{
   for(let i=0;i<100;i++){await dismissInterruption(page);await page.keyboard.down('Space');s=await snapshot(page);if(done(s))return;if(Math.hypot(s.velocity.x,s.velocity.y,s.velocity.z)<.1)break;await page.waitForTimeout(100)}
