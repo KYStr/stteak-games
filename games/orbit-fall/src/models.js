@@ -42,6 +42,89 @@ function instanceBoxes(group,name,size,positions,mat='hull') {
   positions.forEach((p,i)=>{transform.position.set(...p);transform.updateMatrix();m.setMatrixAt(i,transform.matrix);});
   m.castShadow=true;m.receiveShadow=true;group.add(m);return m;
 }
+// One set of linear, mipmapped paint maps shared by GLB and procedural kits.
+// Use the authored face UVs so bolts and worn edges stay on individual plates.
+function paintMaps(){
+ const n=128, albedo=new Uint8Array(n*n*4), normal=albedo.slice(), rough=albedo.slice();
+ let seed=219;
+ const noise=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296)-.5;
+ for(let y=0;y<n;y++){
+  const grain=noise();
+  for(let x=0;x<n;x++){
+   const i=(y*n+x)*4,dx=Math.min(x,n-1-x),dy=Math.min(y,n-1-y);
+   const edge=Math.min(dx,dy,(dx+dy-8)*.707),bolt=Math.hypot(dx-9,dy-9);
+   const groove=edge<1||bolt<2, lip=edge>=1&&edge<3;
+   const scuff=grain*8+noise()*12, scratch=noise()>.935;
+   const value=groove?69:lip||bolt<3?246:198+scuff+(scratch?16:0)+Math.min(12,edge);
+   albedo.set([value,value,value,255],i);
+   const slope=lip?55:groove?-22:0;
+   normal.set([128+(dx<=dy?Math.sign(x-64)*slope:0)+noise()*9,
+    128+(dy<=dx?Math.sign(y-64)*slope:0)+scuff,247,255],i);
+   rough.set([0,lip||scratch?120:226+scuff*2,0,255],i);
+  }
+ }
+ const map=(data,name)=>{
+  const t=new THREE.DataTexture(data,n,n);t.name=name;
+  t.wrapS=t.wrapT=THREE.RepeatWrapping;t.generateMipmaps=true;
+  t.minFilter=THREE.LinearMipmapLinearFilter;t.magFilter=THREE.LinearFilter;t.needsUpdate=true;
+  return t;
+ };
+ return {map:map(albedo,'paint recesses'),normalMap:map(normal,'panel bevels'),roughnessMap:map(rough,'brushed enamel')};
+}
+const paint=paintMaps();
+const finishes=new Map();
+function finish(name,color,metalness,roughness,painted=false,glow=0){
+ const m=new THREE.MeshStandardMaterial({name,color,metalness,roughness,
+  emissive:glow?color:0,emissiveIntensity:glow,...(painted?paint:{})});
+ finishes.set(name,m);
+}
+finish('hull',0xafc6d4,.64,.68,true);
+finish('porcelain',0xffebcf,.32,.36,false,.12);
+finish('glass',0x124166,.75,.16,false,.18);
+finish('deck',0x52728a,.39,.72,true);
+finish('bulkhead',0x64839b,.61,.72,true);
+finish('door',0x395871,.46,.64,true);
+finish('trim',0x628298,.68,.43,true);
+finish('guide',0x4fb3c6,.32,.42,false,.25);
+finish('leaf',0x43bf89,.12,.64,false,.18);
+finish('grow',0x66ffc3,.15,.28,false,.74);
+finish('power',0xff9150,.38,.35,false,.55);
+finish('danger',0xff4837,.25,.4,false,.88);
+finish('glass-mirror',0x7ae7ff,.65,.13,false,.33);
+
+export function dress(root,role){
+ root.traverse(o=>{
+  if(!o.isMesh||o.isSkinnedMesh)return;
+  const name=o.name;
+  // Service cabinets would pass through planters, shelving and the shaft scale.
+  if(['greenhouse','cargo','shaft','photon'].includes(role)&&/^(tool-cabinet|cabinet-drawer|drawer-pull)/.test(name)){
+   o.visible=false;
+   return;
+  }
+  let family=o.material.name;
+  if(name.startsWith('deck-inserts'))family='deck';
+  else if(/^(rear-hull|cutaway-side|cabinet-drawer)/.test(name))family='bulkhead';
+  else if(/^(walkway-markings|sill-inlay|transport-guide|ceiling-bus|rear-service|rib-light)/.test(name))family='guide';
+  else if(name.startsWith('sleeping-leaf'))family='leaf';
+  else if(name.startsWith('grow-light'))family='grow';
+  else if(name.startsWith('power-tap'))family='power';
+  else if(name.startsWith('door-panel'))family='door';
+  else if(name.startsWith('mirror-surface'))family='glass-mirror';
+  else if(/^(hazard-mark|breach-rim|arc-segment|electrode)/.test(name))family='danger';
+  if(finishes.has(family))o.material=finishes.get(family);
+  // The lowest two console rows used to sink into the tilted glass.
+  if(name.startsWith('state-light')&&Math.abs(o.position.z-.34)<.001){
+   o.rotation.x=-.25;o.position.z=.326-(o.position.y-1.63)*Math.tan(.25);
+  }
+  if(name.startsWith('gate-lintel'))o.position.z+=.015;
+  if(name.startsWith('rear-door-lintel'))o.position.z+=.02;
+  if(name.startsWith('floor-seams'))o.position.y=-.012;
+  if(name.startsWith('walkway-markings'))o.position.z-=.45;
+  if(name.startsWith('visor')&&family==='glass')o.scale.set(1.04,1.08,1.04);
+ });
+ return root;
+}
+
 function fork(name,builder) { const template=templates.get(name); if (!template) {const out=builder();out.userData.proceduralFallback=true;return out;}const out=cloneRig(template);out.animations=template.animations;out.userData.proceduralFallback=false;out.traverse(o=>{if(o.isMesh)delete o.userData.uniqueStateMaterial;});return out; }
 
 /** Loads all local GLB assets. Call once before creating a scene. Rendering remains
@@ -50,7 +133,7 @@ export async function loadAssetLibrary() {
   const names=['astronaut','room-airlock','room-maintenance','room-habitat','room-core',...DEVICE_KINDS.map(k=>`device-${k}`)];
   const loader=new GLTFLoader();const failures=[];
   await Promise.all(names.map(async name=>{try {const gltf=await loader.loadAsync(new URL(`./assets/models/${name}.glb`,import.meta.url).href);const scene=gltf.scene.children.length===1?gltf.scene.children[0]:gltf.scene;scene.animations=gltf.animations;scene.userData.assetId=`orbit-fall.${name}`;scene.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;if(o.isSkinnedMesh)o.material=Array.isArray(o.material)?o.material.map(skinnedMaterial):skinnedMaterial(o.material);}});templates.set(name,scene);} catch(error){failures.push({name,message:error.message});}}));
-  return {loaded:templates.size,failed:failures};
+  return {loaded:names.length-failures.length,failed:failures};
 }
 export function createRoomKit(theme='maintenance') { return fork(`room-${theme}`,()=>buildRoom(theme)); }
 function buildRoom(theme) {
@@ -149,15 +232,29 @@ export function animateAstronaut(g,state='idle',time=0,dt=1/60) {
 /** Clears per-instance animation state. Shared library geometry/materials are retained
  * until the runtime is disposed; call disposeAssetLibrary when leaving the game. */
 export function disposeObject(g){g.userData.mixer?.stopAllAction();g.userData.mixer?.uncacheRoot(g);g.traverse(o=>{if(o.userData.uniqueStateMaterial)o.material?.dispose();if(g.userData.proceduralFallback)o.geometry?.dispose();});g.removeFromParent();}
-export function disposeAssetLibrary(){const geometries=new Set(),mats=new Set();for(const g of templates.values())g.traverse(o=>{if(o.geometry)geometries.add(o.geometry);if(o.material)mats.add(o.material);});for(const x of geometries)x.dispose();for(const x of mats)x.dispose();templates.clear();for(const x of skinnedMaterials.values())if(!mats.has(x))x.dispose();skinnedMaterials.clear();for(const x of instancedMaterials.values())x.dispose();instancedMaterials.clear();for(const x of Object.values(materials))x.dispose();}
+export function disposeAssetLibrary(){const geometries=new Set(),mats=new Set();for(const g of templates.values())g.traverse(o=>{if(o.geometry)geometries.add(o.geometry);if(o.material)mats.add(o.material);});for(const x of geometries)x.dispose();for(const x of mats)x.dispose();templates.clear();for(const x of skinnedMaterials.values())if(!mats.has(x))x.dispose();skinnedMaterials.clear();for(const x of instancedMaterials.values())x.dispose();instancedMaterials.clear();for(const x of Object.values(materials))x.dispose();for(const x of finishes.values())x.dispose();for(const x of Object.values(paint))x.dispose();}
 
 // Wall-mounted room storytelling stays outside the navigable collider envelope.
 export function createRoomDetails(room){
  const g=new THREE.Group();g.name=`details-${room.visualRole}`;
+ // Recessed sill and tapered hatch stripes separate the active lane from the service bays.
+ for(const x of [-3,3]){
+  panel(g,'lane-sill',[.11,.035,14.8],[x,.015,-.49],'trim');
+  for(let i=0;i<5;i++)panel(g,'sill-inlay',[.065,.024,1.84],[x,.047,-6+i*3],'cyan');
+ }
+ if(room.visualRole==='core'){
+  for(const x of [-1.25,1.25]){
+   panel(g,'power-spine',[.46,6.4,.52],[x,3.2,-7.15],'dark');
+   for(let i=0;i<8;i++)panel(g,'power-tap',[.23,.58,.08],[x,.4+i*.78,-6.86],'amber');
+  }
+ }
  const repairIndex=Number(room.id.match(/work-(\d+)/)?.[1]||2);if(room.puzzleId){for(let i=0;i<repairIndex;i++)panel(g,'repair-signature',[.32,.08,.05],[-2+ i*.65,6.9,-7.6],room.deck===3?'amber':'cyan');if(repairIndex%2){for(const x of [-7.6,7.6])panel(g,'service-riser',[.15,6,.2],[x,3.1,-6],'trim')}else{for(let i=0;i<3;i++)panel(g,'ceiling-bus',[9,.08,.14],[0,7.6,-5+i*.6],i%2?'amber':'cyan')}}
  if(room.visualRole==='greenhouse'){
-  for(const x of [-6.8,6.8])for(const y of [1.3,3.2]){panel(g,'planter-rack',[2.6,.18,.65],[x,y,-7.2],'trim');panel(g,'soil-tray',[2.4,.24,.5],[x,y+.18,-7.2],'dark');for(let n=0;n<6;n++){const leaf=mesh(g,'sleeping-leaf',new THREE.ConeGeometry(.18,.65,5),'green',[x-1+n*.4,y+.6,-7.15]);leaf.rotation.z=(n%2?1:-1)*.25;}}
-  panel(g,'grow-light',[15,.12,.15],[0,5.35,-7.45],'green');panel(g,'grow-light-cyan',[15,.06,.15],[0,5.12,-7.45],'cyan');
+  for(const x of [-6.8,6.8])for(const y of [1.3,3.2]){panel(g,'planter-rack',[2.6,.18,.65],[x,y,-7.2],'trim');panel(g,'soil-tray',[2.4,.24,.5],[x,y+.18,-7.2],'dark');for(let n=0;n<6;n++){const leaf=mesh(g,'sleeping-leaf',new THREE.ConeGeometry(.22,.66+(n%3)*.07,5),'green',[x-1+n*.4,y+.6,-7.15]);leaf.rotation.z=(n%2?1:-1)*.36;}}
+  for(const x of [-6.8,6.8])for(const y of [2.65,4.55]){
+   panel(g,'grow-hood',[2.85,.18,.85],[x,y,-7.1],'trim');
+   panel(g,'grow-light',[2.64,.11,.63],[x,y-.15,-7],'green');
+  }panel(g,'grow-light-cyan',[15,.06,.15],[0,5.12,-7.45],'cyan');
  }
  if(room.visualRole==='cargo'){
   for(const x of [-7,7]){for(const y of [.4,1.7,3])panel(g,'cargo-shelf',[2.2,.12,.8],[x,y,-7],'trim');for(const y of [1,2.3])for(const dx of [-.55,.55])panel(g,'stored-container',[.85,.9,.65],[x+dx,y,-7],'gold');}
@@ -165,10 +262,10 @@ export function createRoomDetails(room){
  }
  if(room.visualRole==='shaft'||room.visualRole==='photon'){
   const levels=room.visualRole==='shaft'?[1,5]:[1.5,4.5,6];
-  levels.forEach((y,i)=>{const x=-8.7;panel(g,'height-guide',[.06,.055,11],[x,y,-1],'cyan');for(let j=0;j<=i;j++)panel(g,'number-band',[.08,.18,.3],[x+.04,y+.25,-4+j*.45],'amber');panel(g,'rear-height-band',[16,.045,.06],[0,y,-7.6],'cyan');
+  levels.forEach((y,i)=>{const x=-8.7;panel(g,'height-guide',[.06,.055,11],[x,y,-1],'cyan');for(let j=0;j<=i;j++)panel(g,'number-band',[.08,.18,.3],[x+.04,y+.25,-4+j*.45],'amber');panel(g,'rear-height-band',[16,.085,.06],[0,y,-7.46],'cyan');
    // Seven-segment numerals on the rear wall, integrated as static geometry.
    const digit=room.visualRole==='shaft'?(i?5:1):i+1,segments={1:[1,2],2:[0,1,6,4,3],3:[0,1,6,2,3],5:[0,5,6,2,3]}[digit];
-   for(const seg of segments){const horizontal=[0,3,6].includes(seg),sx=[0,.2,.2,0,-.2,-.2,0][seg],sy=[.55,.4,.1,-.05,.1,.4,.25][seg];panel(g,'level-digit',horizontal?[.4,.065,.03]:[.065,.3,.03],[-7.8+sx,y+sy,-7.5],'amber');}
+   for(const seg of segments){const horizontal=[0,3,6].includes(seg),sx=[0,.2,.2,0,-.2,-.2,0][seg],sy=[.55,.4,.1,-.05,.1,.4,.25][seg];panel(g,'level-digit',horizontal?[.32,.065,.03]:[.065,.22,.03],[-7.8+sx,y+sy,-7.39],'amber');}
   });
   if(room.visualRole==='shaft'){panel(g,'receiver-support',[2,.12,.65],[3,4.1,-2],'trim');for(let x=2.2;x<4;x+=.35)panel(g,'support-stripe',[.18,.035,.65],[x,4.18,-2],'amber');}
  }
