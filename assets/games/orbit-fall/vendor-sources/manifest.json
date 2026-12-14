@@ -13,6 +13,7 @@
   "change": "Wrap the same internal ArrayBuffer in the existing module_or_path object; public init() and WASM unchanged",
   "originalSourceRetained": true,
   "originalWasmRetained": true,
-  "publicDistributionNotice": "Prominent notice header added for public distribution; raw patched payload identity above remains unchanged.",
-  "publicDistributionSha256": "ccee73334f11be7070c8ae7db7f224f651e36afaed942caa21e7b1765eb850ec"
+  "publicDistributionNotice": "The distribution includes rapier-distribution-notice.txt and the owned-vector patch after initialization. See allocation-patches.json for the second guard and final hashes.",
+  "publicDistributionSha256": "855e6c0b39e90d24e3a4150f11fbffb4be9e5ed1310566441b937da1d2751a71",
+  "initOnlyDistributionSha256": "ccee73334f11be7070c8ae7db7f224f651e36afaed942caa21e7b1765eb850ec"
 }

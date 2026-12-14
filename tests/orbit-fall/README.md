@@ -1,5 +1,11 @@
 # Orbit Fall r8 acceptance
 
+For a clean build and all Orbit Fall units, run this command at the repository root with Node.js 22.12 or later and Bash.
+
+```sh
+npm ci --prefix games/orbit-fall --ignore-scripts --no-audit --no-fund && npm --prefix games/orbit-fall run build && node --test tests/games/orbit-fall/*.test.js tests/orbit-fall/*.test.mjs
+```
+
 Use an existing, identity-verified Lane 6 Chrome and a server serving this
 candidate. Run from the repository root. The runner attaches over CDP and
 closes only its own contexts. It never launches Chrome or deploys files.
