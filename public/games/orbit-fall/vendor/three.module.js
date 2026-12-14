@@ -1,4 +1,4 @@
-// Orbit/Fall modification: guarded Float64 caches/Float32 uploads, integer depth sorting, internal winding/frustum caches; retained upstream and MIT license.
+// Orbit/Fall modification: guarded Float64 caches/Float32 uploads, integer depth sorting, internal winding/frustum caches, texture keys and active light storage; retained upstream and MIT license.
 /**
  * @license
  * Copyright 2010-2025 Three.js Authors
@@ -4612,7 +4612,7 @@ function setValueV3f( gl, v ) {
 
 	const cache = this.cache;
 
-	if ( v.x !== undefined ) {
+	if ( 'x' in v && v.x !== undefined ) {
 
 		if ( cache[ 0 ] !== v.x || cache[ 1 ] !== v.y || cache[ 2 ] !== v.z ) {
 
@@ -4624,7 +4624,7 @@ function setValueV3f( gl, v ) {
 
 		}
 
-	} else if ( v.r !== undefined ) {
+	} else if ( 'r' in v ) {
 
 		if ( cache[ 0 ] !== v.r || cache[ 1 ] !== v.g || cache[ 2 ] !== v.b ) {
 
@@ -4731,7 +4731,7 @@ function setValueM3( gl, v ) {
 
 		gl.uniformMatrix3fv( this.addr, false, this.uploadBuffer );
 
-		copyArray( cache, elements );
+		for ( let i = 0, l = elements.length; i < l; i ++ ) cache[ i ] = elements[ i ];
 
 	}
 
@@ -4759,7 +4759,7 @@ function setValueM4( gl, v ) {
 
 		gl.uniformMatrix4fv( this.addr, false, this.uploadBuffer );
 
-		copyArray( cache, elements );
+		for ( let i = 0, l = elements.length; i < l; i ++ ) cache[ i ] = elements[ i ];
 
 	}
 
@@ -5432,8 +5432,8 @@ function orbitNegativeDeterminant(matrix) {
  return cache.negative;
 }
 // Stable in-place ordering avoids native Array.sort temporary workspaces.
-function orbitStableSort( list, compare ) {
- for(let i=1;i<list.length;i++){const item=list[i];let j=i-1;while(j>=0&&compare(list[j],item)>0){list[j+1]=list[j];j--}list[j+1]=item}
+function orbitStableSort( list, compare, length = list.length ) {
+ for(let i=1;i<length;i++){const item=list[i];let j=i-1;while(j>=0&&compare(list[j],item)>0){list[j+1]=list[j];j--}list[j+1]=item}
 }
 class SingleUniform {
 
@@ -8019,7 +8019,7 @@ function WebGLLights( extensions ) {
 	const matrix4 = new Matrix4();
 	const matrix42 = new Matrix4();
 
-	function setup( lights ) {
+	function setup( lights, count ) {
 
 		let r = 0, g = 0, b = 0;
 
@@ -8040,9 +8040,9 @@ function WebGLLights( extensions ) {
 		let numLightProbes = 0;
 
 		// ordering : [shadow casting + map texturing, map texturing, shadow casting, none ]
-		lights.sort( shadowCastingAndTexturingLightsFirst );
+		orbitStableSort( lights, shadowCastingAndTexturingLightsFirst, count );
 
-		for ( let i = 0, l = lights.length; i < l; i ++ ) {
+		for ( let i = 0; i < count; i ++ ) {
 
 			const light = lights[ i ];
 
@@ -8282,7 +8282,7 @@ function WebGLLights( extensions ) {
 
 	}
 
-	function setupView( lights, camera ) {
+	function setupView( lights, count, camera ) {
 
 		let directionalLength = 0;
 		let pointLength = 0;
@@ -8292,7 +8292,7 @@ function WebGLLights( extensions ) {
 
 		const viewMatrix = camera.matrixWorldInverse;
 
-		for ( let i = 0, l = lights.length; i < l; i ++ ) {
+		for ( let i = 0; i < count; i ++ ) {
 
 			const light = lights[ i ];
 
@@ -8379,43 +8379,45 @@ function WebGLRenderState( extensions ) {
 	const lights = new WebGLLights( extensions );
 
 	const lightsArray = [];
+	let lightCount = 0;
 	const shadowsArray = [];
 
 	function init( camera ) {
 
 		state.camera = camera;
 
-		lightsArray.length = 0;
+		// Release the previous frame's lights while retaining the backing array.
+		for ( let i = 0; i < lightCount; i ++ ) lightsArray[ i ] = null;
+		lightCount = 0;
 		shadowsArray.length = 0;
 
 	}
 
 	function pushLight( light ) {
 
-		lightsArray.push( light );
+		lightsArray[ lightCount ++ ] = light;
 
 	}
 
 	function pushShadow( shadowLight ) {
 
-		shadowsArray.push( shadowLight );
+		shadowsArray[ shadowsArray.length ] = shadowLight;
 
 	}
 
 	function setupLights() {
 
-		lights.setup( lightsArray );
+		lights.setup( lightsArray, lightCount );
 
 	}
 
 	function setupLightsView( camera ) {
 
-		lights.setupView( lightsArray, camera );
+		lights.setupView( lightsArray, lightCount, camera );
 
 	}
 
 	const state = {
-		lightsArray: lightsArray,
 		shadowsArray: shadowsArray,
 
 		camera: null,
@@ -10713,26 +10715,78 @@ function WebGLTextures( _gl, extensions, state, properties, capabilities, utils,
 
 	}
 
-	function getTextureCacheKey( texture ) {
+	// Only primitives can be cached by value. Objects may change their string
+	// coercion without changing identity, so those tuples still use join.
+	function isTextureKeyPrimitive( value ) {
 
-		const array = [];
+		return value === null || value === undefined || typeof value === 'number' ||
+			typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint';
 
-		array.push( texture.wrapS );
-		array.push( texture.wrapT );
-		array.push( texture.wrapR || 0 );
-		array.push( texture.magFilter );
-		array.push( texture.minFilter );
-		array.push( texture.anisotropy );
-		array.push( texture.internalFormat );
-		array.push( texture.format );
-		array.push( texture.type );
-		array.push( texture.generateMipmaps );
-		array.push( texture.premultiplyAlpha );
-		array.push( texture.flipY );
-		array.push( texture.unpackAlignment );
-		array.push( texture.colorSpace );
+	}
 
-		return array.join();
+	function getTextureCacheKey( texture, textureProperties ) {
+
+		const wrapS = texture.wrapS;
+		const wrapT = texture.wrapT;
+		const wrapR = texture.wrapR || 0;
+		const magFilter = texture.magFilter;
+		const minFilter = texture.minFilter;
+		const anisotropy = texture.anisotropy;
+		const internalFormat = texture.internalFormat;
+		const format = texture.format;
+		const type = texture.type;
+		const generateMipmaps = texture.generateMipmaps;
+		const premultiplyAlpha = texture.premultiplyAlpha;
+		const flipY = texture.flipY;
+		const unpackAlignment = texture.unpackAlignment;
+		const colorSpace = texture.colorSpace;
+
+		const cached = textureProperties.__keyInputs;
+		if ( cached !== undefined &&
+			Object.is( cached.wrapS, wrapS ) &&
+			Object.is( cached.wrapT, wrapT ) &&
+			Object.is( cached.wrapR, wrapR ) &&
+			Object.is( cached.magFilter, magFilter ) &&
+			Object.is( cached.minFilter, minFilter ) &&
+			Object.is( cached.anisotropy, anisotropy ) &&
+			Object.is( cached.internalFormat, internalFormat ) &&
+			Object.is( cached.format, format ) &&
+			Object.is( cached.type, type ) &&
+			Object.is( cached.generateMipmaps, generateMipmaps ) &&
+			Object.is( cached.premultiplyAlpha, premultiplyAlpha ) &&
+			Object.is( cached.flipY, flipY ) &&
+			Object.is( cached.unpackAlignment, unpackAlignment ) &&
+			Object.is( cached.colorSpace, colorSpace ) ) return cached.key;
+
+		const key = [ wrapS, wrapT, wrapR, magFilter, minFilter, anisotropy, internalFormat, format, type, generateMipmaps, premultiplyAlpha, flipY, unpackAlignment, colorSpace ].join();
+
+		if (
+			isTextureKeyPrimitive( wrapS ) &&
+			isTextureKeyPrimitive( wrapT ) &&
+			isTextureKeyPrimitive( wrapR ) &&
+			isTextureKeyPrimitive( magFilter ) &&
+			isTextureKeyPrimitive( minFilter ) &&
+			isTextureKeyPrimitive( anisotropy ) &&
+			isTextureKeyPrimitive( internalFormat ) &&
+			isTextureKeyPrimitive( format ) &&
+			isTextureKeyPrimitive( type ) &&
+			isTextureKeyPrimitive( generateMipmaps ) &&
+			isTextureKeyPrimitive( premultiplyAlpha ) &&
+			isTextureKeyPrimitive( flipY ) &&
+			isTextureKeyPrimitive( unpackAlignment ) &&
+			isTextureKeyPrimitive( colorSpace ) ) {
+
+			textureProperties.__keyInputs = {
+				wrapS, wrapT, wrapR, magFilter,
+				minFilter, anisotropy, internalFormat, format,
+				type, generateMipmaps, premultiplyAlpha, flipY,
+				unpackAlignment, colorSpace,
+				key
+			};
+
+		}
+
+		return key;
 
 	}
 
@@ -10918,7 +10972,7 @@ function WebGLTextures( _gl, extensions, state, properties, capabilities, utils,
 
 		// check if there is already a WebGLTexture object for the given texture parameters
 
-		const textureCacheKey = getTextureCacheKey( texture );
+		const textureCacheKey = getTextureCacheKey( texture, textureProperties );
 
 		if ( textureCacheKey !== textureProperties.__cacheKey ) {
 

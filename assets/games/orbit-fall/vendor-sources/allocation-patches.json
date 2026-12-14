@@ -16,6 +16,31 @@
     "outputSha256": "eb52bcebca93d8f554c393205765e2f60b8cdfb916d8372c4749f2302403b941"
   },
   "rapierPublicDistributionSha256": "855e6c0b39e90d24e3a4150f11fbffb4be9e5ed1310566441b937da1d2751a71",
-  "threePublicDistributionSha256": "f4581043649d7fc53147409adc156446f791a24c6e689b701177304f28eea6e6",
-  "notes": "Round 6 P1 follow-up: per-source cached instanced and skinned material clones, including loaded GLB skinning separation. Preallocated full-length per-uniform Float32 uploads and Float64 comparison caches retained; no subarray upload path. Integer depth comparisons and internal winding/frustum caches retained. Original Three/Rapier sources, WASM, licenses and public APIs unchanged. Rapier native clock unchanged and remains a disclosed allocation residual. Browser allocation/cost acceptance pending fresh coordinator profiles; no browser PASS claimed."
+  "threePublicDistributionSha256": "2c0c8986d0663f28cd22ec70b1bf942fa7253893db0dee188871d011f23d5251",
+  "notes": "Round 6 P1 follow-up: per-source cached instanced and skinned material clones, including loaded GLB skinning separation. Preallocated full-length per-uniform Float32 uploads and Float64 comparison caches retained; no subarray upload path. Integer depth comparisons and internal winding/frustum caches retained. Original Three/Rapier sources, WASM, licenses and public APIs unchanged. Rapier native clock unchanged and remains a disclosed allocation residual. Browser allocation/cost acceptance pending fresh coordinator profiles; no browser PASS claimed.",
+  "threeRenderStorage": {
+    "id": "three-0.180.0-render-storage-1",
+    "inputSha256": "eb52bcebca93d8f554c393205765e2f60b8cdfb916d8372c4749f2302403b941",
+    "outputSha256": "057d501f8de7856162e983a0bb331773a8f39b72f0e88cd19827909a0753bdd8"
+  },
+  "threeMatrixCacheCopy": {
+    "id": "three-0.180.0-matrix-cache-copy-1",
+    "inputSha256": "057d501f8de7856162e983a0bb331773a8f39b72f0e88cd19827909a0753bdd8",
+    "outputSha256": "2191c64715a896b21c516f099409c568dc642ad2b6851411234809f8955da976"
+  },
+  "threeV3fColorDiscriminator": {
+    "id": "three-0.180.0-v3f-color-discriminator-1",
+    "inputSha256": "2191c64715a896b21c516f099409c568dc642ad2b6851411234809f8955da976",
+    "outputSha256": "358227e8a9050ced7e16a489f02488219f0d3a86a51ee018bdbd4e434b8cf146"
+  },
+  "threeV3fResidual": {
+    "id": "three-0.180.0-v3f-x-discriminator-composite-1",
+    "inputSha256": "358227e8a9050ced7e16a489f02488219f0d3a86a51ee018bdbd4e434b8cf146",
+    "outputSha256": "608c96b3e32694474cbe93af162ffffee6d3a0e890802d9e6338c23aab71a9c2"
+  },
+  "threePushShadow": {
+    "id": "three-0.180.0-shadow-list-append-1",
+    "inputSha256": "608c96b3e32694474cbe93af162ffffee6d3a0e890802d9e6338c23aab71a9c2",
+    "outputSha256": "ae3a15661dd6d55601120d1f2ff117dab0150af0e9eb88405ae9fac0e0461b0d"
+  }
 }

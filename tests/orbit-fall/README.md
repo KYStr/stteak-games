@@ -9,7 +9,7 @@ in finally blocks. A failed check remains in the JSON and returns nonzero.
 - `ORBIT_SOAK_SECONDS=5` selects a development-only short soak. Final evidence
   requires at least 180 seconds, a warmed restart path and an actual restart.
 
-The campaign controller uses observed positions and real keyboard input. It does
+The campaign controller uses observed positions and keyboard input. It does
 not teleport, change progression, accelerate the clock or impose reading delays.
 `node tests/orbit-fall/campaign-bots.mjs` runs it separately against the same URL.
 Fresh first-ending gates require both active-browser and simulation time >=600s.
@@ -25,9 +25,10 @@ the two forced-GC retained-heap endpoints.
 
 Round 4 coverage adds seed/difficulty best-record refresh (including zero values,
 invalid input and legacy records), A1–C8 navigation, version-aware ending help,
-and native Space/Enter activation of Tab-focused buttons. The flight controller
-uses only real input and read-only target telemetry. It checks the nearest eligible
-object before each interaction, brakes to <0.1 m/s, and replans after bounded
+and native Space/Enter activation of Tab-focused buttons. Menu and device tests
+use native Playwright input. The flight controller uses keyboard input and
+read-only target telemetry. It checks the nearest eligible object before each
+interaction, brakes to <0.1 m/s, and replans after bounded
 physical stalls. A final failure retains the physical goal, colliders, nearest
 object, snapshot and screenshot; regression timeouts also retain a Playwright trace.
 
@@ -130,10 +131,12 @@ using residual velocity after braking and vertical assist damping.
 Stop-distance, speed-cap and crate-approach brake decisions remain Space-only.
 Space remains held for Space-only brake decisions; precision brake pulses
 release before thrust and the next observation. CDP precision sequences run
-entirely on page timers, including the Space key-up. Flight helpers default to a 120 s leg simulation budget and factor 1, independent
-of the environment. `run.mjs` explicitly selects factor 2 and page-timed CDP
-pulses when `ORBIT_CDP_URL` is set (factor 1 and normal pulses otherwise), and
-passes these options to flight helpers through the runner's browser contexts.
+entirely on page timers, including the Space key-up. Flight helpers default to a
+120 s leg simulation budget and factor 1, independent of the environment.
+When `ORBIT_CDP_URL` is set, movement pulses dispatch synthetic
+`KeyboardEvent`s on page timers and `run.mjs` doubles the flight leg budgets
+(factor 1 and normal pulses otherwise). The runner passes these options to
+flight helpers through its browser contexts.
 Recovery legs inherit the same factor; game deadlines, recovery bounds and all
 acceptance assertions remain intact.
 
