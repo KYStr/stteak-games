@@ -24,8 +24,8 @@ export function ownConnectedBrowser(browser){
 }
 export async function openBrowser(){
  const {chromium}=await resolvePlaywright();
- if(process.env.ORBIT_CDP_URL)return ownConnectedBrowser(await chromium.connectOverCDP(process.env.ORBIT_CDP_URL));
- return chromium.launch({executablePath:process.env.ORBIT_CHROME_EXECUTABLE||'/usr/bin/google-chrome',args:['--use-angle=swiftshader','--enable-unsafe-swiftshader','--renderer-process-limit=1','--num-raster-threads=1','--disable-dev-shm-usage','--autoplay-policy=no-user-gesture-required']});
+ if(!process.env.ORBIT_CDP_URL)throw Error('ORBIT_CDP_URL required for Lane 6');
+ return ownConnectedBrowser(await chromium.connectOverCDP(process.env.ORBIT_CDP_URL,{timeout:120000}));
 }
 
 // Prefer the artifact; only a canceled remote artifact may use the captured blob.

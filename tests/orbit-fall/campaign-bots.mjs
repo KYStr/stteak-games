@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdir,writeFile,access,copyFile} from 'node:fs/promises';
+import {mkdir,writeFile} from 'node:fs/promises';
 import {unlockFixture} from './fixtures.mjs';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {openBrowser} from './browser-transport.mjs';
@@ -19,7 +19,7 @@ export async function solveRepair(page,{route='direct',log=[],reloadPhase=false}
  let first=await snapshot(page);const id=first.repair.id;let reloaded=false;
  while(!(await snapshot(page)).solvedPuzzles.includes(id)){
   let s=await snapshot(page);const p=s.repair,index=s.phaseIndex;let protectedStart=null;const solved=s.solvedPuzzles.length,phaseDone=q=>q.phaseIndex!==index||(q.solvedCount??q.solvedPuzzles.length)!==solved;console.log(`${p.roomId} ${index+1}/${p.phaseCount} ${p.type} @ ${s.elapsed.toFixed(1)}s`);
-  log.push({event:'phase-start',room:s.roomId,index,type:p.type,renderer:s.renderer,feature:p.requiresIsolation?'optical-isolation':p.phases.some(ph=>ph.type!==p.phases[0].type)?(p.deck===1?'mixed-relay':p.deck===2?'cold-restart':'power-distribution'):p.routeEnabled?(p.deck===3?'core-freight':'freight-routes'):p.type==='reflection'?(p.mirrorPositions.length===2?'two-mirror':p.deck===3?'core-optics':p.deck===2?'height-relay':'bypass-optics'):p.type==='airlock'?(p.valvePositions.length>3?(p.phases.length>3?'four-chamber-relay':'chamber-transfer'):p.deck===3?'core-interlock':p.deck===2?'vertical-interlock':'pressure-interlock'):'multi-cell',elapsed:s.elapsed,activeBrowserSeconds:s.activeBrowserSeconds+log.filter(e=>e.event==='reload').reduce((n,e)=>n+e.previousPageActiveSeconds,0),controllerMs:performance.now()});
+  log.push({event:'phase-start',health:s.health,oxygen:s.oxygen,stats:s.stats,deadline:s.challengeTime,room:s.roomId,index,type:p.type,renderer:s.renderer,feature:p.requiresIsolation?'optical-isolation':p.phases.some(ph=>ph.type!==p.phases[0].type)?(p.deck===1?'mixed-relay':p.deck===2?'cold-restart':'power-distribution'):p.routeEnabled?(p.deck===3?'core-freight':'freight-routes'):p.type==='reflection'?(p.mirrorPositions.length===2?'two-mirror':p.deck===3?'core-optics':p.deck===2?'height-relay':'bypass-optics'):p.type==='airlock'?(p.valvePositions.length>3?(p.phases.length>3?'four-chamber-relay':'chamber-transfer'):p.deck===3?'core-interlock':p.deck===2?'vertical-interlock':'pressure-interlock'):'multi-cell',elapsed:s.elapsed,activeBrowserSeconds:s.activeBrowserSeconds+log.filter(e=>e.event==='reload').reduce((n,e)=>n+e.previousPageActiveSeconds,0),controllerMs:performance.now()});
   phaseWork: {
   if(p.type==='momentum'){
    if(p.routeEnabled&&route==='bypass'){await device(page,'bypass');protectedStart=await snapshot(page);assert.equal(protectedStart.bypass,true,'Each cargo phase must activate bypass');assert.equal(protectedStart.phaseIndex,index);log.push({event:'bypass-activated',room:s.roomId,puzzleId:id,index,hits:protectedStart.stats.hazardHits,exposure:protectedStart.stats.hazardExposureSeconds})}s=await snapshot(page);
@@ -69,11 +69,11 @@ export async function solveRepair(page,{route='direct',log=[],reloadPhase=false}
 export async function campaign(browser,url,evidence,{seed=null,reloadPhase=true}={}){
  const result={fresh:true,progressionMutation:false,clockAcceleration:false,events:[],errors:[],requests:[]},start=performance.now();let context,page;
  try{
-  context=await browser.newContext({viewport:{width:1280,height:720}});await context.addInitScript(graphicsProbe);await context.addInitScript(controllerWatchdog);page=await context.newPage();page.on('pageerror',e=>result.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')result.errors.push(m.text())});page.on('requestfailed',r=>result.requests.push(r.url()));
+  context=await browser.newContext({viewport:{width:1280,height:720}});await context.addInitScript(graphicsProbe);await context.addInitScript(observeStart);await context.addInitScript(controllerWatchdog);page=await context.newPage();page.on('pageerror',e=>result.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')result.errors.push(m.text())});page.on('requestfailed',r=>result.requests.push(r.url()));
   await page.goto(url);await page.locator('#story').waitFor({timeout:60000});result.initialTransferBytes=await page.evaluate(()=>performance.getEntriesByType('resource').reduce((sum,r)=>sum+r.transferSize,0)+performance.getEntriesByType('navigation')[0].transferSize);await page.click('#preferences');await page.check('#reduced');await page.check('#low');await page.click('#preferences-back');if(seed!==null){result.seededSetup={seed,zeroProgress:true};await page.evaluate(async seed=>{const r=(await import('./rules.js')).createRun('story',{seed});localStorage.setItem('stteak:orbit-fall:story',JSON.stringify(r))},seed);await page.reload();await page.locator('#continue').waitFor({timeout:60000});await page.click('#continue')}else await page.click('#story');await device(page,'tools');
   // Unseeded journeys use crypto. Deterministic reproductions install a clearly
   // labelled zero-progress save before gameplay, never mutate a live campaign.
-  result.seed=(await snapshot(page)).seed;
+  result.seed=(await snapshot(page)).seed;result.firstAction=await page.evaluate(()=>actionLog);
   const content=await page.evaluate(async()=>{const c=(await import('./content.js')).getCampaign();return {decks:c.decks,rooms:c.rooms}});
 
   for(const deck of content.decks){const begin=await snapshot(page),stage={deck:deck.id,startElapsed:begin.elapsed,startActive:begin.activeBrowserSeconds+result.events.filter(e=>e.event==='reload').reduce((n,e)=>n+e.previousPageActiveSeconds,0)};
@@ -86,11 +86,11 @@ export async function campaign(browser,url,evidence,{seed=null,reloadPhase=true}
   }
   await pauseMenu(page);await page.uncheck('#low');await page.click('#resume');await device(page,'ending');await page.click('[data-ending=beacon]');result.firstEnding=await snapshot(page);result.controllerMonotonicMs=performance.now()-start;result.simulationSeconds=result.firstEnding.elapsed;result.activeBrowserSeconds=result.firstEnding.activeBrowserSeconds+result.events.filter(e=>e.event==='reload').reduce((n,e)=>n+e.previousPageActiveSeconds,0);
   result.exposures=[];const seen=new Set();for(const event of result.events){const feature=event.feature;if(feature&&!seen.has(feature)){seen.add(feature);result.exposures.push({feature,simulationSeconds:event.elapsed,activeBrowserSeconds:event.activeBrowserSeconds})}}
-  result.exposureGaps=result.exposures.slice(1).map((e,i)=>e.simulationSeconds-result.exposures[i].simulationSeconds);result.exposureGaps.push(result.simulationSeconds-result.exposures.at(-1).simulationSeconds);
+  result.exposureGaps=result.exposures.slice(1).map((e,i)=>e.simulationSeconds-result.exposures[i].simulationSeconds);result.exposureGaps.unshift(result.exposures[0].simulationSeconds);result.exposureGaps.push(result.simulationSeconds-result.exposures.at(-1).simulationSeconds);
   for(const width of [1280,1920]){await page.setViewportSize({width,height:width*9/16});await page.screenshot({path:fileURLToPath(new URL(`new-ending-${width}.png`,evidence))})}
   await page.click('#result-continue');await press(page,'f');await page.click('[data-ending=memory]');await context.storageState({path:fileURLToPath(new URL('campaign-storage.json',evidence))});assert.deepEqual((await snapshot(page)).endings,['beacon','memory']);assert.equal(result.firstEnding.solvedPuzzles.length,18);assert.equal(result.firstEnding.signals.length,6);
   result.controllerInterruptions=await page.evaluate(()=>window.testControllerWatchdog?.events||[]);result.hostInterruptions=await page.evaluate(()=>window.testHostInterruptions||[]);assert.deepEqual(result.errors,[]);assert.deepEqual(result.requests,[]);
-  result.maxDrawCalls=Math.max(...result.events.filter(e=>e.renderer).map(e=>e.renderer.drawCalls));result.maxTriangles=Math.max(...result.events.filter(e=>e.renderer).map(e=>e.renderer.triangles));result.textureBudget=await page.evaluate(()=>window.testTextureBudget);assert.ok(result.maxDrawCalls<=250);assert.ok(result.maxTriangles<=1500000);assert.ok(result.textureBudget.peakBytes<=256*1024*1024);assert.ok(result.initialTransferBytes<=30*1024*1024);
+  result.maxDrawCalls=Math.max(...result.events.filter(e=>e.renderer).map(e=>e.renderer.drawCalls));result.maxTriangles=Math.max(...result.events.filter(e=>e.renderer).map(e=>e.renderer.triangles));result.textureBudget=await page.evaluate(()=>window.testTextureBudget);assert.ok(result.maxDrawCalls<=180);assert.ok(result.maxTriangles<=900000);assert.ok(result.textureBudget.peakBytes<=160000000);assert.ok(result.initialTransferBytes<=20000000);
   result.durationPassed=result.simulationSeconds>=600&&result.activeBrowserSeconds>=600;
   assert.ok(result.exposureGaps.every(gap=>gap<=180),'New mechanic exposure gaps <=180 simulation seconds');assert.equal(result.durationPassed,true,`Active campaign duration: simulation ${result.simulationSeconds}s, active browser ${result.activeBrowserSeconds}s; needs >=600 each`);
   result.passed=true;return result;
@@ -104,69 +104,99 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   if(stopping)return;stopping=true;const record={status:'interrupted',passed:false,signal};
   try{for(const context of browser.contexts())for(const page of context.pages()){let timer;try{record.lastSnapshot=await Promise.race([page.evaluate(()=>window.__orbitDiagnostics?.snapshot()),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Snapshot timeout')),3000)})])}catch(error){record.snapshotError=error.message}finally{clearTimeout(timer)}}await writeFile(new URL('campaign-interrupted.json',evidence),JSON.stringify(record,null,2))}finally{await browser.close();process.exit(code)}
  });
- try{await campaign(browser,process.env.ORBIT_TEST_URL||'http://127.0.0.1:8106/games/orbit-fall/',evidence);console.log('Fresh campaign passed')}finally{await browser.close()}
+ try{await campaign(browser,process.env.ORBIT_TEST_URL||'http://127.0.0.1:8172/games/orbit-fall/',evidence);console.log('Fresh campaign passed')}finally{await browser.close()}
 }
 
-export async function routeAndSeedBots(browser,url,evidence){
- const result={routes:[],trials:[],naturalBots:[],failures:[],seedLayouts:{},fixtureAssisted:false},seeds=[123,456,17,29,43,61,89,131,197,263].slice(0,Number(process.env.ORBIT_MATRIX_SEEDS||10));let context;
- try{
-  let storageState;try{await access(new URL('campaign-storage.json',evidence));storageState=fileURLToPath(new URL('campaign-storage.json',evidence))}catch{result.fixtureAssisted='unlock-only story fixture; every challenge starts with zero progress'}
-  context=await browser.newContext({viewport:{width:1280,height:720},storageState});await context.addInitScript(controllerWatchdog);const page=await context.newPage();
-  const openMenu=async()=>{
-   for(let attempt=0;attempt<8;attempt++){
-    await dismissInterruption(page);const s=await snapshot(page);
-    if(s.modal==='challenges')return;
-    if(s.modal==='result')await page.click('.overlay[data-screen=result] #result-challenges');
-    else if(s.modal==='failure')await page.click('.overlay[data-screen=failure] #challenge-return');
-    else if(s.modal==='start')await page.click('#continue');
-    else if(s.modal==='map')await page.click('.overlay[data-screen=map] #challenge-menu');
-    else if(s.modal==='pause')await page.click('.overlay[data-screen=pause] #map');
-    else if(s.modal)await press(page,'Escape');
-    else await press(page,'m');
-   }
-   throw Error('Challenge menu failed: '+JSON.stringify(await snapshot(page)));
-  };
-  const launch=async(id,seed)=>{await openMenu();await page.fill('#challenge-seed',String(seed));await page.selectOption('#challenge-mode','standard');await page.click(`[data-challenge=${id}]`);assert.equal((await snapshot(page)).solvedPuzzles.length,0,'Challenge starts with zero progress')};
-  await page.goto(url);await page.locator('#panel button').first().waitFor({timeout:60000});
-  if(!storageState)await unlockFixture(page);
-  await page.locator('#continue').waitFor();
-  for(const route of ['direct','rail','bypass'])for(let trial=0;trial<3;trial++){
-   try{await launch('challenge-engineering',123);await travel(page,'room-d2-cargo');const before=await snapshot(page),events=[];await solveRepair(page,{route,log:events});const after=await snapshot(page),protection=events.filter(e=>e.event==='bypass-protection');result.routes.push({route,trial,events,protectedPhases:protection.length,expectedProtectedPhases:before.repair.phaseCount,protectedHits:protection.reduce((n,e)=>n+e.protectedHits,0),protectedExposure:protection.reduce((n,e)=>n+e.protectedExposure,0),win:after.solvedPuzzles.includes('puzzle-momentum-2'),seconds:after.elapsed-before.elapsed,oxygen:after.stats.oxygenUsed-before.stats.oxygenUsed,thrust:after.stats.thrustSeconds-before.stats.thrustSeconds,health:after.health,hits:after.stats.hazardHits-before.stats.hazardHits,exposure:after.stats.hazardExposureSeconds-before.stats.hazardExposureSeconds});}catch(error){result.failures.push(`route ${route} trial ${trial}: ${error.stack}`);result.routes.push({route,trial,win:false,failure:error.stack,controllerDiagnostics:error.controllerDiagnostics,lastSnapshot:await snapshot(page).catch(()=>null)})}await writeFile(new URL('route-progress.json',evidence),JSON.stringify(result,null,2));
-  }
-  const median=(route,key)=>{const a=result.routes.filter(r=>r.route===route).map(r=>r[key]).sort((a,b)=>a-b);return a[1]};
-  if(!(median('direct','seconds')<=median('bypass','seconds')*.85))result.failures.push('Direct median must be >=15% faster than bypass');
-  if(!(median('rail','oxygen')<=median('direct','oxygen')*.8))result.failures.push('Rail median must save >=20% oxygen');
-  if(!(median('rail','thrust')<=median('direct','thrust')*.8))result.failures.push('Rail median must save >=20% thrust');
-  if(!result.routes.filter(r=>r.route==='bypass').every(r=>r.win&&r.protectedPhases===r.expectedProtectedPhases&&r.protectedHits===0&&r.protectedExposure===0))result.failures.push('Every bypass phase must activate protection and avoid protected hits/exposure');
-  for(const seed of seeds)for(const [deck,id] of [[1,'challenge-cargo'],[2,'challenge-engineering'],[3,'challenge-core']]){
-   const trial={seed,deck,id,win:false};try{await launch(id,seed);const initial=await snapshot(page);if(seed===123||seed===456){await travel(page,deck===1?'room-d1-cargo':deck===2?'room-d2-cargo':'room-d3-optics');result.seedLayouts[`${seed}:${deck}`]=(await snapshot(page)).repair}
-    const tasks=await page.evaluate(async id=>(await import('./content.js')).challenges.find(c=>c.id===id).puzzleIds,id);
-    for(const puzzleId of tasks){const roomId=await page.evaluate(async id=>(await import('./content.js')).puzzles[id].roomId,puzzleId);if((await snapshot(page)).roomId!==roomId)await travel(page,roomId);await solveRepair(page)}
-    const final=await snapshot(page);Object.assign(trial,{win:final.status==='completed',seconds:final.elapsed,oxygen:final.stats.oxygenUsed,thrust:final.stats.thrustSeconds,health:final.health});
-    assert.equal(trial.win,true);
-   }catch(e){trial.failure=e.stack;trial.controllerDiagnostics=e.controllerDiagnostics;trial.lastSnapshot=await snapshot(page).catch(()=>null);result.failures.push(`seed ${seed} deck ${deck}: ${e.message}`)}result.trials.push(trial);await writeFile(new URL('bots-progress.json',evidence),JSON.stringify(result,null,2));
-  }
-  try{await launch('challenge-cargo',421);await solveRepair(page);const final=await snapshot(page);result.naturalBots.push({kind:'competent',seed:421,status:final.status,repairs:final.solvedPuzzles.length,simulationSeconds:final.elapsed,oxygenUsed:final.stats.oxygenUsed});assert.equal(final.status,'completed');assert.equal(final.solvedPuzzles.length,1)}catch(error){result.failures.push(`competent bot: ${error.stack}`);result.naturalBots.push({kind:'competent',failure:error.stack,controllerDiagnostics:error.controllerDiagnostics,lastSnapshot:await snapshot(page).catch(()=>null)})}
-  for(const kind of ['idle','random']){
-   try{await launch('challenge-cargo',421);const start=performance.now(),initial=await snapshot(page);let rng=421,inputs=0;const random=()=>{rng^=rng<<13;rng^=rng>>>17;rng^=rng<<5;return(rng>>>0)/4294967296};
-   while((await snapshot(page)).status==='running'){
-    const s=await snapshot(page);if(await dismissInterruption(page))continue;else if(s.modal&& !['result','failure'].includes(s.modal))await press(page,'Escape');
-    if(kind==='random'){const keys=['w','a','s','d','q','e','Space','f','t'];const key=keys[Math.floor(random()*keys.length)];await page.keyboard.down(key);await page.waitForTimeout(250);await page.keyboard.up(key);inputs++}else await page.waitForTimeout(500);
-   }
-   const final=await snapshot(page);result.naturalBots.push({kind,seed:421,inputs,wallMs:performance.now()-start,simulationSeconds:final.elapsed-initial.elapsed,status:final.status,repairs:final.solvedPuzzles.length,reason:final.modal,health:final.health,oxygenUsed:final.stats.oxygenUsed});assert.equal(final.status,'failed');assert.equal(final.solvedPuzzles.length,0);
-   }catch(error){result.failures.push(`${kind} bot: ${error.stack}`);result.naturalBots.push({kind,failure:error.stack,controllerDiagnostics:error.controllerDiagnostics,lastSnapshot:await snapshot(page).catch(()=>null)})}
-  }
-  result.stageDenominators=[1,2,3].map(deck=>({deck,trials:result.trials.filter(t=>t.deck===deck).length,failures:result.trials.filter(t=>t.deck===deck&&!t.win).length}));result.stageFailureFractions=[1,2,3].map(deck=>{const trials=result.trials.filter(t=>t.deck===deck);return trials.filter(t=>!t.win).length/trials.length});for(let i=1;i<3;i++)if(result.stageFailureFractions[i]-result.stageFailureFractions[i-1]>.4)result.failures.push('Stage failure spike >40pp');
-  const shape=p=>({start:p.crateStart,target:p.target,mirrors:p.mirrorPositions,sequence:p.sequence});if(result.seedLayouts['123:1']&&result.seedLayouts['456:1'])assert.notDeepEqual(shape(result.seedLayouts['123:1']),shape(result.seedLayouts['456:1']));else result.failures.push('Both seed layout observations are required');assert.equal(seeds.length,10,'Final matrix requires ten seeds');assert.deepEqual(result.failures,[]);result.passed=true;return result;
- }catch(e){result.failure=e.stack;throw e}finally{await writeFile(new URL('campaign-bots.json',evidence),JSON.stringify(result,null,2));await context?.close()}
+import {probePage} from './probe-page.mjs';
+import {observeStart} from './observers.mjs';
+import {brakingPoint,steeringFor,thrustPulseMs} from './flight.mjs';
+
+export const seeds=[123,456,17,29,43,61,89,131,197,263];
+export const tiers=['cargo','engineering','core'];
+export const routes=['direct','rail','bypass'];
+
+async function launch(page,tier,seed){
+ await page.evaluate(()=>{tap('m');clickSel('#challenge-menu')});
+ await page.fill('#challenge-seed',String(seed));
+ await page.selectOption('#challenge-mode','standard');
+ await page.click('[data-challenge=challenge-'+tier+']');
+ const start=await snapshot(page);
+ assert.equal(start.seed,seed);
+ assert.equal(start.challengeId,'challenge-'+tier);
+ assert.equal(start.solvedPuzzles.length,0);
+ return start;
 }
 
-export async function campaignAcceptance(browser,url,evidence){
- const result={campaigns:[]};let storageCopied=false;
- for(const seed of [3095359210,1853268288,null]){const label=seed===null?'fresh-random':`zero-progress-seed-${seed}`,dir=new URL(label+'/',evidence);await mkdir(dir,{recursive:true});
-  try{const run=await campaign(browser,url,dir,{seed});result.campaigns.push({label,seed:run.seed,simulationSeconds:run.simulationSeconds,activeBrowserSeconds:run.activeBrowserSeconds,exposures:run.exposures,exposureGaps:run.exposureGaps,passed:run.passed});if(!storageCopied){await copyFile(new URL('campaign-storage.json',dir),new URL('campaign-storage.json',evidence));storageCopied=true}}
-  catch(error){result.campaigns.push({label,setupSeed:seed,passed:false,failure:error.stack,controllerDiagnostics:error.controllerDiagnostics});console.error(`Campaign ${label} failure retained; continuing independent seeds`,error.message)}
-  await writeFile(new URL('campaigns.json',evidence),JSON.stringify(result,null,2));
- }
- result.passed=result.campaigns.every(c=>c.passed);await writeFile(new URL('campaigns.json',evidence),JSON.stringify(result,null,2));assert.equal(result.passed,true,'All three fresh campaigns must complete duration/cadence gates');return result;
+// Reuse the flight controller on the page to keep CDP latency out of the
+// closed loop. Only keyboard events change the simulation.
+const steering={content:'window.steer=(()=>{const thrustPulseMs='+thrustPulseMs+';'+brakingPoint+';return '+steeringFor+'})()'};
+export function cargoBot(browser,url,kind,rate=1){
+ return probePage(browser,url,{init:[observeStart,steering],room:'room-d1-safe',rate},async page=>{
+  if(rate===4)await page.evaluate(()=>selectLow());
+  const start=await launch(page,'cargo',421);
+  const trial=await page.evaluate(async kind=>{
+   const events=[],held=new Set(),begin=performance.now();
+   let rng=421,inputs=0,last='',i=0;
+   function set(wants){
+    for(const k of held)if(!wants.has(k)){key(k==='Space'?' ':k,false);held.delete(k)}
+    for(const k of wants)if(!held.has(k)){key(k==='Space'?' ':k);held.add(k);inputs++}
+   }
+   while(performance.now()-begin<240000){
+    let s=snap();
+    if(s.status!=='running')break;
+    if(s.modal==='interruption'){clickSel('#resume');held.clear();continue}
+    if(s.modal)break;
+    const phase=s.phaseIndex+'-'+s.tethered;
+    if(last!==phase||i++%8===0){
+     last=phase;
+     events.push({phase,elapsed:s.elapsed,position:s.position,crate:s.crate,stats:s.stats,health:s.health,quality:s.renderer.quality,dpr:s.renderer.dpr});
+    }
+    if(kind==='competent'){
+     if(!s.tethered&&Math.hypot(...[...'xyz'].map(k=>s.position[k]-s.crate[k]))<3.3){tap('t');s=snap()}
+     const goal=s.tethered?[s.repair.target[0],s.repair.target[1],s.repair.target[2]+1.3]:[s.crate.x,s.crate.y,s.crate.z+1.8];
+     set(steer(s,goal,s.tethered?.65:.4,{horizon:.07,tetherApproach:!s.tethered}));
+     await wait(70);
+    }else if(kind==='random'){
+     rng^=rng<<13;rng^=rng>>>17;rng^=rng<<5;
+     set(new Set(['wasdqe ft'[Math.floor((rng>>>0)/4294967296*9)]]));
+     await wait(250);set(new Set());
+    }else await wait(500);
+   }
+   set(new Set());
+   return {events,inputs,log:actionLog,end:snap(),wallMs:performance.now()-begin};
+  },kind);
+  if(rate===4&&trial.end.status==='completed'){
+   await page.click('#result-retry');
+   trial.retry=await page.evaluate(async()=>{
+    const before=snap();key('w');await wait(800);key('w',false);
+    return {before,after:snap()};
+   });
+  }
+  return {fixture:'story unlock only',kind,start,...trial};
+ });
+}
+
+export function challenge(browser,url,{tier,seed,route,trial}){
+ return probePage(browser,url,{room:'room-d1-safe',init:[observeStart]},async page=>{
+  const start=await launch(page,tier,seed),events=[],stages=[];
+  const tasks=await page.evaluate(async id=>{
+   const c=await import('./content.js');
+   return c.challenges.find(x=>x.id===id).puzzleIds.map(id=>({id,room:c.puzzles[id].roomId}));
+  },start.challengeId);
+  const result={fixture:'story unlock only',tier,seed,route,trial,start,events,stages,tasks};
+  try{
+   for(const task of tasks){
+    if(route&&task.room!=='room-d2-cargo')continue;
+    if((await snapshot(page)).roomId!==task.room)await travel(page,task.room);
+    const before=await snapshot(page);
+    const stage={task,before};stages.push(stage);
+    await solveRepair(page,{route,log:events});
+    const after=stage.after=await snapshot(page);
+    Object.assign(stage,{seconds:after.elapsed-before.elapsed,health:after.health,oxygen:after.stats.oxygenUsed-before.stats.oxygenUsed,
+     thrust:after.stats.thrustSeconds-before.stats.thrustSeconds,hits:after.stats.hazardHits-before.stats.hazardHits,
+     exposure:after.stats.hazardExposureSeconds-before.stats.hazardExposureSeconds,win:after.solvedPuzzles.includes(task.id)});
+   }
+  }catch(e){result.controllerFailure=e.stack;result.controllerDiagnostics=e.controllerDiagnostics}
+  return {...result,log:await page.evaluate(()=>actionLog),end:await snapshot(page)};
+ });
 }
