@@ -78,7 +78,15 @@ export class PhysicsRoom {
         setVelocity(this.crate,this.activeObject.rawVelocity,nv);
       }
     }
+    // Compare commanded velocity with the solver result, excluding brake,
+    // tether and anchor commands. Keep only the strongest impulse this tick.
+    const cv=this.crateVelocityData,expected=this.tethered?this.cargoNext:cv;
+    const cx=expected?.[0],cy=expected?.[1],cz=expected?.[2];
     this.syncTetherCollision();const w=this.world;w.physicsPipeline.raw.step(this.rawGravity,w.integrationParameters.raw,w.islands.raw,w.broadPhase.raw,w.narrowPhase.raw,w.bodies.raw,w.colliders.raw,w.impulseJoints.raw,w.multibodyJoints.raw,w.ccdSolver.raw);this.steps++;this.refreshSnapshots();
+    const suit=Math.hypot(next[0]-v[0],next[1]-v[1],next[2]-v[2]);
+    const cargo=cv?Math.hypot(cx-cv[0],cy-cv[1],cz-cv[2]):0;
+    this.impactSpeed=Math.max(suit,cargo);
+    this.impactPosition=cargo>suit?this.cratePositionData:p;
   }
   magnet(){const p=this.player.translation();if(this.anchored){this.anchored=false;this.railGoal=null;return true}if(p.y<1.4||p.y>6.7||Math.abs(p.x)>7.4||Math.abs(p.z)>6.4){this.anchored=true;return true}return false}
   tether(){if(!this.crate)return 'missing';if(this.tethered){this.tethered=false;return 'released'}const a=this.player.translation(),b=this.crate.translation();if(Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z)>4.2)return 'far';this.tethered=true;return 'attached'}

@@ -20,7 +20,13 @@ export const BUILD_ID='orbit-fall-0024'; // Final-round interlocks, isolated opt
 let storyBackup=null; // 提交鎖由玩家備份層持有，所有舊run入口先核鎖。
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const timeText=n=>`${Math.floor(n/60)}:${String(Math.floor(n%60)).padStart(2,'0')}`;
-let {settings,storage}=initializeSettings(()=>localStorage,matchMedia('(prefers-reduced-motion: reduce)').matches);
+const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
+let {settings,storage}=initializeSettings(()=>localStorage,motionPreference.matches);
+motionPreference.addEventListener('change',e=>{
+  settings.reducedMotion=e.matches;
+  if($('reduced'))$('reduced').checked=e.matches;
+  view?.resize();
+});
 let hintFocus=null;let challengeSaved=loadRun(storage,'challenge');
 let modelReport;
 let saved=loadRun(storage),run=saved.run||createRun('story'),storyRun=run,view,physics,audio,ready=false,started=false,modal='start',state={angles:[],sequence:[],hold:0},frameSamples=new Float64Array(54000),sampleCursor=0;
@@ -86,7 +92,7 @@ function loadRoom(){
  const phaseIndex=run.campaignVersion===1?0:Math.min(snapshot?.phaseIndex||0,base?.phases?.length||0);
  activePuzzle=resolveRepair(run,room.id,phaseIndex);const puzzle=activePuzzle;
  physics=new PhysicsRoom(puzzle,snapshot,room);
- state={phaseIndex,circuitPowered:snapshot?.circuitPowered!==false,angles:puzzle?.type==='reflection'&&snapshot?.angles?.length===puzzle.initialAngles.length?[...snapshot.angles]:[...(puzzle?.initialAngles||[])],sequence:[],hold:0,revision:0,route:snapshot?.route||'direct',bypass:snapshot?.bypass||false,railIndex:snapshot?.railIndex??-1};
+ state={phaseIndex,circuitPowered:snapshot?.circuitPowered!==false,angles:puzzle?.type==='reflection'&&snapshot?.angles?.length===puzzle.initialAngles.length?[...snapshot.angles]:[...(puzzle?.initialAngles||[])],sequence:[],hold:0,contactCooldown:0,revision:0,route:snapshot?.route||'direct',bypass:snapshot?.bypass||false,railIndex:snapshot?.railIndex??-1};
  if(puzzle?.type==='airlock'&&snapshot?.sequence?.every((n,i)=>n===puzzle.sequence[i])&&snapshot.sequence.length<puzzle.sequence.length)state.sequence=[...snapshot.sequence];
  const rejectedPressurePrefix=puzzle?.type==='airlock'&&snapshot?.sequence?.length>0&&state.sequence.length===0&&!run.solvedPuzzles.includes(puzzle.id);
  if(run.solvedPuzzles.includes(puzzle?.id)){state.angles=[...(puzzle?.targetAngles||[])];state.circuitPowered=true}
@@ -117,8 +123,26 @@ function failureScreen(){const reason={oxygen:'氧氣耗盡。請先規劃回氣
 function inputState(out){view.camera.getWorldDirection(forwardScratch);forwardScratch.y=0;forwardScratch.normalize();rightScratch.crossVectors(forwardScratch,upAxis);const horizontal=(keys.has('d')||keys.has('arrowright')?1:0)-(keys.has('a')||keys.has('arrowleft')?1:0)+joy.x,vertical=(keys.has('w')||keys.has('arrowup')?1:0)-(keys.has('s')||keys.has('arrowdown')?1:0)-joy.y;moveScratch.copy(rightScratch).multiplyScalar(horizontal).addScaledVector(forwardScratch,vertical);if(moveScratch.lengthSq()>1)moveScratch.normalize();out.x=moveScratch.x;out.z=moveScratch.z;out.y=(keys.has('q')||holds.has('up')?1:0)-(keys.has('e')||holds.has('down')?1:0);out.brake=keys.has(' ')||brakes.size>0;out.thrusting=!physics.anchored&&(moveScratch.lengthSq()>0||out.y!==0);return out}
 
 function chargeTime(seconds,input){const t=advanceRun(run,seconds,input.thrusting,tickResult);if(t.low25||t.low10){toast(`氧氣 ${t.low10?10:25}% · 請返回安全氣閘。`,7);audio.play('low-oxygen')}return t.failed;}
-function step(input){simulationSteps++;frameClock[2]+=1/60;frameClock[1]=Math.max(0,frameClock[1]-1/60);const room=roomById[run.roomId],p=activePuzzle;physicsOptions.assist=settings.assist;physicsOptions.hazard=room.hazard;physicsOptions.time=frameClock[2];physics.step(input,physicsOptions);tickResult.onRail=Boolean(physics.anchored&&physics.railGoal);if(chargeTime(1/60,input))return failureScreen();const pos=physics.playerPositionData;if(input.thrusting&&!physics.anchored)tutorialDone('thrust');if(input.brake&&run.tutorial.includes('thrust')){state.brakeTime=(state.brakeTime||0)+1/60;const v=physics.playerVelocityData;if(state.brakeTime>.25&&Math.hypot(v[0],v[1],v[2])<.3)tutorialDone('brake')}else state.brakeTime=0;const hazardProtected=state.bypass||(physics.anchored&&Boolean(physics.railGoal));const hit=!hazardProtected&&hazardContactData(room.hazard,pos,frameClock[2],p?.stage);if(!hazardProtected&&room.hazard==='debris'&&Math.abs(pos[2]+1)<1.5)run.hotCounters[6]+=1/60;if(hit&&frameClock[1]===0){frameClock[1]=1.5;const r=damage(run,p?.stage?.damage||18,room.hazard);run.stats.hazardHits=(run.stats.hazardHits||0)+1;audio.play('damage');toast('艙服受損！離開危險區。');if(r.failed)return failureScreen()}
-    if(p?.type==='momentum'&&(!run.solvedPuzzles.includes(p.id)||state.practice)){const c=physics.cratePositionData,v=physics.crateVelocityData;const dist=Math.hypot(c[0]-p.target[0],c[1]-p.target[1],c[2]-p.target[2]);if(dist<p.targetRadius&&Math.hypot(v[0],v[1],v[2])<p.maxDockSpeed)state.hold+=1/60;else state.hold=0;if(state.hold>=p.holdSeconds)completePhase(p)}
+function contact(position,strength,dock=false){
+ state.contactCooldown=14;
+ view.effects.trigger(position,strength,dock,settings.reducedMotion);
+ audio.contact(strength,dock);
+}
+function step(input){simulationSteps++;frameClock[2]+=1/60;frameClock[1]=Math.max(0,frameClock[1]-1/60);const room=roomById[run.roomId],p=activePuzzle;physicsOptions.assist=settings.assist;physicsOptions.hazard=room.hazard;physicsOptions.time=frameClock[2];physics.step(input,physicsOptions);
+    if(state.contactCooldown)state.contactCooldown--;
+    if(physics.impactSpeed>.85&&state.contactCooldown<=0)
+      contact(physics.impactPosition,Math.min(1,.28+physics.impactSpeed*.18));
+    tickResult.onRail=Boolean(physics.anchored&&physics.railGoal);if(chargeTime(1/60,input))return failureScreen();const pos=physics.playerPositionData;if(input.thrusting&&!physics.anchored)tutorialDone('thrust');if(input.brake&&run.tutorial.includes('thrust')){state.brakeTime=(state.brakeTime||0)+1/60;const v=physics.playerVelocityData;if(state.brakeTime>.25&&Math.hypot(v[0],v[1],v[2])<.3)tutorialDone('brake')}else state.brakeTime=0;const hazardProtected=state.bypass||(physics.anchored&&Boolean(physics.railGoal));const hit=!hazardProtected&&hazardContactData(room.hazard,pos,frameClock[2],p?.stage);if(!hazardProtected&&room.hazard==='debris'&&Math.abs(pos[2]+1)<1.5)run.hotCounters[6]+=1/60;if(hit&&frameClock[1]===0){frameClock[1]=1.5;const r=damage(run,p?.stage?.damage||18,room.hazard);run.stats.hazardHits=(run.stats.hazardHits||0)+1;contact(pos,1);audio.play('damage');toast('艙服受損！離開危險區。');if(r.failed)return failureScreen()}
+    if(p?.type==='momentum'&&(!run.solvedPuzzles.includes(p.id)||state.practice)){const c=physics.cratePositionData,v=physics.crateVelocityData;const dist=Math.hypot(c[0]-p.target[0],c[1]-p.target[1],c[2]-p.target[2]);if(dist<p.targetRadius&&Math.hypot(v[0],v[1],v[2])<p.maxDockSpeed){
+      if(!state.hold&&state.contactCooldown<=0)contact(c,.52,true);
+      state.hold+=1/60;
+    }else state.hold=0;
+    if(state.hold>=p.holdSeconds){
+      completePhase(p);
+      // The next repair may already own a new PhysicsRoom. Use the old
+      // cell's last typed snapshot to place the latch at the completed socket.
+      contact(c,1,true);
+    }}
 }
 const hudValues=Object.create(null);
 function hudText(id,text){if(hudValues[id]!==text){hudValues[id]=text;$(id).textContent=text}}
@@ -179,7 +203,13 @@ function animate(now){
  view?.render(now,rawDt*1000,updateStart,started&&!modal&&run.status==='running');
 }
 
-addEventListener('keydown',e=>{if(typeof storyBackup!=='undefined'&&storyBackup?.locked){storyBackup.handleLockedKey(e);return}/* 提交後只允許結果頁鍵盤操作，舊快捷鍵不得離開。 */const k=e.code==='Space'?' ':e.key.toLowerCase();if(k==='escape'){e.preventDefault();if(e.repeat)return;if(modal==='pause')resume();else if(modal&&started&&run.status==='running')resume();else pause();return}if(modal){if(modal==='backup'&&typeof storyBackup!=='undefined'){storyBackup.handlePanelKey(e);return}/* 備份面板含隱藏控制與下載link，使用專用可見焦點環。 */if(k==='tab'){const all=[...$('panel').querySelectorAll('button:not(:disabled),input,select')];const first=all[0],lastFocusable=all.at(-1);if(e.shiftKey&&document.activeElement===first){lastFocusable?.focus();e.preventDefault()}else if(!e.shiftKey&&document.activeElement===lastFocusable){first?.focus();e.preventDefault()}}return}if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName))return;const focusedButton=e.target instanceof Element&&e.target.closest('button');if(focusedButton&&(e.code==='Space'||e.code==='Enter'))return;if([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(k))e.preventDefault();keys.add(k);if(e.repeat)return;if(k===' '){syncBrake();audio.play('brake');}if(k==='t')action('tether');if(k==='shift')action('magnet');if(k==='f')action('interact');if(k==='c')action('camera');if(k==='m')mapScreen();if(k==='?')help();if(k==='h')puzzleHint()}); // Escape沿用其他離散快捷鍵的單次按下契約；只忽略repeat，仍保留preventDefault與首按／重按。
+document.addEventListener('click',e=>{
+  const button=e.target.closest?.('button');
+  if(!button||button.disabled||!audio||button.dataset.action)return;
+  audio.unlock().catch(()=>{});
+  audio.play(/back$|^cancel|^resume$/.test(button.id)?'cancel':'click');
+},true);
+addEventListener('keydown',e=>{if(typeof storyBackup!=='undefined'&&storyBackup?.locked){storyBackup.handleLockedKey(e);return}/* 提交後只允許結果頁鍵盤操作，舊快捷鍵不得離開。 */const k=e.code==='Space'?' ':e.key.toLowerCase();if(k==='escape'){e.preventDefault();if(e.repeat)return;audio?.play('cancel');if(modal==='pause')resume();else if(modal&&started&&run.status==='running')resume();else pause();return}if(modal){if(modal==='backup'&&typeof storyBackup!=='undefined'){storyBackup.handlePanelKey(e);return}/* 備份面板含隱藏控制與下載link，使用專用可見焦點環。 */if(k==='tab'){const all=[...$('panel').querySelectorAll('button:not(:disabled),input,select')];const first=all[0],lastFocusable=all.at(-1);if(e.shiftKey&&document.activeElement===first){lastFocusable?.focus();e.preventDefault()}else if(!e.shiftKey&&document.activeElement===lastFocusable){first?.focus();e.preventDefault()}}return}if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName))return;const focusedButton=e.target instanceof Element&&e.target.closest('button');if(focusedButton&&(e.code==='Space'||e.code==='Enter'))return;if([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(k))e.preventDefault();keys.add(k);if(e.repeat)return;if(k===' '){syncBrake();audio.play('brake');}if(k==='t')action('tether');if(k==='shift')action('magnet');if(k==='f')action('interact');if(k==='c')action('camera');if(k==='m')mapScreen();if(k==='?')help();if(k==='h')puzzleHint()}); // Escape沿用其他離散快捷鍵的單次按下契約；只忽略repeat，仍保留preventDefault與首按／重按。
 addEventListener('keyup',e=>{keys.delete(e.code==='Space'?' ':e.key.toLowerCase());syncBrake()});addEventListener('blur',()=>{clearInput();if(started&&!modal)pause()});document.addEventListener('visibilitychange',()=>{audio?.setHidden(document.hidden);if(document.hidden&&started){clearInput();if(!modal)pause()}});addEventListener('pageshow',e=>{if(e.persisted){audio?.setHidden(document.hidden);if(started)pause()}});addEventListener('pagehide',e=>{clearInput();audio?.setHidden(true);if(started)persist();if(e.persisted){if(started&&!modal)pause()}else{started=false;ready=false;audio?.dispose();physics?.dispose();physics=null;view?.dispose();view=null;bridge.dispose()}});
 $('pause-button').onclick=pause;$('map-button').onclick=mapScreen;document.querySelectorAll('[data-action]:not([data-action=brake])').forEach(b=>b.onclick=()=>{action(b.dataset.action);if(!modal)$('world').focus()});document.querySelectorAll('[data-hold]:not([data-hold=brake])').forEach(b=>{b.onpointerdown=e=>{if(storyBackup?.locked)return;/* 提交鎖不接受觸控持鍵。 */e.preventDefault();capturePointer(b,e.pointerId);holds.add(b.dataset.hold)};b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>holds.delete(b.dataset.hold)});
 for(const b of brakeButtons){

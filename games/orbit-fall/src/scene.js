@@ -197,15 +197,132 @@ function addDock(receiver){
 }
 // These authored architecture/detail trees never animate or move with devices.
 function freezeArchitecture(root){root.updateMatrixWorld(true);root.traverse(o=>{o.matrixAutoUpdate=false;o.matrixWorldAutoUpdate=false})}
+// One linear falloff map for deck occlusion, light spill and the impact core.
+function falloffMap(){
+  const pixels=new Uint8Array(64*64*4);
+  for(let i=0;i<4096;i++){
+    const x=((i%64)-31.5)/32,y=((i>>6)-31.5)/32;
+    pixels.fill(255,i*4,i*4+3);
+    pixels[i*4+3]=255*Math.max(0,1-x*x-y*y)**3;
+  }
+  const map=new THREE.DataTexture(pixels,64,64);
+  map.magFilter=map.minFilter=THREE.LinearFilter;map.needsUpdate=true;
+  return map;
+}
+
+class ContactEffects {
+  constructor(scene,marker){
+    this.marker=marker;
+    const map=falloffMap(),plane=new THREE.PlaneGeometry();
+    this.shadows=[];
+    // The largest cargo manifest has four cells. Reserve an extra slot for the suit.
+    for(let i=0;i<5;i++){
+      const mesh=new THREE.Mesh(plane,new THREE.MeshBasicMaterial({
+        map,color:0x010911,transparent:true,depthWrite:false
+      }));
+      mesh.rotation.x=-Math.PI/2;mesh.visible=false;
+      this.shadows.push(mesh);scene.add(mesh);
+    }
+    const glow={map,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending};
+    this.flash=new THREE.Sprite(new THREE.SpriteMaterial({...glow,depthTest:false}));
+    this.flash.renderOrder=5;
+    this.spill=new THREE.Sprite(new THREE.SpriteMaterial({...glow,color:0xff9f46}));
+    this.spill.scale.setScalar(4.3);
+    const geometry=new THREE.BufferGeometry();
+    this.positions=new THREE.BufferAttribute(new Float32Array(900),3).setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('position',this.positions);
+    this.sparks=new THREE.Points(geometry,new THREE.PointsMaterial({
+      transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,size:.17
+    }));
+    this.sparks.frustumCulled=false;
+    this.fringe=new THREE.Points(new THREE.BufferGeometry(),new THREE.PointsMaterial({...glow,size:.62}));
+    this.fringe.geometry.setAttribute('position',new THREE.BufferAttribute(new Float32Array(240),3));
+    this.fringe.frustumCulled=false;
+    scene.add(this.flash,this.spill,this.sparks,this.fringe);
+    this.spill.visible=this.fringe.visible=false;
+    this.reset();
+  }
+  reset(){
+    this.age=2;this.shake=0;this.flash.visible=this.sparks.visible=false;
+    this.marker.removeAttribute('data-contact');
+  }
+  trigger(p,strength,dock,reduced){
+    this.age=0;this.strength=strength;this.still=reduced;
+    this.marker.dataset.contact=dock?'dock':'impact';
+    this.flash.position.fromArray(p);
+    this.flash.material.color.setHex(dock?0x66ffec:0xff993d);
+    this.sparks.material.color.setHex(dock?0xadffff:0xffdb83);
+  }
+  update(physics,dock,tier,stars,dt,reduced){
+    const objects=physics.objects;
+    for(let i=0;i<this.shadows.length;i++){
+      const mesh=this.shadows[i];
+      mesh.visible=i<=objects.length;
+      if(!mesh.visible)continue;
+      const p=i?objects[i-1].positionData:physics.playerPositionData;
+      const lift=Math.max(0,p[1]-(i ? .55 : .74)),size=(i?2.7:2.1)+lift*.38;
+      mesh.position.set(p[0],.034,p[2]);mesh.scale.set(size,size*.88,1);
+      mesh.material.opacity=.86/(1+lift*.55);
+    }
+    this.spill.visible=!!dock&&tier.ring;
+    if(this.spill.visible){
+      this.spill.position.copy(dock.pos);this.spill.material.opacity=tier.shadows ? .22 : .11;
+    }
+    const age=this.age;
+    if(age<1){
+      this.age+=dt;
+      if(this.age>=1)this.marker.removeAttribute('data-contact');
+    }
+    if(reduced)this.still=true;
+    const active=!this.still&&age<.36;
+    this.shake=active&&age<.19 ? .068*this.strength*Math.cos(age*62)*(1-age/.19)**2:0;
+    this.flash.visible=active&&age<.15;
+    if(this.flash.visible){
+      this.flash.scale.setScalar((1.8+age*12)*this.strength);
+      this.flash.material.opacity=.88*(1-age/.15)**2;
+    }
+    const count=active?Math.ceil(tier.stars*.16*this.strength):0;
+    this.sparks.visible=count>0;
+    if(count){
+      const origin=this.flash.position;
+      for(let i=0;i<count;i++){
+        const a=i*2.39996,r=.45+this.strength*(.4+.15*(i%7))*(1-(1-age/.36)**3);
+        this.positions.setXYZ(i,origin.x+r*Math.cos(a),origin.y+r*Math.sin(i*4.1)-age*age,origin.z+r*Math.sin(a));
+      }
+      this.positions.needsUpdate=true;this.sparks.geometry.setDrawRange(0,count);
+      this.sparks.material.opacity=(1-age/.36)**2;
+    }
+    stars.setDrawRange(0,tier.stars-count);
+    return active&&age<.055;
+  }
+  beam(line,n,tier,stars){
+    this.fringe.visible=n>1&&tier.ring;
+    if(!this.fringe.visible)return;
+    const steps=tier.shadows?16:8,src=line.geometry.attributes.position.array;
+    const dst=this.fringe.geometry.attributes.position;
+    let k=0;
+    for(let j=0;j<3*(n-1);j+=3)for(let i=0;i<steps;i++){
+      const t=i/steps;
+      dst.setXYZ(k++,src[j]*(1-t)+src[j+3]*t,src[j+1]*(1-t)+src[j+4]*t,src[j+2]*(1-t)+src[j+5]*t);
+    }
+    dst.needsUpdate=true;this.fringe.geometry.setDrawRange(0,k);
+    this.fringe.material.color.copy(line.material.color);
+    this.fringe.material.opacity=tier.shadows ? .34 : .18;
+    stars.setDrawRange(0,stars.drawRange.count-k);
+  }
+}
+
 export class StationView {
   constructor(canvas,settings){
-    this.canvas=canvas;this.settings=settings;this.scene=new THREE.Scene();this.scene.background=new THREE.Color('#06131f');this.scene.fog=new THREE.FogExp2('#071421',.014);
-    this.renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});this.renderer.outputColorSpace=THREE.SRGBColorSpace;this.renderer.toneMapping=THREE.ACESFilmicToneMapping;this.renderer.toneMappingExposure=1.15;
+    this.canvas=canvas;this.settings=settings;this.scene=new THREE.Scene();this.scene.background=new THREE.Color('#06131f');this.scene.fog=new THREE.FogExp2('#091928',.011);
+    this.renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});this.renderer.outputColorSpace=THREE.SRGBColorSpace;this.renderer.toneMapping=THREE.ACESFilmicToneMapping;this.renderer.toneMappingExposure=1.09;
     const gl=this.renderer.getContext(),debug=gl.getExtension('WEBGL_debug_renderer_info');this.software=/swiftshader|llvmpipe|software/i.test(debug?gl.getParameter(debug.UNMASKED_RENDERER_WEBGL):'');
     this.quality=new AdaptiveQuality(settings.quality);this.renderer.shadowMap.type=THREE.PCFSoftShadowMap;
     this.camera=new THREE.PerspectiveCamera(44,1,.1,300);this.camera.position.set(15,17,22);this.target=new THREE.Vector3(0,2,0);this.cameraPose=new Float64Array(6).fill(NaN);this.mode='fixed';this.yaw=0;
-    this.scene.add(new THREE.HemisphereLight('#c6e9ee','#18304a',2));
-    this.key=new THREE.DirectionalLight('#d1ebff',3.1);this.key.position.set(3,15,8);this.key.castShadow=true;this.key.shadow.mapSize.set(1024,1024);Object.assign(this.key.shadow.camera,{left:-12,right:12,top:12,bottom:-12,near:1,far:45});this.key.shadow.bias=-.001;this.scene.add(this.key);
+    this.scene.add(new THREE.HemisphereLight('#c6e9ee','#334564',1.55));
+    this.key=new THREE.DirectionalLight('#fff1d9',3.45);this.key.position.set(-6,15,7);this.key.castShadow=true;this.key.shadow.mapSize.set(1024,1024);Object.assign(this.key.shadow.camera,{left:-12,right:12,top:12,bottom:-12,near:1,far:34});this.key.shadow.bias=-.00045;this.key.shadow.normalBias=.025;this.scene.add(this.key);
+    const rim=new THREE.DirectionalLight(0x78dfff,1.85);
+    rim.position.set(5,4,-9);this.scene.add(rim);
     const amber=new THREE.PointLight('#ffb86d',35,30,2);amber.position.set(-6,7,-5);this.scene.add(amber);const cyan=new THREE.PointLight('#71c4d8',32,28,2);cyan.position.set(7,4,4);this.scene.add(cyan);
     const stars=new Float32Array(900);for(let i=0;i<300;i++){const a=i*2.39996,r=65+(i%17);stars[i*3]=Math.cos(a)*r;stars[i*3+1]=10+(i%31)*2;stars[i*3+2]=Math.sin(a)*r}
     const sg=this.stars=new THREE.BufferGeometry();sg.setAttribute('position',new THREE.BufferAttribute(stars,3));this.scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:'#bfd3e7',size:.14,sizeAttenuation:true})));
@@ -219,10 +336,11 @@ export class StationView {
       if(!o.isSkinnedMesh)o.castShadow=false;
       if(o.isSkinnedMesh&&o.castShadow)o.customDepthMaterial=this.skinnedDepthMaterial;
     });
-    this.astronaut.scale.setScalar(.75);this.scene.add(this.astronaut);this.raycaster=new THREE.Raycaster();this.pointer=new THREE.Vector2();this.devices=[];this.cache=new Map();this.roomGroup=null;this.beam=null;this.resize();
+    this.astronaut.scale.setScalar(.75);this.scene.add(this.astronaut);this.raycaster=new THREE.Raycaster();this.pointer=new THREE.Vector2();this.devices=[];this.cache=new Map();this.roomGroup=null;this.beam=null;
     this.resizeObserver=new ResizeObserver(()=>this.resize());this.resizeObserver.observe(canvas);
     this.markerLayer=document.createElement('div');this.markerLayer.id='world-markers';canvas.parentElement.append(this.markerLayer);
     this.playerMarker=document.createElement('span');this.playerMarker.className='player-marker';this.playerMarker.textContent='▽ 你';this.markerLayer.append(this.playerMarker);
+    this.effects=new ContactEffects(this.scene,this.playerMarker);this.resize();
     this.altitudeLine=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]),new THREE.LineBasicMaterial({color:'#8dc5d0',transparent:true,opacity:.5,depthTest:false}));this.scene.add(this.altitudeLine);this.labels=[];this.projection=new THREE.Vector3();this.playerPosition=new THREE.Vector3();this.debrisScratch=[0,0,0];this.pressureScratch={};
   }
   resize(){
@@ -235,6 +353,12 @@ export class StationView {
     this.renderer.setSize(w,h,false);
     this.camera.aspect=w/h;this.camera.updateProjectionMatrix();
     this.key.castShadow=this.renderer.shadowMap.enabled=tier.shadows&&!this.software;
+    this.canvas.dataset.tier=tier.name;
+    this.canvas.parentElement.classList.toggle('reduce-motion',this.settings.reducedMotion);
+    if(this.settings.reducedMotion)this.effects.still=true;
+    // An automatic switch can occur between update and the GL submission.
+    this.effects.fringe.visible=this.effects.sparks.visible=false;
+    if(!tier.ring)this.effects.spill.visible=false;
     this.stars.setDrawRange(0,tier.stars);
     this.planetRing.visible=tier.ring;
     this.dirty=true;
@@ -260,6 +384,7 @@ export class StationView {
   }
 
   load(room,puzzle,run){
+    this.effects?.reset();
     const identity=`${run.campaignVersion}:v${run.variantVersion}:${run.seed}`;if(this.cacheIdentity!==identity){this.clearRoomCache();this.cacheIdentity=identity}this.dirty=true;this.opticsKey=-1;this.optics=null;
     if(this.beam){this.beam.parent?.remove(this.beam);this.beam.geometry.dispose();this.beam.material.dispose();this.beam=null}
     if(this.roomGroup)this.scene.remove(this.roomGroup);
@@ -308,7 +433,9 @@ export class StationView {
     const stamp=performance.now();
     this.needsRender=false;if(this.contextLost||(run.paused&&!this.dirty))return;this.dirty=false;this.needsRender=true;
     const p=physics.playerPositionData,v=physics.playerVelocityData;this.astronaut.position.set(p[0],p[1],p[2]);const moving=Math.hypot(v[0],v[2])>.15;if(moving)this.astronaut.rotation.y=Math.atan2(v[0],v[2]);
-    animateAstronaut(this.astronaut,run.status==='failed'?'damaged':physics.anchored?'anchored':input.brake?'brake':input.thrusting?'thrust':'idle',this.settings.reducedMotion?0:time,run.paused?0:dt);
+    const reduced=this.settings.reducedMotion,tier=this.quality.level;
+    const held=this.effects.update(physics,this.dock,tier,this.stars,run.paused?0:dt,reduced);
+    if(!held)animateAstronaut(this.astronaut,run.status==='failed'?'damaged':physics.anchored?'anchored':input.brake?'brake':input.thrusting?'thrust':'idle',reduced?0:time,run.paused||reduced?0:dt);
     for(let i=0;i<physics.objects.length;i++){const object=physics.objects[i];const d=this.objectDevices.get(object.id);if(d){const c=object.positionData;d.mesh.position.set(c[0],c[1]-.5133,c[2]);d.pos.set(c[0],c[1],c[2])}}
     for(let i=0;i<this.rails.length;i++)this.rails[i].disabled=this.rails[i].index!==puzzleState.railIndex+1;
     if(this.dock){
@@ -328,12 +455,19 @@ export class StationView {
     if(physics.tethered&&physics.crate){const c=physics.cratePositionData;beamPosition.setXYZ(0,p[0],p[1],p[2]);beamPosition.setXYZ(1,c[0],c[1],c[2]);count=2}
     else if(this.puzzle?.type==='reflection'&&optics&&(!this.puzzle.requiresIsolation||puzzleState.circuitPowered)){for(let i=0;i<optics.path.length;i++){const point=optics.path[i];beamPosition.setXYZ(i,point[0],point[1],point[2])}count=optics.path.length}
     this.beam.visible=count>0;if(count){beamPosition.needsUpdate=true;this.beam.geometry.setDrawRange(0,count);this.beam.material.color.setHex(physics.tethered?0x83d4e4:0xffc078)}
+    this.effects.beam(this.beam,count,tier,this.stars);
     const goal=this.goalScratch ||=new THREE.Vector3(),look=this.lookScratch ||=new THREE.Vector3();
     if(this.mode==='fixed'){const narrow=this.camera.aspect<.85;goal.set(narrow?22:15,narrow?25:17,narrow?32:22);look.set(0,2.5,0)}
     else {goal.set(p[0]+Math.sin(this.yaw)*7,p[1]+4,p[2]+Math.cos(this.yaw)*7);goal.x=THREE.MathUtils.clamp(goal.x,-8,8);goal.y=Math.min(goal.y,7.7);goal.z=THREE.MathUtils.clamp(goal.z,-7.7,12);look.set(p[0],p[1],p[2])}
     const blend=this.settings.reducedMotion?1:1-Math.exp(-dt*6);this.camera.position.lerp(goal,blend);this.target.lerp(look,blend);
     const pose=this.cameraPose,cp=this.camera.position,ct=this.target;
     if(pose[0]!==cp.x||pose[1]!==cp.y||pose[2]!==cp.z||pose[3]!==ct.x||pose[4]!==ct.y||pose[5]!==ct.z){this.camera.lookAt(ct);pose[0]=cp.x;pose[1]=cp.y;pose[2]=cp.z;pose[3]=ct.x;pose[4]=ct.y;pose[5]=ct.z}
+    // Apply recoil after tracking. Never integrate it into the next camera goal.
+    if(this.effects.shake){
+      this.camera.rotateZ(this.effects.shake*.085);
+      this.camera.rotateX(this.effects.shake*.04);
+      pose[0]=NaN;
+    }
     this.camera.updateMatrixWorld();this.updateMarkers(p,puzzleState);
     const altitude=this.altitudeLine.geometry.attributes.position;altitude.setXYZ(0,p[0],.05,p[2]);altitude.setXYZ(1,p[0],p[1],p[2]);altitude.needsUpdate=true;this.altitudeLine.frustumCulled=false;
     this.updateMs=performance.now()-stamp;
@@ -364,5 +498,5 @@ export class StationView {
   telemetry(){if(!this.gpu){const gl=this.renderer.getContext(),ext=gl.getExtension('WEBGL_debug_renderer_info');this.gpu={vendor:ext?gl.getParameter(ext.UNMASKED_VENDOR_WEBGL):gl.getParameter(gl.VENDOR),renderer:ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)}}return {updateMs:this.updateMs,renderCount:this.renderCount,roomCache:this.cache.size,gpu:this.gpu,drawCalls:this.renderer.info.render.calls,triangles:this.renderer.info.render.triangles,geometries:this.renderer.info.memory.geometries,textures:this.renderer.info.memory.textures,quality:this.quality.level.name,qualityMode:this.quality.mode,
     emaMs:this.quality.emaMs,workMs:this.quality.workMs,reason:this.quality.reason,
     effects:this.planetRing.visible?'planet-ring':'minimal',shadows:this.renderer.shadowMap.enabled,
-    particleCap:this.stars.drawRange.count,software:this.software,drawingBuffer:[this.canvas.width,this.canvas.height],dpr:this.renderer.getPixelRatio(),camera:this.mode}}
+    particleCap:this.quality.level.stars,software:this.software,drawingBuffer:[this.canvas.width,this.canvas.height],dpr:this.renderer.getPixelRatio(),camera:this.mode}}
 }
