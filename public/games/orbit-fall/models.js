@@ -131,9 +131,39 @@ function fork(name,builder) { const template=templates.get(name); if (!template)
  * available from identical retained procedural recipes when an asset cannot load. */
 export async function loadAssetLibrary() {
   const names=['astronaut','room-airlock','room-maintenance','room-habitat','room-core',...DEVICE_KINDS.map(k=>`device-${k}`)];
-  const loader=new GLTFLoader();const failures=[];
-  await Promise.all(names.map(async name=>{try {const gltf=await loader.loadAsync(new URL(`./assets/models/${name}.glb`,import.meta.url).href);const scene=gltf.scene.children.length===1?gltf.scene.children[0]:gltf.scene;scene.animations=gltf.animations;scene.userData.assetId=`orbit-fall.${name}`;scene.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;if(o.isSkinnedMesh)o.material=Array.isArray(o.material)?o.material.map(skinnedMaterial):skinnedMaterial(o.material);}});templates.set(name,scene);} catch(error){failures.push({name,message:error.message});}}));
-  return {loaded:names.length-failures.length,failed:failures};
+  // Bound simultaneous requests on cold loads and reloads. Retry transient
+  // transport failures once, retaining both attempts in boot diagnostics.
+  const loader=new GLTFLoader(),failures=[],retried=[];
+  async function load(name){
+    const url=new URL(`./assets/models/${name}.glb`,import.meta.url).href;
+    let gltf;
+    try{
+      gltf=await loader.loadAsync(url);
+    }catch(error){
+      if(!(error instanceof TypeError))throw error;
+      retried.push({name,message:error.message});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      gltf=await loader.loadAsync(url);
+    }
+    const scene=gltf.scene.children.length===1?gltf.scene.children[0]:gltf.scene;
+    scene.animations=gltf.animations;scene.userData.assetId=`orbit-fall.${name}`;
+    scene.traverse(o=>{
+      if(!o.isMesh)return;
+      o.castShadow=o.receiveShadow=true;
+      if(o.isSkinnedMesh)o.material=Array.isArray(o.material)?o.material.map(skinnedMaterial):skinnedMaterial(o.material);
+    });
+    templates.set(name,scene);
+  }
+  let next=0;
+  async function worker(){
+    while(next<names.length){
+      const name=names[next++];
+      try{await load(name)}
+      catch(error){failures.push({name,message:error.message})}
+    }
+  }
+  await Promise.all([worker(),worker(),worker()]);
+  return {loaded:names.length-failures.length,failed:failures,retried};
 }
 export function createRoomKit(theme='maintenance') { return fork(`room-${theme}`,()=>buildRoom(theme)); }
 function buildRoom(theme) {

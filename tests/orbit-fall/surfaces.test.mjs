@@ -62,3 +62,33 @@ for(const software of [false,true]){
   view.clearRoomCache();
  });
 }
+
+test('cold boot bounds fetches and reports recovered and persistent model failures',async()=>{
+ const {loadAssetLibrary,disposeAssetLibrary,createDevice}=await import('../../public/games/orbit-fall/models.js');
+ const {readFile}=await import('node:fs/promises');
+ const fetch=globalThis.fetch,progress=globalThis.ProgressEvent;
+ let peak=0,active=0,transient=0;
+ globalThis.ProgressEvent=class {constructor(type,values){Object.assign(this,values)}};
+ globalThis.fetch=async request=>{
+  peak=Math.max(++active,peak);
+  try{
+   const url=new URL(typeof request==='string'?request:request.url);
+   if(url.pathname.endsWith('/device-magnetic.glb')&&!transient++)throw new TypeError('network');
+   if(url.pathname.endsWith('/device-arc.glb'))return new Response(null,{status:404});
+   return new Response(await readFile(url));
+  }finally{active--}
+ };
+ try{
+  const report=await loadAssetLibrary();
+  assert.equal(peak,3);
+  assert.equal(report.loaded,17);
+  assert.deepEqual(report.retried.map(x=>x.name),['device-magnetic']);
+  assert.deepEqual(report.failed.map(x=>x.name),['device-arc']);
+  assert.equal(createDevice('arc').userData.proceduralFallback,true);
+  assert.equal(createDevice('magnetic').userData.proceduralFallback,false);
+ }finally{
+  globalThis.fetch=fetch;
+  if(progress===undefined)delete globalThis.ProgressEvent;else globalThis.ProgressEvent=progress;
+  disposeAssetLibrary();
+ }
+});
