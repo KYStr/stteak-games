@@ -13,11 +13,11 @@ function applySynthesisTargets(){
   if(v[1]!==last[1]){audio.filter.frequency.setTargetAtTime(v[1]|0,t,.08);last[1]=v[1];audio.automationCalls++;}
   if(v[2]!==last[2]){audio.motorGain.gain.setTargetAtTime(v[2]*.002,t,.03);last[2]=v[2];audio.automationCalls++;}
   if(v[3]!==last[3]){audio.tireGain.gain.setTargetAtTime(v[3]*.005,t,.04);last[3]=v[3];audio.automationCalls++;}
-  if(v[4]!==last[4]){audio.musicGain.gain.setTargetAtTime(v[4],t,.06);last[4]=v[4];audio.automationCalls++;}
+  const music=v[4];if(music!==last[4]){audio.musicGain.gain.setTargetAtTime(music,t,.06);last[4]=music;audio.automationCalls++;}
 }
 // Original procedural audio score. No remote media; all voices start after a user gesture.
 export class DriveAudio {
-  constructor(){this.events=new EventTarget();audioOwners.set(this.events,this);this.cueEvent=new Event('pedal');this.synthesisEvent=new Event('synthesis');this.events.addEventListener('pedal',controlCueEvent);this.events.addEventListener('synthesis',applySynthesisTargets);this.immediateCue=0;this.contextRunning=false;this.observedContext=null;this.automationBatches=0;this.automationCalls=0;this.controlFallback=new Float64Array(3);this.levels=Float64Array.of(.6,.32);this.targets=new Float64Array(5);this.scheduled=Float64Array.of(-1,-1,-1,-1,-1);this.fallbackNumbers=new Float64Array(Object.keys(N).length);this.controlCueCount=0;this.toneCount=0;this.ctx=null;this.wantsContext=false;this.feedbackEnabled=false;this.throttleHeld=false;this.brakeHeld=false;this.handbrakeHeld=false;this.pendingCue=0;this.settings={music:.32,sfx:.6};this.active=false;this.lastBeat=-1;this.lastHit=-1;this.buffers={};this.voices=new Set();this.successGeneration=0;this.successTimers=new Set();} // 初始化成功音世代與待執行計時器集合，供新局與釋放時取消。
+  constructor(){this.events=new EventTarget();audioOwners.set(this.events,this);this.cueEvent=new Event('pedal');this.synthesisEvent=new Event('synthesis');this.events.addEventListener('pedal',controlCueEvent);this.events.addEventListener('synthesis',applySynthesisTargets);this.steering=false;this.immediateCue=0;this.contextRunning=false;this.observedContext=null;this.automationBatches=0;this.automationCalls=0;this.controlFallback=new Float64Array(3);this.levels=Float64Array.of(.6,.32);this.targets=new Float64Array(5);this.lastSpeed=Float64Array.of(NaN);this.scheduled=Float64Array.of(-1,-1,-1,-1,-1);this.fallbackNumbers=new Float64Array(Object.keys(N).length);this.controlCueCount=0;this.toneCount=0;this.ctx=null;this.wantsContext=false;this.feedbackEnabled=false;this.throttleHeld=false;this.brakeHeld=false;this.handbrakeHeld=false;this.pendingCue=0;this.settings={music:.32,sfx:.6};this.active=false;this.lastBeat=-1;this.lastHit=-1;this.buffers={};this.voices=new Set();this.successGeneration=0;this.successTimers=new Set();} // 初始化成功音世代與待執行計時器集合，供新局與釋放時取消。
   async unlock(){
     this.wantsContext=true;
     if(!this.ctx){
@@ -70,8 +70,8 @@ export class DriveAudio {
     const ctx=this.ctx;if(!ctx)return;if(ctx!==this.observedContext){this.observedContext=ctx;this.contextRunning=ctx.state==='running';}if(!this.contextRunning)return;this.active=running;
     if(!numbers){numbers=this.fallbackNumbers;numbers[N.speed]=state?.speed||0;numbers[N.driftAngle]=state?.driftAngle||0;}
     const v=this.targets,last=this.scheduled,speed=Math.abs(numbers[N.speed]),sfx=this.levels[0];
-    v[0]=Math.round(38+speed*3.1);v[1]=Math.round((250+speed*15)/5)*5;v[2]=v[3]=v[4]=0;
-    if(running){v[2]=Math.round((0.04+speed*.001)*sfx/.002);if(state?.drifting)v[3]=Math.round((0.09+Math.min(.18,Math.abs(numbers[N.driftAngle])*.18))*sfx/.005);v[4]=this.levels[1];}
+    if(speed!==this.lastSpeed[0]){this.lastSpeed[0]=speed;v[0]=Math.round(38+speed*3.1);v[1]=Math.round((250+speed*15)/5)*5;}v[2]=v[3]=v[4]=0;
+    if(running){v[2]=Math.round((0.04+speed*.001)*sfx/.002);if(state?.drifting)v[3]=Math.round((0.09+Math.min(.18,Math.abs(numbers[N.driftAngle])*.18))*sfx/.005);else if(this.steering)v[3]=Math.round(.034*sfx/.005);v[4]=this.levels[1];}
     if(v[0]!==last[0]||v[1]!==last[1]||v[2]!==last[2]||v[3]!==last[3]||v[4]!==last[4]){
       this.events.dispatchEvent(this.synthesisEvent);
     }

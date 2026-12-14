@@ -24,7 +24,16 @@ export function writeGhostMatrices(anchor,model,n,spin,spinIndex,angles){
   angles[3]=-n[G.pitch];angles[4]=angles[5]=0;writeEulerRotation(model.matrix.elements,angles,3);
   anchor.matrixWorldNeedsUpdate=model.matrixWorldNeedsUpdate=true;
   angles[6]=spin[spinIndex];angles[7]=angles[8]=0;
-  for(let i=0;i<model.userData.wheels.length;i++){
-    const wheel=model.userData.wheels[i];wheel.matrixAutoUpdate=false;writeEulerRotation(wheel.matrix.elements,angles,6);wheel.matrixWorldNeedsUpdate=true;
+  // Ghost wheels share spin and have no steering. Copy only the rotation.
+  const wheels=model.userData.wheels;
+  for(let i=0;i<wheels.length;i++){
+    const wheel=wheels[i],matrix=wheel.matrix.elements;
+    wheel.matrixAutoUpdate=false;
+    if(i===0)writeEulerRotation(matrix,angles,6);
+    else{
+      const first=wheels[0].matrix.elements;
+      for(let j=0;j<11;j++)if(j!==3&&j!==7)matrix[j]=first[j];
+    }
+    wheel.matrixWorldNeedsUpdate=true;
   }
 }

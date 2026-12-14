@@ -30,3 +30,14 @@ export function driveRace(options={},maxSeconds=305) {
   }
   return {state,tape};
 }
+
+/** Aim at the next pulse stripe, then coast instead of braking away its impulse. */
+export function pulseInput(state,targetSpeed=23) {
+  const gate=state.nextCheckpoint,track=state.track;
+  const distance=(track.checkpoints[gate]-state.s%track.length+track.length)%track.length;
+  const aim=track.pads[gate]*clamp((100-distance)/40,0,1);
+  const controls=driveInput({track,s:state.s,speed:state.speed,car:state.car,
+    velocityYaw:state.velocityYaw,yaw:state.yaw,lateral:state.lateral-aim},targetSpeed);
+  if(state.lastEvent?.type==='boost'&&state.elapsed-state.lastEvent.time<1.3)controls.brake=0;
+  return controls;
+}

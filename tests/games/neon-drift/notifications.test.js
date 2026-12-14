@@ -33,7 +33,11 @@ test('actual settings/modal wiring clears recovered failures without notice focu
   const nodes={'#modal':f.dialog,'#modal-title':{},'#modal-content':{},'#close-modal':{}};
   f.dialog.contains=()=>true;f.dialog.showModal=()=>{f.dialog.open=true;focused=control;};f.dialog.close=()=>{f.dialog.open=false;};
   const context=vm.createContext({notifications:f.notifications,$:s=>nodes[s],document:{get activeElement(){return focused;}},save:{settings:{}},settings:{},modalKind:'',previousFocus:null,saveSettings:(save,patch)=>({ok,save:{settings:{...save.settings,...patch}},notice:'寫入失敗'}),applySettings:()=>applyCount++});
-  for(const name of ['toast','commitSettings','openModal','closeModal'])vm.runInContext(main.split('\n').find(line=>line.startsWith(`function ${name}(`)),context);
+  for(const name of ['toast','commitSettings','openModal','closeModal']){
+    const start=main.indexOf(`function ${name}(`);
+    assert.ok(start>=0);
+    vm.runInContext(main.slice(start,main.indexOf('\nfunction ',start)),context);
+  }
   vm.runInContext("openModal('設定','controls','settings');commitSettings({volume:.2});",context);
   assert.equal(f.modalNotice.textContent,'寫入失敗');assert.equal(focused,control);assert.equal(applyCount,1);
   ok=true;vm.runInContext('commitSettings({volume:.3});',context);assert.equal(f.modalNotice.hidden,true);assert.equal(context.settings.volume,.3);
@@ -58,12 +62,14 @@ test('actual customization click handler retains failed writes across redraw and
     const f=fixture();f.notifications.open('customize');f.dialog.open=true;f.notifications.show('previous failure');
     let click,redraws=0,previewCount=0,patch;
     const context=vm.createContext({
-      contextLost:false,CSS:{escape:s=>s},
+      contextLost:false,resultTimer:null,CSS:{escape:s=>s},
       $:selector=>selector==='#modal-content'?{addEventListener:(event,callback)=>{click=callback;}}:null,
       audio:{unlock(){},click(){}},commitSettings:value=>{patch=value;if(ok)f.notifications.clearModal();else f.notifications.show('write failure');},
       showPreview:()=>previewCount++,customize:()=>{redraws++;f.notifications.open('customize');},
     });
     // The callback is production code; no rendering or WebGL is needed here.
+    const flush=main.indexOf("function flushResult(");
+    vm.runInContext(main.slice(flush,main.indexOf("\n}",flush)+2),context);
     vm.runInContext(handler,context);click({target:{closest:()=>({dataset:{[kind]:'mint'}})}});
     assert.equal(patch[kind==='color'?'colorId':'decalId'],'mint');assert.equal(previewCount,1);assert.equal(redraws,1);
     assert.equal(f.modalNotice.hidden,ok);assert.equal(f.modalNotice.textContent,ok?'':'write failure');

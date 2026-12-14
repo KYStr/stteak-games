@@ -9,7 +9,7 @@ import {driveInput,driftInput} from './driver.js';
 const store=()=>{const map=new Map();return {setItem:(k,v)=>map.set(k,v),getItem:k=>map.get(k)||null,removeItem:k=>map.delete(k)};};
 for(const patch of [{mode:'tutorial'},{trackId:'skyway'},{layoutId:'harbor:original:v1'},{seed:2},{carId:'phantom'}])test(`Tour rejects mismatched result without mutation: ${JSON.stringify(patch)}`,()=>{
  const tour=createTour(1);tour.status='running';const before=structuredClone(tour);
- for(const success of [true,false]){assert.equal(recordStageResult(tour,{...TOUR_STAGES[0],carId:'comet',seed:1,layoutId:'harbor:mirrored:v1',success,...patch}),false);assert.deepEqual(tour,before);}
+ for(const success of [true,false]){assert.equal(recordStageResult(tour,{...TOUR_STAGES[0],carId:'comet',seed:1,layoutId:resolveTourTrack('harbor',1).layoutId,success,...patch}),false);assert.deepEqual(tour,before);}
 });
 const finish=(track,mode,seed)=>{const r=createRace({trackId:track.id,track:resolveTourTrack(track.id,seed),mode,seed});for(let i=0;i<305*30&&!r.finished;i++)stepRace(r,mode==='time'?driveInput(r,23):driftInput(r,28),1/30);assert.equal(r.result.success,true);return r;};
 test('legal Tour medals unlock six canonical cards, survive reload/migration, and cannot be farmed across variants or Free Drive',()=>{

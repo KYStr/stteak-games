@@ -1,5 +1,6 @@
+import {VEHICLE_SPECS} from '../../../assets/games/neon-drift/sources/models.js';
 import {getControlsNumericView,CONTROL_VALUE as C} from './input.js';
-import { TRACKS,CARS,PRACTICE_TRACK,FIXED_DT,PHYSICS_VERSION,TRACK_VERSION,sampleTrackInto,ROAD_SAMPLE,TRACK_SAMPLE,sampleTrackBufferAt,roadStatusBufferAt,resolveTourTrack } from './content.js';
+import { TRACKS,CARS,PRACTICE_TRACK,FIXED_DT,PHYSICS_VERSION,TRACK_VERSION,sampleTrackInto,ROAD_SAMPLE,TRACK_SAMPLE,sampleTrackBufferAt,roadStatusBufferAt,recordedTourTrack } from './content.js';
 
 const clamp=(v,min,max)=>Math.min(max,Math.max(min,v));
 const angle=v=>Math.atan2(Math.sin(v),Math.cos(v));
@@ -48,8 +49,8 @@ function event(state,type,text) {
 function updatePose(state) {
   const n=numeric.get(state);
   const p=sampleTrackBufferAt(state.track,n,N.s,scratch.get(state).pose);
-  n[N.x]=p[TRACK_SAMPLE.x]+Math.cos(p[TRACK_SAMPLE.heading])*n[N.lateral];n[N.y]=p[TRACK_SAMPLE.y];n[N.z]=p[TRACK_SAMPLE.z]-Math.sin(p[TRACK_SAMPLE.heading])*n[N.lateral];
-  n[N.heading]=p[TRACK_SAMPLE.heading]+n[N.yaw];n[N.pitch]=Math.atan(p[TRACK_SAMPLE.slope]);return p;
+  const heading=p[TRACK_SAMPLE.heading],lateral=n[N.lateral];n[N.x]=p[TRACK_SAMPLE.x]+Math.cos(heading)*lateral;n[N.y]=p[TRACK_SAMPLE.y];n[N.z]=p[TRACK_SAMPLE.z]-Math.sin(heading)*lateral;
+  n[N.heading]=heading+n[N.yaw];n[N.pitch]=Math.atan(p[TRACK_SAMPLE.slope]);return p;
 }
 function bankDrift(state,hit=false) {
   const n=numeric.get(state);
@@ -69,7 +70,7 @@ function finish(state,success=true) {
   const n=numeric.get(state);
   bankDrift(state);state.finished=true;n[N.speed]=0;state.drifting=false;
   const tutorialDone=Object.values(state.tutorial).every(Boolean);
-  const completed=success&&(state.mode==='tutorial'?tutorialDone:state.mode==='drift'?Math.floor(n[N.score])>=state.track.medals.drift[2]:true);
+  const completed=success&&(state.mode==='tutorial'?tutorialDone:state.mode==='drift'?Math.floor(n[N.score])>=state.track.medals.drift[2]:n[N.elapsed]<=(state.track.timeLimit??300)+1e-8);
   state.result={mode:state.mode,trackId:state.trackId,carId:state.carId,time:(Math.round((n[N.elapsed])*10000)/10000),score:Math.floor(n[N.score]),
     medal:state.mode==='tutorial'?(tutorialDone?'bronze':'none'):medalFor(state,state.mode==='time'?n[N.elapsed]:n[N.score]),
     success:completed,lapTimes:[...state.lapTimes],bestLap:Number.isFinite(n[N.bestLap])?n[N.bestLap]:null,
@@ -88,13 +89,14 @@ function recordLap(state) {
   const time=(Math.round((n[N.elapsed]-n[N.lapStart])*10000)/10000);
   if(state.lapInvalid){state.reason='漏過檢查點，本圈無效';return;}
   const end=[time,(Math.round((((n[N.s]%state.track.length)+state.track.length)%state.track.length)*10000)/10000),(Math.round((n[N.lateral])*10000)/10000),(Math.round((n[N.yaw])*10000)/10000),(Math.round((n[N.speed])*10000)/10000)];
-  if(state.ghostSamples.at(-1)?.[0]!==time)histories.get(state).samples.append(...end);
+  const samples=histories.get(state).samples;
+  if(!samples.count||samples.data[(samples.count-1)*5]/10000!==time)samples.append(...end);
   state.lapTimes.push(time);state.sectors.push(...state.lapSectors.map((duration,index)=>({lap:n[N.lap],sector:index+1,time:(Math.round((duration)*10000)/10000)})));
   if(time<n[N.bestLap]) {
     n[N.bestLap]=time;
     state.completedGhost={schemaVersion:1,physicsVersion:PHYSICS_VERSION,trackVersion:TRACK_VERSION,trackId:state.trackId,
-      carId:state.carId,seed:n[N.seed],layoutId:state.layoutId,fixedDt:FIXED_DT,time,samples:state.ghostSamples.map(p=>[...p]),
-      inputs:state.ghostInputs.map(p=>[...p]),checkpoints:state.checkpointTimes.map(p=>[...p])};
+      carId:state.carId,seed:n[N.seed],layoutId:state.layoutId,fixedDt:FIXED_DT,time,samples:state.ghostSamples,
+      inputs:state.ghostInputs,checkpoints:state.checkpointTimes.map(p=>[...p])};
   }
   event(state,'lap',`第 ${n[N.lap]} 圈 ${time.toFixed(2)} 秒`);
   if(state.mode==='time'&&n[N.lap]>=2){finish(state);return;}
@@ -107,17 +109,11 @@ function advanceCheckpoints(state,work) {
   const n=numeric.get(state),before=work.step[0],after=n[N.s],legal=work.road[ROAD_SAMPLE.legal]!==0;
   if(!legal||after<=before||after-before>3)return;
   const length=work.course[0];
-  const ordinal=n[N.checkpointCount]+1;
-  const lapIndex=Math.floor(ordinal/8),index=(ordinal%8)|0;
-  const expected=lapIndex*length+work.checkpoints[index];
+  const ordinal=n[N.checkpointCount]+1,checkpoints=work.checkpoints;
+  const lapIndex=ordinal>>>3,index=ordinal&7;
+  const expected=lapIndex*length+checkpoints[index];
   if(before<=expected&&after>=expected) {
-    n[N.checkpointCount]++;n[N.lastLegalS]=expected;n[N.lastLegalCheckpoint]=index;
-    const lapElapsed=n[N.elapsed]-n[N.lapStart];
-    const previous=state.checkpointTimes.at(-1)?.[1]||0;
-    state.lapSectors.push(lapElapsed-previous);state.checkpointTimes.push([index,(Math.round((lapElapsed)*10000)/10000)]);
-    n[N.nextCheckpoint]=(index+1)%8;
-    if(index===0)recordLap(state);
-    else event(state,'checkpoint',`檢查點 ${index}/7`);
+    crossCheckpoint(state,n,index,expected);
   }
   // A missed physical crossing does not become eligible later in the same lap.
   if(after>expected+3&&n[N.checkpointCount]<ordinal) {
@@ -126,19 +122,38 @@ function advanceCheckpoints(state,work) {
   }
 }
 
+// Only a legal crossing expands sector history or formats an event.
+function crossCheckpoint(state,n,index,expected) {
+    n[N.checkpointCount]++;n[N.lastLegalS]=expected;n[N.lastLegalCheckpoint]=index;
+    const lapElapsed=n[N.elapsed]-n[N.lapStart];
+    const previous=state.checkpointTimes.at(-1)?.[1]||0;
+    state.lapSectors.push(lapElapsed-previous);state.checkpointTimes.push([index,(Math.round((lapElapsed)*10000)/10000)]);
+    n[N.nextCheckpoint]=(index+1)%8;
+    if(index===0)recordLap(state);
+    else if(state.track.pads&&n[N.wallCooldown]===0&&n[N.speed]>11&&
+      Math.abs(n[N.lateral]-state.track.pads[index])<=state.track.padWidth/2&&
+      (state.mode==='time'||state.drifting)){
+      // Only ordered, forward crossings pay out. Resetting cannot re-arm a gate.
+      if(state.mode==='time')n[N.speed]=Math.min(state.car.topSpeed,n[N.speed]+9);
+      else n[N.pendingScore]+=60;
+      event(state,'boost',state.mode==='time'?'脈衝門 · 加速！':'脈衝漂移 +60 · 回穩入袋');
+    }
+    else event(state,'checkpoint',`檢查點 ${index}/7`);
+}
+
 function tick(state,input) {
   const n=numeric.get(state);
   const dt=FIXED_DT;
   n[N.ticks]++;
   if(n[N.countdown]>0){n[N.countdown]=Math.max(0,n[N.countdown]-dt);if(n[N.countdown]<1e-8)n[N.countdown]=0;return;}
-  n[N.elapsed]+=dt;n[N.lapTime]=n[N.elapsed]-n[N.lapStart];n[N.ghostTime]=n[N.lapTime];n[N.lapTicks]++;
-  n[N.timeRemaining]=Math.max(0,(state.mode==='tutorial'?90:120)-n[N.elapsed]);
+  const elapsed=n[N.elapsed]+dt;n[N.elapsed]=elapsed;n[N.ghostTime]=n[N.lapTime]=elapsed-n[N.lapStart];n[N.lapTicks]++;
+  n[N.timeRemaining]=Math.max(0,(state.mode==='tutorial'?90:120)-elapsed);
   n[N.wallCooldown]=Math.max(0,n[N.wallCooldown]-dt);
   const work=scratch.get(state);
   integrateTick(state,work,input);resolveWallTick(state,work);scoreTick(state,work);recordHistoryTick(state,work);
   advanceCheckpoints(state,work);updatePose(state);
   if(!state.finished&&state.mode!=='time'&&n[N.timeRemaining]<=1e-8)finish(state);
-  if(!state.finished&&state.mode==='time'&&n[N.elapsed]>=300)finish(state,false);
+  if(!state.finished&&state.mode==='time'&&n[N.elapsed]>=(state.track.timeLimit??300))finish(state,false);
 }
 
 function integrateTick(state,work,input){
@@ -151,18 +166,18 @@ function integrateTick(state,work,input){
   if(controls[C.brake]===controls[C.brake]&&controls[C.brake]!==Infinity&&controls[C.brake]!==-Infinity)work.step[4]=Math.min(1,Math.max(0,controls[C.brake]));
   if(controls[C.steer]===controls[C.steer]&&controls[C.steer]!==Infinity&&controls[C.steer]!==-Infinity)work.step[5]=Math.min(1,Math.max(-1,controls[C.steer]));
   const throttle=work.step[3],brake=work.step[4],steer=work.step[5],handbrake=Boolean(input.handbrake);
-  n[N.steer]+=(steer-n[N.steer])*(1-Math.exp(-11*dt));
+  const previousSteer=n[N.steer],initialSpeed=n[N.speed];n[N.steer]=previousSteer+(steer-previousSteer)*(1-Math.exp(-11*dt));
   const absSpeed=Math.abs(n[N.speed]),sensitivity=n[N.sensitivity]===0?.78:n[N.sensitivity]===2?1.22:1;
   const activeHandbrake=handbrake&&n[N.speed]>7;
   // Longitudinal velocity, rolling resistance, drag and road grade are separated.
   let acceleration=throttle*car[VEHICLE.acceleration];
   if(brake>0)acceleration-=n[N.speed]>1?car[VEHICLE.brake]*brake:car[VEHICLE.acceleration]*.48*brake;
   if(n[N.speed]<0&&throttle>0)acceleration+=car[VEHICLE.brake]*.6*throttle;
-  acceleration-=Math.sign(n[N.speed])*(1.05+car[VEHICLE.drag]*n[N.speed]*n[N.speed]);
+  acceleration-=Math.sign(initialSpeed)*(1.05+car[VEHICLE.drag]*initialSpeed*initialSpeed);
   acceleration-=p[TRACK_SAMPLE.slope]*6;
   if(activeHandbrake)acceleration-=3.6;
   if(throttle===0&&brake===0&&absSpeed<.035)n[N.speed]=0;
-  else n[N.speed]=Math.min(state.mode==='tutorial'?22:car[VEHICLE.topSpeed],Math.max(-7.5,n[N.speed]+acceleration*dt));
+  else n[N.speed]=Math.min(state.mode==='tutorial'?22:car[VEHICLE.topSpeed],Math.max(-7.5,initialSpeed+acceleration*dt));
   const road=roadStatusBufferAt(state.track,n,N.s,N.lateral,work.road);
   const speedFactor=Math.min(1,Math.max(0,absSpeed/10))/(1+Math.max(0,absSpeed-18)*.027);
   // Camera follows +Z with +Y up, so screen-right is -X and D means negative world yaw.
@@ -209,30 +224,32 @@ function resolveWallTick(state,work){
 
 function scoreTick(state,work){
   const n=numeric.get(state),dt=FIXED_DT;
+  const speed=n[N.speed],position=n[N.s],cooldown=n[N.wallCooldown];
   const before=work.step[0],forward=work.step[1],activeHandbrake=work.step[2]!==0,status=work.road;
-  n[N.forwardProgress]+=Math.max(0,n[N.s]-before);
+  n[N.forwardProgress]+=Math.max(0,position-before);
   n[N.wrongWayTime]=forward<-.5?n[N.wrongWayTime]+dt:0;
-  n[N.driftAngle]=Math.abs(Math.atan2(Math.sin(n[N.yaw]-n[N.velocityYaw]),Math.cos(n[N.yaw]-n[N.velocityYaw])));
-  const validDrift=n[N.speed]>11&&n[N.driftAngle]>.12&&n[N.driftAngle]<1.15&&forward>5&&n[N.wallCooldown]===0&&status[ROAD_SAMPLE.legal]!==0&&n[N.s]>n[N.scoredProgress];
+  const slip=n[N.yaw]-n[N.velocityYaw],driftAngle=Math.abs(Math.atan2(Math.sin(slip),Math.cos(slip)));
+  n[N.driftAngle]=driftAngle;
+  const validDrift=speed>11&&driftAngle>.12&&driftAngle<1.15&&forward>5&&cooldown===0&&status[ROAD_SAMPLE.legal]!==0&&position>n[N.scoredProgress];
   state.drifting=!!validDrift;
   if(validDrift) {
     n[N.cleanDriftTime]+=dt;n[N.driftTime]+=dt;n[N.combo]=Math.min(4,1+Math.floor(n[N.cleanDriftTime]/1.8));
     // Reject momentary slip spikes from steering into a barrier. A sustained 0.4 s clean slide qualifies.
-    if(n[N.cleanDriftTime]>=.4)n[N.pendingScore]+=n[N.speed]*n[N.driftAngle]*8*n[N.combo]*dt;
-    n[N.scoredProgress]=n[N.s];n[N.driftRelease]=0;
+    if(n[N.cleanDriftTime]>=.4)n[N.pendingScore]+=speed*driftAngle*8*n[N.combo]*dt;
+    n[N.scoredProgress]=position;n[N.driftRelease]=0;
     state.reason=driftReasons[n[N.combo]|0];
     state.tutorial.entry=true;if(n[N.cleanDriftTime]>=2)state.tutorial.control=true;
   }else {
     n[N.driftRelease]+=dt;
     if(n[N.pendingScore]>0&&n[N.driftRelease]>.75) {bankDrift(state);if(state.tutorial.entry)state.tutorial.exit=true;}
-    if(n[N.wallCooldown]===0)state.reason=n[N.wrongWayTime]>.5?'逆行 · 煞停後回正':n[N.speed]<11?'加速至 40 km/h 以上才能漂移計分':activeHandbrake?'轉向入彎 · 維持側滑角度':status[ROAD_SAMPLE.shortcut]!==0?'風險捷徑 · 路窄抓地較低':'循線加速 · 彎前煞車';
+    if(cooldown===0)state.reason=n[N.wrongWayTime]>.5?'逆行 · 煞停後回正':speed<11?'加速至 40 km/h 以上才能漂移計分':activeHandbrake?'轉向入彎 · 維持側滑角度':status[ROAD_SAMPLE.shortcut]!==0?'風險捷徑 · 路窄抓地較低':'循線加速 · 彎前煞車';
   }
-  if(n[N.speed]>11)state.tutorial.accelerate=true;
+  if(speed>11)state.tutorial.accelerate=true;
 }
 
 function recordHistoryTick(state,work){
   const n=numeric.get(state),dt=FIXED_DT;
-  const throttle=work.step[3],brake=work.step[4],steer=work.step[5],handbrake=work.step[6]!==0;
+  const step=work.step,throttle=step[3],brake=step[4],steer=step[5],handbrake=step[6]!==0;
   // 20 Hz pose samples are tied to fixed ticks; compressed input changes retain exact tick timing.
   const history=histories.get(state);
   const row=work.historyRow;
@@ -255,8 +272,8 @@ export function stepRace(state,input=neutral,frameDt=FIXED_DT) {
 // this deliberately separate fixed-step boundary. Public/session semantics match.
 export function stepRaceFrom(state,input,buffer,index){
   const n=numeric.get(state);if(state.finished||state.paused)return state;
-  const dt=buffer[index];n[N.accumulator]+=Math.min(.25,Math.max(0,typeof dt==='number'&&dt===dt&&dt!==Infinity&&dt!==-Infinity?dt:0));
-  while(n[N.accumulator]+1e-10>=FIXED_DT&&!state.finished){n[N.accumulator]-=FIXED_DT;tick(state,input);}
+  const dt=buffer[index];let debt=n[N.accumulator]+Math.min(.25,Math.max(0,typeof dt==='number'&&dt===dt&&dt!==Infinity&&dt!==-Infinity?dt:0));
+  while(debt+1e-10>=FIXED_DT&&!state.finished){debt-=FIXED_DT;tick(state,input);}n[N.accumulator]=debt;
   return state;
 }
 
@@ -282,27 +299,38 @@ export function validGhost(ghost,trackId,layoutId=`${trackId}:original:v1`) {
     ghost.samples.every(p=>Array.isArray(p)&&p.length===5&&p.every(Number.isFinite)));
 }
 export const GHOST_VALUE=Object.freeze({x:0,y:1,z:2,heading:3,pitch:4,s:5,lateral:6,yaw:7,speed:8});
-const ghostNumeric=new WeakMap(),ghostTime=new Float64Array(1);
+const ghostNumeric=new WeakMap(),ghostRecords=new WeakMap(),ghostTime=new Float64Array(1);
 const ghostDescriptors=Object.fromEntries(Object.entries(GHOST_VALUE).map(([key,index])=>[key,{enumerable:true,get(){return ghostNumeric.get(this)[index];}}]));
 export function getGhostNumericView(pose){return ghostNumeric.get(pose);}
+// Validated recordings are immutable; retain their resolved presentation identity.
+export function getGhostVehicleId(pose){const record=ghostRecords.get(pose);return record?record.vehicleId:pose&&Object.hasOwn(VEHICLE_SPECS,pose.carId)?pose.carId:null;}
 export function getGhostPose(ghost,time){ghostTime[0]=typeof time==='number'?time:NaN;return getGhostPoseFrom(ghost,ghostTime,0);}
 export function getGhostPoseFrom(ghost,timeBuffer,timeIndex){
   if(!ghost||!Number.isFinite(timeBuffer[timeIndex])||timeBuffer[timeIndex]<0||timeBuffer[timeIndex]>ghost.time)return null;
   if(!validatedGhosts.has(ghost)){
     if(!validGhost(ghost,ghost.trackId,ghost.layoutId))return null;
     const numbers=new Float64Array(9),pose=Object.defineProperties({},ghostDescriptors);pose.carId=ghost.carId;
-    ghostNumeric.set(pose,numbers);ghostPoses.set(ghost,{numbers,pose,sample:new Float64Array(8),work:new Float64Array(3),track:ghost.layoutId?.includes(':mirrored:')?resolveTourTrack(ghost.trackId,7):TRACKS.find(x=>x.id===ghost.trackId)});validatedGhosts.add(ghost);
+    // Keep the serializable public samples untouched. Unbox each field once.
+    const samples=new Float64Array(ghost.samples.length*5);
+    for(let i=0;i<ghost.samples.length;i++)for(let j=0;j<5;j++)samples[i*5+j]=ghost.samples[i][j];
+    // Keep the cold track search from capturing ghost in a per-call context.
+    let track=null;
+    if(ghost.layoutId?.includes(':v2-')||ghost.layoutId?.includes(':mirrored:'))track=recordedTourTrack(ghost.trackId,ghost.layoutId);
+    else for(const candidate of TRACKS)if(candidate.id===ghost.trackId){track=candidate;break;}
+    const record={numbers,pose,samples,sample:new Float64Array(8),work:new Float64Array(8),vehicleId:Object.hasOwn(VEHICLE_SPECS,ghost.carId)?ghost.carId:null,track};
+    ghostNumeric.set(pose,numbers);ghostRecords.set(pose,record);ghostPoses.set(ghost,record);validatedGhosts.add(ghost);
   }
   const record=ghostPoses.get(ghost),track=record.track;if(!track)return null;
-  const samples=ghost.samples,n=record.numbers,w=record.work,p=record.sample;let lo=0,hi=samples.length-1;
-  while(lo+1<hi){const mid=(lo+hi)>>1;if(samples[mid][0]<=timeBuffer[timeIndex])lo=mid;else hi=mid;}
-  const a=samples[lo],b=samples[hi];
-  w[0]=(timeBuffer[timeIndex]-a[0])/(b[0]-a[0]||1);if(w[0]<0)w[0]=0;else if(w[0]>1)w[0]=1;
-  w[1]=b[1]-a[1];if(w[1]<-track.length/2)w[1]+=track.length;
-  n[5]=a[1]+w[1]*w[0];n[6]=a[2]+(b[2]-a[2])*w[0];
-  w[2]=b[3]-a[3];n[7]=a[3]+Math.atan2(Math.sin(w[2]),Math.cos(w[2]))*w[0];
+  const time=timeBuffer[timeIndex],samples=record.samples,n=record.numbers,w=record.work,p=record.sample;let lo=0,hi=samples.length/5-1;
+  while(lo+1<hi){const mid=(lo+hi)>>1;if(samples[mid*5]<=time)lo=mid;else hi=mid;}
+  const a=lo*5,b=hi*5;
+  w[3]=time-samples[a];w[4]=samples[b]-samples[a];
+  w[0]=w[3]/(w[4]||1);if(w[0]<0)w[0]=0;else if(w[0]>1)w[0]=1;
+  w[1]=samples[b+1]-samples[a+1];if(w[1]<-track.length/2)w[1]+=track.length;
+  n[5]=samples[a+1]+w[1]*w[0];w[5]=samples[b+2]-samples[a+2];n[6]=samples[a+2]+w[5]*w[0];
+  w[2]=samples[b+3]-samples[a+3];w[6]=Math.atan2(Math.sin(w[2]),Math.cos(w[2]));n[7]=samples[a+3]+w[6]*w[0];
   sampleTrackBufferAt(track,n,5,p);
-  n[0]=p[0]+Math.cos(p[3])*n[6];n[1]=p[1];n[2]=p[2]-Math.sin(p[3])*n[6];n[3]=p[3]+n[7];n[4]=Math.atan(p[6]);n[8]=a[4]+(b[4]-a[4])*w[0];record.pose.carId=ghost.carId;return record.pose;
+  n[0]=p[0]+Math.cos(p[3])*n[6];n[1]=p[1];n[2]=p[2]-Math.sin(p[3])*n[6];n[3]=p[3]+n[7];n[4]=Math.atan(p[6]);w[7]=samples[b+4]-samples[a+4];n[8]=samples[a+4]+w[7]*w[0];return record.pose;
 }
 
 /** Rows stay quantized while recording; only explicit save/result reads materialize decimals. */

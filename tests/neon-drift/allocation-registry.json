@@ -1,0 +1,1338 @@
+{
+  "sha256": "12089e11048421d3e11a9a8df92fea9878745db2b90b01192d4c41897233c55a",
+  "sources": "95e893b5c6b75fe89a26fdb4ec8715c430ea5dec5db056937be982d47b336072",
+  "zero_claim_basis": "No recurring application object, array or string construction identified by two mapped StackDump traces, opcode candidates and guarded source review. Numeric stack locations identify candidate expressions, not allocation instructions. Decoder misses are classified separately by stack and code table. All native and numeric bytes charged. No claim of zero sampled bytes.",
+  "raw": "rounds/r8/fix-verification/seg7-retry/verified/ (source-expressions.json, opcodes.json, asm-sites.json, v8-sites.json, syntax-review.json, capture{1,2}/alloc-analysis.json), ../../seg4/native.json",
+  "traces": {
+    "asm": {
+      "log": "isolate-0x2674006f8000-83732-v8.log",
+      "sha256": "12089e11048421d3e11a9a8df92fea9878745db2b90b01192d4c41897233c55a",
+      "stack_records": 49188,
+      "measured_game": 10667,
+      "mapped": 10666,
+      "sites": 1256,
+      "files": {
+        "audio.js": 609,
+        "clock.js": 185,
+        "content.js": 717,
+        "frame-history.js": 1,
+        "input.js": 225,
+        "main.js": 1570,
+        "physics.js": 4349,
+        "quality.js": 6,
+        "renderer.js": 1042,
+        "session.js": 7,
+        "three.module.js": 1822,
+        "transform.js": 133
+      },
+      "resolved": [
+        {
+          "rawLine": 59640,
+          "reason": "source map gap",
+          "stack": [
+            "1: Uv(aka Uv) [0x56f01135c6d] [http://127.0.0.1:8162/games/neon-drift/game.js:~3887] [pc=0x5f32e01a3465]"
+          ],
+          "owner": "window.requestAnimationFrame",
+          "kind": "test-shim",
+          "proof": "Uv+0xfa4, code-source-info line 52148 ends C3380O76I2. Inline 2 is F1O898075, SFI 0x56f019b2d0c (QA RAF shim), called by main.js:491. Offset 76 belongs to that script."
+        }
+      ],
+      "decoderMisses": {
+        "source map gap": 1
+      }
+    },
+    "v8": {
+      "log": "isolate-0x804006fc000-84753-v8.log",
+      "sha256": "12089e11048421d3e11a9a8df92fea9878745db2b90b01192d4c41897233c55a",
+      "stack_records": 27582,
+      "measured_game": 10862,
+      "mapped": 10844,
+      "sites": 1752,
+      "files": {
+        "BufferGeometryUtils.js": 2,
+        "audio.js": 78,
+        "clock.js": 4,
+        "content.js": 157,
+        "input.js": 27,
+        "main.js": 187,
+        "physics.js": 1415,
+        "renderer.js": 382,
+        "session.js": 1,
+        "three.module.js": 8525,
+        "transform.js": 66
+      },
+      "resolved": [
+        {
+          "rawLine": 21642,
+          "reason": "line mismatch",
+          "stack": [
+            "3: /* anonymous */ [0x10070261113d] [http://127.0.0.1:8162/games/neon-drift/game.js:~3866] [pc=0x6412a3c4c110]",
+            "4: Mi(aka Mi) [0x1007024c6cc9] [http://127.0.0.1:8162/games/neon-drift/game.js:~3824] [pc=0x6412a3c35cf4]"
+          ],
+          "owner": "renderer.js:391",
+          "kind": "sceneTransition",
+          "proof": "Re.onBeforeCompile called by Mi during material program compilation. Fragment shader string replacement at generated offset 804400, once per program cache miss, outside warmSegment."
+        },
+        {
+          "rawLine": 21684,
+          "reason": "line mismatch",
+          "stack": [
+            "2: Vx(aka Vx) [0x100701eb2815] [http://127.0.0.1:8162/games/neon-drift/game.js:~3731] [pc=0x6412a3c32b9c]",
+            "3: new XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c43c21]"
+          ],
+          "owner": "three.module.js:19731:24",
+          "kind": "third-party-internal",
+          "proof": "Vx baseline PC maps to generated offset 388739. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21753,
+          "reason": "no position",
+          "stack": [
+            "2: acquireProgram(aka I) [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c33a94]",
+            "3: Mi(aka Mi) [0x1007024c6cc9] [http://127.0.0.1:8162/games/neon-drift/game.js:~3824] [pc=0x6412a3c35d42]"
+          ],
+          "owner": "three.module.js:21192",
+          "kind": "third-party-internal",
+          "proof": "Named acquireProgram (I) entry before first position, called by Mi at programCache.acquireProgram (three.module.js:30554)."
+        },
+        {
+          "rawLine": 21770,
+          "reason": "line mismatch",
+          "stack": [
+            "4: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c44360]",
+            "5: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:20156:22",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 396624. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21781,
+          "reason": "line mismatch",
+          "stack": [
+            "2: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c40eaf]",
+            "3: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:19931:3",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 390758. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21890,
+          "reason": "line mismatch",
+          "stack": [
+            "3: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c43b72]",
+            "4: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:20133:30",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 396110. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21908,
+          "reason": "line mismatch",
+          "stack": [
+            "2: Vx(aka Vx) [0x100701eb2815] [http://127.0.0.1:8162/games/neon-drift/game.js:~3731] [pc=0x6412a3c32e78]",
+            "3: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c43c21]"
+          ],
+          "owner": "three.module.js:19741:24",
+          "kind": "third-party-internal",
+          "proof": "Vx baseline PC maps to generated offset 389151. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21930,
+          "reason": "line mismatch",
+          "stack": [
+            "2: Vx(aka Vx) [0x100701eb2815] [http://127.0.0.1:8162/games/neon-drift/game.js:~3731] [pc=0x6412a3c32b9c]",
+            "3: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c43c21]"
+          ],
+          "owner": "three.module.js:19731:24",
+          "kind": "third-party-internal",
+          "proof": "Vx baseline PC maps to generated offset 388739. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21934,
+          "reason": "line mismatch",
+          "stack": [
+            "2: Vx(aka Vx) [0x100701eb2815] [http://127.0.0.1:8162/games/neon-drift/game.js:~3731] [pc=0x6412a3c32ae8]",
+            "3: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c40ef2]"
+          ],
+          "owner": "three.module.js:19729:24",
+          "kind": "third-party-internal",
+          "proof": "Vx baseline PC maps to generated offset 388663. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21942,
+          "reason": "line mismatch",
+          "stack": [
+            "2: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c46372]",
+            "3: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:20272:15",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 399665. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21969,
+          "reason": "line mismatch",
+          "stack": [
+            "2: Vx(aka Vx) [0x100701eb2815] [http://127.0.0.1:8162/games/neon-drift/game.js:~3731] [pc=0x6412a3c32de0]",
+            "3: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c43c21]"
+          ],
+          "owner": "three.module.js:19739:24",
+          "kind": "third-party-internal",
+          "proof": "Vx baseline PC maps to generated offset 389070. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21971,
+          "reason": "line mismatch",
+          "stack": [
+            "2: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c4662e]",
+            "3: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:20292:36",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 400236. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21978,
+          "reason": "line mismatch",
+          "stack": [
+            "2: Vx(aka Vx) [0x100701eb2815] [http://127.0.0.1:8162/games/neon-drift/game.js:~3731] [pc=0x6412a3c32d18]",
+            "3: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c40ef2]"
+          ],
+          "owner": "three.module.js:19736:24",
+          "kind": "third-party-internal",
+          "proof": "Vx baseline PC maps to generated offset 388954. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 21982,
+          "reason": "line mismatch",
+          "stack": [
+            "2: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c4666d]",
+            "3: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:20293:38",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 400244. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 28764,
+          "reason": "line mismatch",
+          "stack": [
+            "2: Vx(aka Vx) [0x100701eb2815] [http://127.0.0.1:8162/games/neon-drift/game.js:~3731] [pc=0x6412a3c32c34]",
+            "3: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c40ef2]"
+          ],
+          "owner": "three.module.js:19733:24",
+          "kind": "third-party-internal",
+          "proof": "Vx baseline PC maps to generated offset 388818. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 28774,
+          "reason": "line mismatch",
+          "stack": [
+            "2: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c46be3]",
+            "3: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:20431:1",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 401374. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 30691,
+          "reason": "line mismatch",
+          "stack": [
+            "4: XA [0x100701eb28d5] [http://127.0.0.1:8162/games/neon-drift/game.js:~3751] [pc=0x6412a3c44360]",
+            "5: I [0x1007025e1b05] [http://127.0.0.1:8162/games/neon-drift/game.js:~3772] [pc=0x6412a3c2d181]"
+          ],
+          "owner": "three.module.js:20156:22",
+          "kind": "third-party-internal",
+          "proof": "XA baseline PC maps to generated offset 396624. Stack reports multi-line function entry, source table reports shader code inside it."
+        },
+        {
+          "rawLine": 35912,
+          "reason": "no frame",
+          "stack": [
+            "1: get [0x1007024ceb5d] [http://127.0.0.1:8162/games/neon-drift/game.js:1] [bytecode=0x31001003ad1 offset=-1]",
+            "6: mf(aka mf) [0x100701eb1795] [http://127.0.0.1:8162/games/neon-drift/game.js:1] [bytecode=0x310010ae559 offset=182]"
+          ],
+          "owner": "physics.js:20",
+          "kind": "serializationEvent",
+          "proof": "Getter entry offset -1, bytecode +39 = 0x31001003af8 at game.js:1:20116. ghostInputs allocates rows during mf (saveSession, session.js:13) from Vd (checkpointSession, main.js:126). Five-second guard at main.js:447."
+        }
+      ],
+      "decoderMisses": {
+        "line mismatch": 16,
+        "no position": 1,
+        "no frame": 1
+      }
+    }
+  },
+  "recurringConstructions": 0,
+  "constructions": [
+    {
+      "file": "physics.js",
+      "line": 343,
+      "col": 89,
+      "hot": false,
+      "ops": [
+        "CreateArrayLiteral"
+      ],
+      "count": 666,
+      "raw_line": 56016,
+      "expression": "nt;n++){const i=n*5;out[n]=[this.data[i]/firstScale,this.data[i+1]/10000,this.data[i+2]/1000",
+      "guard": "packed.rows serialization only"
+    },
+    {
+      "file": "main.js",
+      "line": 496,
+      "col": 87,
+      "hot": false,
+      "ops": [
+        "CreateObjectLiteral"
+      ],
+      "count": 213,
+      "raw_line": 46852,
+      "expression": "snapshot:(options={})=>({tour:tour?structuredClone(tour):null,layoutId:race?.layoutId,seed:r",
+      "guard": "snapshot requested by harness"
+    },
+    {
+      "file": "audio.js",
+      "line": 82,
+      "col": 15,
+      "hot": false,
+      "ops": [
+        "CreateObjectLiteral"
+      ],
+      "count": 14,
+      "raw_line": 46841,
+      "expression": "get status(){return {automationBatches:this.automationBatches,automationCalls:thi",
+      "guard": "status requested by harness"
+    },
+    {
+      "file": "physics.js",
+      "line": 343,
+      "col": 89,
+      "hot": false,
+      "ops": [
+        "CreateArrayLiteral"
+      ],
+      "count": 5,
+      "raw_line": 53469,
+      "expression": "nt;n++){const i=n*5;out[n]=[this.data[i]/firstScale,this.data[i+1]/10000,this.data[i+2]/1000",
+      "guard": "packed.rows serialization only"
+    },
+    {
+      "file": "physics.js",
+      "line": 343,
+      "col": 89,
+      "hot": false,
+      "ops": [
+        "CreateArrayLiteral"
+      ],
+      "count": 3,
+      "raw_line": 51977,
+      "expression": "nt;n++){const i=n*5;out[n]=[this.data[i]/firstScale,this.data[i+1]/10000,this.data[i+2]/1000",
+      "guard": "packed.rows serialization only"
+    },
+    {
+      "file": "main.js",
+      "line": 496,
+      "col": 87,
+      "hot": false,
+      "ops": [
+        "CreateObjectLiteral"
+      ],
+      "count": 1,
+      "raw_line": 46397,
+      "expression": "snapshot:(options={})=>({tour:tour?structuredClone(tour):null,layoutId:race?.layoutId,seed:r",
+      "guard": "snapshot requested by harness"
+    },
+    {
+      "file": "renderer.js",
+      "line": 955,
+      "col": 42,
+      "hot": false,
+      "ops": [
+        "CreateObjectLiteral"
+      ],
+      "count": 1,
+      "raw_line": 46432,
+      "expression": "ts(includeSamples=true){return {autoWindow:Array.from(lastWindow),autoTier:autoQuality.tier,",
+      "guard": "stats requested by harness"
+    },
+    {
+      "file": "main.js",
+      "line": 127,
+      "col": 9,
+      "hot": false,
+      "ops": [
+        "CreateObjectLiteral"
+      ],
+      "count": 1,
+      "raw_line": 56047,
+      "expression": "return lastCheckpointResult={kind:ok?'saved':'failed',elapsed:race.elapsed}",
+      "guard": "checkpointSession every five seconds"
+    },
+    {
+      "file": "physics.js",
+      "line": 343,
+      "col": 21,
+      "hot": false,
+      "ops": [
+        "Construct"
+      ],
+      "count": 1,
+      "raw_line": 60585,
+      "expression": "rows(){const out=new Array(this.count);for(let n=0;n<this.count;n++){const i=n*5;out[",
+      "guard": "packed.rows serialization only"
+    }
+  ],
+  "syntax": [
+    {
+      "file": "renderer.js",
+      "line": 857,
+      "col": 56,
+      "type": "ObjectExpression",
+      "classification": "once at phase-result"
+    },
+    {
+      "file": "renderer.js",
+      "line": 902,
+      "col": 71,
+      "type": "ObjectExpression",
+      "classification": "GPU diagnostics only, profilingEnabled required at renderer.js:177"
+    },
+    {
+      "file": "physics.js",
+      "line": 312,
+      "col": 18,
+      "type": "NewExpression",
+      "classification": "first validation and unpack of one ghost. The WeakMap hit reuses all buffers."
+    },
+    {
+      "file": "physics.js",
+      "line": 312,
+      "col": 67,
+      "type": "ObjectExpression",
+      "classification": "first validation and unpack of one ghost. The WeakMap hit reuses all buffers."
+    },
+    {
+      "file": "physics.js",
+      "line": 314,
+      "col": 18,
+      "type": "NewExpression",
+      "classification": "first validation and unpack of one ghost. The WeakMap hit reuses all buffers."
+    },
+    {
+      "file": "physics.js",
+      "line": 320,
+      "col": 17,
+      "type": "ObjectExpression",
+      "classification": "first validation and unpack of one ghost. The WeakMap hit reuses all buffers."
+    },
+    {
+      "file": "physics.js",
+      "line": 320,
+      "col": 46,
+      "type": "NewExpression",
+      "classification": "first validation and unpack of one ghost. The WeakMap hit reuses all buffers."
+    },
+    {
+      "file": "physics.js",
+      "line": 320,
+      "col": 71,
+      "type": "NewExpression",
+      "classification": "first validation and unpack of one ghost. The WeakMap hit reuses all buffers."
+    },
+    {
+      "file": "main.js",
+      "line": 359,
+      "col": 29,
+      "type": "ArrayExpression",
+      "classification": "school instruction step or sensitivity change only"
+    },
+    {
+      "file": "main.js",
+      "line": 360,
+      "col": 15,
+      "type": "ArrayExpression",
+      "classification": "school instruction step or sensitivity change only"
+    },
+    {
+      "file": "main.js",
+      "line": 361,
+      "col": 17,
+      "type": "ArrayExpression",
+      "classification": "school instruction step or sensitivity change only"
+    },
+    {
+      "file": "main.js",
+      "line": 362,
+      "col": 14,
+      "type": "ArrayExpression",
+      "classification": "school instruction step or sensitivity change only"
+    },
+    {
+      "file": "main.js",
+      "line": 363,
+      "col": 17,
+      "type": "ArrayExpression",
+      "classification": "school instruction step or sensitivity change only"
+    },
+    {
+      "file": "main.js",
+      "line": 364,
+      "col": 6,
+      "type": "ArrayExpression",
+      "classification": "school instruction step or sensitivity change only"
+    },
+    {
+      "file": "main.js",
+      "line": 367,
+      "col": 36,
+      "type": "TemplateLiteral",
+      "classification": "school instruction step or sensitivity change only"
+    },
+    {
+      "file": "main.js",
+      "line": 380,
+      "col": 118,
+      "type": "ObjectExpression",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 380,
+      "col": 126,
+      "type": "NewExpression",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 384,
+      "col": 23,
+      "type": "ArrayExpression",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 13,
+      "type": "CallExpression",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 21,
+      "type": "ArrowFunctionExpression",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 32,
+      "type": "CallExpression",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 40,
+      "type": "ArrowFunctionExpression",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 67,
+      "type": "SpreadElement",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 93,
+      "type": "SpreadElement",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 133,
+      "type": "SpreadElement",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 385,
+      "col": 165,
+      "type": "SpreadElement",
+      "classification": "minimap cache initialization or course change"
+    },
+    {
+      "file": "main.js",
+      "line": 440,
+      "col": 79,
+      "type": "ObjectExpression",
+      "classification": "pause after gap over two seconds only"
+    },
+    {
+      "file": "main.js",
+      "line": 440,
+      "col": 239,
+      "type": "ObjectExpression",
+      "classification": "pause after gap over two seconds only"
+    },
+    {
+      "file": "main.js",
+      "line": 440,
+      "col": 520,
+      "type": "ObjectExpression",
+      "classification": "pause after gap over two seconds only"
+    },
+    {
+      "file": "audio.js",
+      "line": 69,
+      "col": 8,
+      "type": "FunctionExpression",
+      "classification": "class method definition at load"
+    }
+  ],
+  "sites": {
+    "main.js:456": {
+      "kind": "numeric-write",
+      "owner": "frame",
+      "line": 463,
+      "expression": "timing[10]=delta;timing[11]=Math.min(delta,.1);",
+      "stack": [
+        {
+          "position": "main.js:476:55",
+          "expression": "timing[20]",
+          "hits": 8
+        },
+        {
+          "position": "main.js:462:44",
+          "expression": "Math.max",
+          "hits": 8
+        },
+        {
+          "position": "main.js:476:19",
+          "expression": "rendererTiming[R.submitMs]",
+          "hits": 7
+        }
+      ]
+    },
+    "main.js:311": {
+      "kind": "numeric-write",
+      "owner": "updateHUD",
+      "line": 314,
+      "expression": "if(speed!==hudValues[0]){hudValues[0]=speed;hudText('speed',speedLabels[speed]);}",
+      "stack": [
+        {
+          "position": "main.js:318:23",
+          "expression": "n[N.lap]",
+          "hits": 21
+        },
+        {
+          "position": "main.js:320:25",
+          "expression": "n[N.score]",
+          "hits": 21
+        },
+        {
+          "position": "main.js:316:54",
+          "expression": "n[N.elapsed]",
+          "hits": 21
+        }
+      ]
+    },
+    "main.js:377": {
+      "kind": "numeric-write",
+      "owner": "drawMap",
+      "line": 396,
+      "expression": "mapSample[T.s]=t.checkpoints[raceNumbers[N.nextCheckpoint]];const cp=sampleTrackBufferAt(t,mapSample,T.s,mapSample);ctx.fillStyle='#ffd77e';ctx.fillRect(14+(cp[T.x]-bounds[0])*bounds[2],14+(cp[T.z]-bounds[1])*bounds[2],6,6);",
+      "stack": [
+        {
+          "position": "main.js:397:143",
+          "expression": "Math.PI",
+          "hits": 16
+        },
+        {
+          "position": "main.js:397:69",
+          "expression": "raceNumbers[N.x]",
+          "hits": 10
+        },
+        {
+          "position": "main.js:396:155",
+          "expression": "14+(cp[T.x]-bounds[0])*bounds[2]",
+          "hits": 9
+        }
+      ]
+    },
+    "main.js:438": {
+      "kind": "numeric-write",
+      "owner": "updateSimulation",
+      "line": 442,
+      "expression": "timing[19]=Math.min(timing[10],MAX_SIMULATION_DT);",
+      "stack": [
+        {
+          "position": "main.js:446:42",
+          "expression": "raceNumbers[N.countdown]",
+          "hits": 12
+        },
+        {
+          "position": "main.js:446:81",
+          "expression": "timing[10]",
+          "hits": 10
+        },
+        {
+          "position": "main.js:447:49",
+          "expression": "raceNumbers[N.elapsed]",
+          "hits": 9
+        }
+      ]
+    },
+    "main.js:450": {
+      "kind": "numeric-write",
+      "owner": "updatePresentation",
+      "line": 452,
+      "expression": "if(phase!=='menu'&&phase!=='result'&&(hudDirty||Number(race.drifting)!==hudValues[11]||race.lastEvent?.id!==lastRaceEvent||tutorialChanged()||now-timing[3]>=100)){if(profileActive)readClock(timing,18);updateHUD();timing[3]=now;hudDirty=false;if(profileActive){readClock(timing,21);timing[16]=timing[21]-timing[18];}}",
+      "stack": [
+        {
+          "position": "main.js:451:79",
+          "expression": "raceNumbers[N.countdown]",
+          "hits": 25
+        },
+        {
+          "position": "main.js:452:76",
+          "expression": "hudValues[11]",
+          "hits": 16
+        },
+        {
+          "position": "main.js:452:150",
+          "expression": "timing[3]",
+          "hits": 14
+        }
+      ]
+    },
+    "input.js:25": {
+      "kind": "numeric-write",
+      "owner": "input.sample",
+      "line": 42,
+      "expression": "else if(sampleAxes[0]>.14){values[2]=(sampleAxes[0]-.14)/.86;if(values[2]>1)values[2]=1;}",
+      "stack": [
+        {
+          "position": "input.js:42:90",
+          "expression": "values[2]",
+          "hits": 84
+        },
+        {
+          "position": "input.js:26:60",
+          "expression": "values[2]",
+          "hits": 15
+        },
+        {
+          "position": "input.js:26:41",
+          "expression": "values[1]",
+          "hits": 14
+        }
+      ]
+    },
+    "input.js:21": {
+      "kind": "native-return",
+      "expression": "navigator.getGamepads()"
+    },
+    "physics.js:108": {
+      "kind": "numeric-write",
+      "owner": "advanceCheckpoints",
+      "line": 114,
+      "expression": "const expected=lapIndex*length+checkpoints[index];",
+      "stack": [
+        {
+          "position": "physics.js:112:35",
+          "expression": "n[N.checkpointCount]",
+          "hits": 30
+        },
+        {
+          "position": "physics.js:111:20",
+          "expression": "work.course",
+          "hits": 24
+        },
+        {
+          "position": "physics.js:109:55",
+          "expression": "n[N.s]",
+          "hits": 23
+        }
+      ]
+    },
+    "physics.js:144": {
+      "kind": "numeric-write",
+      "owner": "tick",
+      "line": 149,
+      "expression": "const elapsed=n[N.elapsed]+dt;n[N.elapsed]=elapsed;n[N.ghostTime]=n[N.lapTime]=elapsed-n[N.lapStart];n[N.lapTicks]++;",
+      "stack": [
+        {
+          "position": "physics.js:147:6",
+          "expression": "N.ticks",
+          "hits": 27
+        },
+        {
+          "position": "physics.js:149:107",
+          "expression": "N.lapTicks",
+          "hits": 12
+        },
+        {
+          "position": "physics.js:148:5",
+          "expression": "n[N.countdown]",
+          "hits": 9
+        }
+      ]
+    },
+    "physics.js:159": {
+      "kind": "numeric-write",
+      "owner": "integrateTick",
+      "line": 195,
+      "expression": "n[N.s]+=forward*dt;n[N.lateral]+=lateralVelocity*dt;",
+      "stack": [
+        {
+          "position": "physics.js:177:36",
+          "expression": "p[TRACK_SAMPLE.slope]",
+          "hits": 42
+        },
+        {
+          "position": "physics.js:195:10",
+          "expression": "forward*dt",
+          "hits": 41
+        },
+        {
+          "position": "physics.js:195:35",
+          "expression": "lateralVelocity*dt",
+          "hits": 36
+        }
+      ]
+    },
+    "physics.js:202": {
+      "kind": "numeric-write",
+      "owner": "resolveWallTick",
+      "line": 206,
+      "expression": "n[N.offTrackTime]+=dt;",
+      "stack": [
+        {
+          "position": "physics.js:205:6",
+          "expression": "status[ROAD_SAMPLE.legal]",
+          "hits": 3
+        }
+      ]
+    },
+    "physics.js:225": {
+      "kind": "numeric-write",
+      "owner": "scoreTick",
+      "line": 231,
+      "expression": "const slip=n[N.yaw]-n[N.velocityYaw],driftAngle=Math.abs(Math.atan2(Math.sin(slip),Math.cos(slip)));",
+      "stack": [
+        {
+          "position": "physics.js:229:29",
+          "expression": "Math.max",
+          "hits": 13
+        },
+        {
+          "position": "physics.js:228:41",
+          "expression": "work.step",
+          "hits": 11
+        },
+        {
+          "position": "physics.js:231:64",
+          "expression": "Math.atan2",
+          "hits": 10
+        }
+      ]
+    },
+    "physics.js:250": {
+      "kind": "numeric-write",
+      "owner": "recordHistoryTick",
+      "line": 257,
+      "expression": "const a=(Math.round(throttle*10000)|0),b=(Math.round(brake*10000)|0),c=(Math.round(steer*10000)|0),d=handbrake?1:0,store=history.inputs,inputIndex=((store.count-1)*5)|0;",
+      "stack": [
+        {
+          "position": "physics.js:257:55",
+          "expression": "brake*10000",
+          "hits": 11
+        },
+        {
+          "position": "physics.js:257:22",
+          "expression": "throttle*10000",
+          "hits": 8
+        },
+        {
+          "position": "physics.js:256:17",
+          "expression": "n[N.lapTicks]",
+          "hits": 8
+        }
+      ]
+    },
+    "physics.js:273": {
+      "kind": "numeric-write",
+      "owner": "stepRaceFrom",
+      "line": 276,
+      "expression": "while(debt+1e-10>=FIXED_DT&&!state.finished){debt-=FIXED_DT;tick(state,input);}n[N.accumulator]=debt;",
+      "stack": [
+        {
+          "position": "physics.js:276:8",
+          "expression": "debt+1e-10",
+          "hits": 16
+        },
+        {
+          "position": "physics.js:276:53",
+          "expression": "debt-=FIXED_DT",
+          "hits": 6
+        },
+        {
+          "position": "physics.js:275:56",
+          "expression": "Math.min",
+          "hits": 6
+        }
+      ]
+    },
+    "physics.js:49": {
+      "kind": "numeric-write",
+      "owner": "updatePose",
+      "line": 53,
+      "expression": "n[N.heading]=heading+n[N.yaw];n[N.pitch]=Math.atan(p[TRACK_SAMPLE.slope]);return p;",
+      "stack": [
+        {
+          "position": "physics.js:52:144",
+          "expression": "p[TRACK_SAMPLE.z]",
+          "hits": 11
+        },
+        {
+          "position": "physics.js:52:160",
+          "expression": "p[TRACK_SAMPLE.z]",
+          "hits": 10
+        },
+        {
+          "position": "physics.js:52:167",
+          "expression": "Math.sin",
+          "hits": 8
+        }
+      ]
+    },
+    "physics.js:308": {
+      "kind": "numeric-write",
+      "owner": "getGhostPoseFrom",
+      "line": 329,
+      "expression": "w[1]=samples[b+1]-samples[a+1];if(w[1]<-track.length/2)w[1]+=track.length;",
+      "stack": [
+        {
+          "position": "physics.js:325:41",
+          "expression": "samples[mid*5]",
+          "hits": 97
+        },
+        {
+          "position": "physics.js:329:57",
+          "expression": "w[1]",
+          "hits": 33
+        },
+        {
+          "position": "physics.js:328:7",
+          "expression": "w[3]",
+          "hits": 20
+        }
+      ]
+    },
+    "audio.js:69": {
+      "kind": "numeric-write",
+      "owner": "audio.update",
+      "line": 73,
+      "expression": "if(speed!==this.lastSpeed[0]){this.lastSpeed[0]=speed;v[0]=Math.round(38+speed*3.1);v[1]=Math.round((250+speed*15)/5)*5;}v[2]=v[3]=v[4]=0;",
+      "stack": [
+        {
+          "position": "audio.js:74:38",
+          "expression": "speed*.001",
+          "hits": 26
+        },
+        {
+          "position": "audio.js:73:109",
+          "expression": "speed*15",
+          "hits": 22
+        },
+        {
+          "position": "audio.js:73:105",
+          "expression": "250+speed*15",
+          "hits": 21
+        }
+      ]
+    },
+    "audio.js:9": {
+      "kind": "numeric-write",
+      "owner": "applySynthesisTargets",
+      "line": 13,
+      "expression": "if(v[1]!==last[1]){audio.filter.frequency.setTargetAtTime(v[1]|0,t,.08);last[1]=v[1];audio.automationCalls++;}",
+      "stack": [
+        {
+          "position": "audio.js:11:57",
+          "expression": "audio.ctx.currentTime",
+          "hits": 10
+        },
+        {
+          "position": "audio.js:16:14",
+          "expression": "v[4]",
+          "hits": 9
+        },
+        {
+          "position": "audio.js:12:5",
+          "expression": "v[0]",
+          "hits": 8
+        }
+      ]
+    },
+    "renderer.js:820": {
+      "kind": "numeric-write",
+      "owner": "posePlayer",
+      "line": 825,
+      "expression": "const steer=n[N.steer];poseAngles[3]=-n[N.pitch];poseAngles[4]=0;poseAngles[5]=steer*Math.abs(n[N.speed])*-.0018;if(poseAngles[5]<-.075)poseAngles[5]=-.075;else if(poseAngles[5]>.075)poseAngles[5]=.075;writeEulerRotation(model.matrix.elements,poseAngles,3);",
+      "stack": [
+        {
+          "position": "renderer.js:828:225",
+          "expression": "poseAngles[7]",
+          "hits": 6
+        },
+        {
+          "position": "renderer.js:828:269",
+          "expression": "poseAngles[7]",
+          "hits": 5
+        },
+        {
+          "position": "renderer.js:828:183",
+          "expression": "poseAngles[7]",
+          "hits": 5
+        }
+      ]
+    },
+    "renderer.js:832": {
+      "kind": "numeric-write",
+      "owner": "updateLod",
+      "line": 840,
+      "expression": "for(let j=0;j<16;j++)target[active*16+j]=matrices[i*16+j];",
+      "stack": [
+        {
+          "position": "renderer.js:840:49",
+          "expression": "matrices[i*16+j]",
+          "hits": 133
+        },
+        {
+          "position": "renderer.js:839:30",
+          "expression": "positions[i*3]",
+          "hits": 24
+        },
+        {
+          "position": "renderer.js:839:43",
+          "expression": "positions[i*3+2]",
+          "hits": 23
+        }
+      ]
+    },
+    "renderer.js:847": {
+      "kind": "numeric-write",
+      "owner": "renderer.render",
+      "line": 871,
+      "expression": "renderNumbers[2]-=speed*dt/.35;contactShadow.matrixAutoUpdate=false;poseAngles[0]=-n[N.pitch];poseAngles[1]=poseAngles[2]=0;writeEulerRotation(contactShadow.matrix.elements,poseAngles);contactShadow.matrixWorldNeedsUpdate=true;",
+      "stack": [
+        {
+          "position": "renderer.js:874:96",
+          "expression": "g[G.speed]*dt",
+          "hits": 21
+        },
+        {
+          "position": "renderer.js:871:28",
+          "expression": "speed*dt",
+          "hits": 16
+        },
+        {
+          "position": "renderer.js:871:19",
+          "expression": "renderNumbers[2]",
+          "hits": 16
+        }
+      ]
+    },
+    "renderer.js:906": {
+      "kind": "numeric-write",
+      "owner": "updateChaseCamera",
+      "line": 931,
+      "expression": "target.x+=(tx-target.x)*targetAlpha;target.y+=(ty-target.y)*targetAlpha;target.z+=(tz-target.z)*targetAlpha;",
+      "stack": [
+        {
+          "position": "renderer.js:931:63",
+          "expression": "target.y",
+          "hits": 25
+        },
+        {
+          "position": "renderer.js:931:27",
+          "expression": "target.x",
+          "hits": 24
+        },
+        {
+          "position": "renderer.js:930:64",
+          "expression": "zGap*alpha",
+          "hits": 21
+        }
+      ]
+    },
+    "renderer.js:971": {
+      "kind": "numeric-write",
+      "owner": "adaptive",
+      "line": 976,
+      "expression": "costs[costIndex++]=buffer[index];",
+      "stack": [
+        {
+          "position": "renderer.js:975:7",
+          "expression": "buffer[deltaIndex]",
+          "hits": 30
+        },
+        {
+          "position": "renderer.js:976:23",
+          "expression": "buffer[index]",
+          "hits": 28
+        },
+        {
+          "position": "renderer.js:975:24",
+          "expression": "buffer[deltaIndex]",
+          "hits": 25
+        }
+      ]
+    },
+    "content.js:181": {
+      "kind": "numeric-write",
+      "owner": "sampleTrackBufferAt",
+      "line": 187,
+      "expression": "out[0]=p[a]+(p[b]-p[a])*t;out[1]=p[a+1]+(p[b+1]-p[a+1])*t;out[2]=p[a+2]+(p[b+2]-p[a+2])*t;",
+      "stack": [
+        {
+          "position": "content.js:182:93",
+          "expression": "Number.isFinite",
+          "hits": 422
+        },
+        {
+          "position": "content.js:184:41",
+          "expression": "p[mid*5+3]",
+          "hits": 33
+        },
+        {
+          "position": "content.js:187:9",
+          "expression": "p[a]",
+          "hits": 7
+        }
+      ]
+    },
+    "transform.js:5": {
+      "kind": "numeric-write",
+      "owner": "writeEulerRotation",
+      "line": 10,
+      "expression": "out[2]=b*f-a*e*d;out[6]=b*e+a*f*d;out[10]=a*c;",
+      "stack": [
+        {
+          "position": "transform.js:9:44",
+          "expression": "-b",
+          "hits": 13
+        },
+        {
+          "position": "transform.js:9:11",
+          "expression": "a*f",
+          "hits": 8
+        },
+        {
+          "position": "transform.js:10:28",
+          "expression": "b*e",
+          "hits": 7
+        }
+      ]
+    },
+    "transform.js:19": {
+      "kind": "numeric-write",
+      "owner": "writeGhostMatrices",
+      "line": 35,
+      "expression": "for(let j=0;j<11;j++)if(j!==3&&j!==7)matrix[j]=first[j];",
+      "stack": [
+        {
+          "position": "transform.js:35:53",
+          "expression": "first[j]",
+          "hits": 83
+        },
+        {
+          "position": "transform.js:26:12",
+          "expression": "spin[spinIndex]",
+          "hits": 6
+        },
+        {
+          "position": "transform.js:22:52",
+          "expression": "n[G.y]",
+          "hits": 4
+        }
+      ]
+    },
+    "content.js:190": {
+      "kind": "numeric-write",
+      "owner": "roadStatusBufferAt",
+      "line": 191,
+      "expression": "const s=positions[sIndex],lateral=positions[lateralIndex],q=track.shortcut,length=track.length,d=((s%length)+length)%length,offset=!q||d<q.start||d>q.end?NaN:q.side*q.offset*Math.sin(Math.PI*(d-q.start)/(q.end-q.start)),main=Math.abs(lateral)<=track.width/2-0.9,shortcut=!Number.isNaN(offset)&&Math.abs(lateral-offset)<=q.width/2-0.9;out[0]=Number(main||shortcut);out[1]=Number(main);out[2]=Number(shortcut&&!main);out[3]=offset;return out;",
+      "stack": [
+        {
+          "position": "content.js:191:232",
+          "expression": "Math.abs",
+          "hits": 14
+        },
+        {
+          "position": "content.js:191:141",
+          "expression": "q.start",
+          "hits": 13
+        },
+        {
+          "position": "content.js:191:190",
+          "expression": "Math.PI",
+          "hits": 13
+        }
+      ]
+    },
+    "clock.js:6": {
+      "kind": "native-return",
+      "expression": "performance.now()"
+    },
+    "main.js:91": {
+      "kind": "numeric-write",
+      "owner": "onChange",
+      "line": 91,
+      "expression": "const controlStateNode=$('#control-state');let controlStateText=controlStateNode.textContent;const input=createInput({onChange:controls=>{const c=getControlsNumericView(controls);steerFeedback(c[I.steer]);const text=controls.handbrake?'手煞車 · 漂移':c[I.brake]>0?'煞車':c[I.throttle]>0?'油門':'滑行';if(controlStateText!==text){controlStateText=text;controlStateNode.textContent=text;hudDirty=true;}audio.controlFeedback(controls,phase==='running'&&raceNumbers?.[N.countdown]===0&&!race?.finished);},onPause:()=>phase==='running'?pauseRace():phase==='paused'?resumeRace():null,onReset:()=>recover(),onGesture:()=>audio.unlock()});",
+      "stack": [
+        {
+          "position": "main.js:91:246",
+          "expression": "c[I.brake]",
+          "hits": 12
+        },
+        {
+          "position": "main.js:91:193",
+          "expression": "c[I.steer]",
+          "hits": 10
+        },
+        {
+          "position": "main.js:91:439",
+          "expression": "raceNumbers?.[N.countdown]",
+          "hits": 8
+        }
+      ]
+    },
+    "frame-history.js:15": {
+      "kind": "numeric-write",
+      "owner": "pushFrom",
+      "line": 17,
+      "expression": "values[next]=value;next++;if(next===capacity)next=0;if(size<capacity)size++;",
+      "stack": [
+        {
+          "position": "frame-history.js:16:16",
+          "expression": "buffer[index]",
+          "hits": 1
+        }
+      ]
+    },
+    "quality.js:23": {
+      "kind": "numeric-write",
+      "owner": "window",
+      "line": 28,
+      "expression": "bad=overloaded?bad+1:0;",
+      "stack": [
+        {
+          "position": "quality.js:27:36",
+          "expression": "up.callback_p95_ms",
+          "hits": 3
+        },
+        {
+          "position": "quality.js:26:40",
+          "expression": "down.callback_p95_ms",
+          "hits": 3
+        }
+      ]
+    },
+    "renderer.js:336": {
+      "kind": "numeric-write",
+      "owner": "updateTrail",
+      "line": 359,
+      "expression": "const remaining=life[i];if(remaining<=0)continue;",
+      "stack": [
+        {
+          "position": "renderer.js:359:22",
+          "expression": "life[i]",
+          "hits": 30
+        }
+      ]
+    }
+  },
+  "events": [
+    {
+      "site": "physics.js:126",
+      "parent": "physics.js:108",
+      "guard": "advanceCheckpoints calls crossCheckpoint only on a legal ordered crossing (physics.js:115)."
+    },
+    {
+      "site": "audio.js:60",
+      "parent": "main.js:311",
+      "guard": "main.js:338-347 calls tone only on a changed event id (boost, checkpoint, lap, bank). See ../paths.log on the preceding build (main.js lines shifted)."
+    },
+    {
+      "site": "renderer.js:771",
+      "parent": "renderer.js:779",
+      "guard": "renderer.js:781 returns for unchanged id. Only a new ghost installs the fallback model, prepares materials and batches geometry. See ../paths.log on the preceding build (main.js lines shifted)."
+    },
+    {
+      "site": "models.js:9",
+      "parent": "renderer.js:779",
+      "guard": "renderer.js:785 constructs fallback vehicle only on changed ghost id."
+    },
+    {
+      "parent": "physics.js:144",
+      "site": "physics.js:126",
+      "guard": "seg7/release/allocation/performance.json window 2 records stepRaceFrom > tick > crossCheckpoint without an advanceCheckpoints frame. The only caller is the ordered crossing guard at physics.js:115-116 via tick:154. Sector history is built on crossing (asm raw lines 58437 and 59781), never on ordinary ticks. Charge all bytes."
+    }
+  ],
+  "frame": "main.js:456",
+  "native": {
+    "input.js:21": {
+      "api": "navigator.getGamepads()",
+      "proof": "native.json and native-raw.json on Lane 5 without the acceptance shim. Consecutive calls gave distinct arrays. 150000 direct calls sampled 9278152 B, prebound calls 8294560 B, same retained scalar sink. This API has no caller-owned output argument. Connection events cannot sample current axis, button and Start changes. The pilot replaces this API with a retained array. No input.sample byte exclusion.",
+      "measuredBytes": 9278152,
+      "iterations": 150000
+    },
+    "clock.js:6": {
+      "api": "performance.now()",
+      "proof": "The sole clock read stores directly into caller Float64Array. Callback timestamps cannot distinguish sub-frame CPU boundaries, Date.now loses precision. Direct and bound call loops had zero sampled bytes in native.json. No positive unconditional byte floor shown. Only exact isolated clock sites are tracked, never frame arithmetic.",
+      "measuredBytes": 0,
+      "iterations": 150000
+    },
+    "audio.js:9": {
+      "api": "AudioContext.currentTime",
+      "proof": "native.json, directAudio: 1507608 B sampled for 150000 reads to retained typed storage on the running context. Audio automation uses context seconds which freeze on suspend, unlike RAF or wall time. CurrentTime has no output-buffer interface. The entire mixed setter function is not proven native and receives no blanket exemption.",
+      "measuredBytes": 1507608,
+      "iterations": 150000
+    }
+  },
+  "vendor": {
+    "kind": "third-party-internal",
+    "stack": "Nearest mapped owner in node_modules/three/, full ancestry in allocations.json",
+    "example": {
+      "ref": "otherSites[0]",
+      "function": "g",
+      "owner": {
+        "file": "../../../../neon-lane5-r8-f50e0f3a/games/neon-drift/node_modules/three/build/three.module.js",
+        "line": 20650,
+        "column": 10
+      },
+      "bytes": 22784412
+    }
+  },
+  "floorBytes": 0,
+  "captures": [
+    1179852,
+    1015980
+  ],
+  "captureSeconds": 30,
+  "ceilingBytes": 1179852,
+  "derivation": "Maximum conservative 30-second capture, no margin. Charge continuous, bounded HUD, audio, clock and non-Three browser descendants except QA RAF. Compare each complete window per 30 active seconds including all restart bytes."
+}

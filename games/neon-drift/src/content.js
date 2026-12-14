@@ -122,15 +122,50 @@ export function roadStatusInto(track,s,lateral,out) {
   out.legal=main||shortcut;out.main=main;out.shortcut=shortcut&&!main;out.offset=offset;return out;
 }
 
-export const TOUR_STAGES=TRACKS.flatMap(t=>[
-  {trackId:t.id,mode:'time',hint:t.description+' 按順序通過八個檢查點，300 秒內完成兩圈。'},
-  {trackId:t.id,mode:'drift',hint:`${t.id==='skyway'?'高速考驗：入彎前保持約 90–100 km/h，穩住高速側滑。':''}120 秒內入袋至少 ${t.medals.drift[2]} 分；放開手煞車並回穩即可入袋。`}
+// Tour v2 uses a bounded set of route identities. Keep v1 geometry and
+// thresholds available for in-progress runs and recorded poses.
+const timeLimits=[165,144,127],driftGoals=[680,85,955];
+export const TOUR_STAGES=TRACKS.flatMap((t,i)=>[
+  {trackId:t.id,mode:'time',limit:timeLimits[i],hint:t.description+' 按順序通過八個檢查點。'},
+  {trackId:t.id,mode:'drift',limit:120,target:driftGoals[i],hint:(i===1?'高速考驗：入彎前保持約 90–100 km/h。':'')+'放開手煞車並回穩即可入袋。'}
 ]);
 const tourLayouts=new Map();
-export function resolveTourTrack(id,seed){
+export function resolveTourTrack(id,seed,version=2){
   const index=TRACKS.findIndex(t=>t.id===id);if(index<0)throw Error('Unknown Tour district');
-  const mirrored=!!((seed>>>index)&1),layoutId=`${id}:${mirrored?'mirrored':'original'}:v1`;
-  if(!tourLayouts.has(layoutId)){const raw=rawTracks[index];const built=buildTrack({...raw,nodes:raw.nodes.map(([x,y,z])=>[mirrored?-x:x,y,z])});built.layoutId=layoutId;tourLayouts.set(layoutId,built);}
+  const mirrored=!!((seed>>>index)&1);
+  const variant=(seed^(seed>>>4)^(seed>>>8)^(seed>>>12)^(seed>>>16)^(seed>>>20)^(seed>>>24)^(seed>>>28))&15;
+  return tourLayout(index,mirrored,version===1?null:variant);
+}
+// Ghost geometry is identified by its recorded layout, independent of the
+// optional seed field (even Free Drive recordings can contain a Tour seed).
+export function recordedTourTrack(id,layoutId){
+  const index=TRACKS.findIndex(t=>t.id===id);
+  const match=/^(harbor|skyway|oldtown):(original|mirrored):(v1|v2-([0-9]|1[0-5]))$/.exec(layoutId);
+  if(index<0||!match||match[1]!==id)return null;
+  return tourLayout(index,match[2]==='mirrored',match[3]==='v1'?null:Number(match[4]));
+}
+function tourLayout(index,mirrored,variant){
+  const id=TRACKS[index].id,version=variant===null?1:2;
+  const layoutId=id+':'+(mirrored?'mirrored':'original')+(version===1?':v1':':v2-'+variant);
+  if(!tourLayouts.has(layoutId)){
+    const raw=rawTracks[index];
+    const stretch=version===1?1:1+(variant-7)*.018;
+    const built=buildTrack({...raw,nodes:raw.nodes.map(([x,y,z])=>[mirrored?-x:x,y,z*stretch])});
+    built.layoutId=layoutId;
+    if(version===2){
+      built.timeLimit=timeLimits[index];
+      built.medals={...raw.medals,drift:[...raw.medals.drift.slice(0,2),driftGoals[index]]};
+      built.padWidth=4.8-index*.6;
+      built.pads=new Float64Array(8);
+      // Keep the start/finish fixed and shift gates by at most 2% of a lap.
+      for(let i=1;i<8;i++){
+        const hash=Math.imul(variant+17*index+31*i,0x9e3779b1)>>>0;
+        built.checkpoints[i]+=((hash>>>24)/255-.5)*.04*built.length;
+        built.pads[i]=(hash&0x10000000?1:-1)*(4.6+index*.25);
+      }
+    }
+    tourLayouts.set(layoutId,built);
+  }
   return tourLayouts.get(layoutId);
 }
 
@@ -148,10 +183,10 @@ export function sampleTrackBufferAt(track,positions,index,out){
   let lo=0,hi=p.length/5-1;
   while(lo+1<hi){const mid=(lo+hi)>>1;if(p[mid*5+3]<=distance)lo=mid;else hi=mid;}
   const a=lo*5,b=hi*5,span=p[b+3]-p[a+3]||1,t=(distance-p[a+3])/span;
-  const turn=Math.atan2(Math.sin(p[b+4]-p[a+4]),Math.cos(p[b+4]-p[a+4]));
+  const delta=p[b+4]-p[a+4],turn=Math.atan2(Math.sin(delta),Math.cos(delta));
   out[0]=p[a]+(p[b]-p[a])*t;out[1]=p[a+1]+(p[b+1]-p[a+1])*t;out[2]=p[a+2]+(p[b+2]-p[a+2])*t;
   out[3]=p[a+4]+turn*t;out[4]=track.width;out[5]=turn/span;out[6]=(p[b+1]-p[a+1])/span;out[7]=distance;return out;
 }
 export function roadStatusBufferAt(track,positions,sIndex,lateralIndex,out){
-  const s=positions[sIndex],lateral=positions[lateralIndex],q=track.shortcut,d=((s%track.length)+track.length)%track.length,offset=!q||d<q.start||d>q.end?NaN:q.side*q.offset*Math.sin(Math.PI*(d-q.start)/(q.end-q.start)),main=Math.abs(lateral)<=track.width/2-0.9,shortcut=!Number.isNaN(offset)&&Math.abs(lateral-offset)<=q.width/2-0.9;out[0]=Number(main||shortcut);out[1]=Number(main);out[2]=Number(shortcut&&!main);out[3]=offset;return out;
+  const s=positions[sIndex],lateral=positions[lateralIndex],q=track.shortcut,length=track.length,d=((s%length)+length)%length,offset=!q||d<q.start||d>q.end?NaN:q.side*q.offset*Math.sin(Math.PI*(d-q.start)/(q.end-q.start)),main=Math.abs(lateral)<=track.width/2-0.9,shortcut=!Number.isNaN(offset)&&Math.abs(lateral-offset)<=q.width/2-0.9;out[0]=Number(main||shortcut);out[1]=Number(main);out[2]=Number(shortcut&&!main);out[3]=offset;return out;
 }

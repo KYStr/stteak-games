@@ -21,7 +21,7 @@ export function loadSession(storage){
     if(tour&&tour.status!=='running')return {race:null,tour,savedAt:data.savedAt};
     if(!r)return null;
     if(!['time','drift','tutorial'].includes(r.mode)||!CARS.some(c=>c.id===r.carId)||!(TRACKS.some(t=>t.id===r.trackId)||(r.mode==='tutorial'&&r.trackId==='practice')))return null;
-    const track=tour?resolveTourTrack(r.trackId,tour.seed):null;
+    const track=tour?resolveTourTrack(r.trackId,tour.seed,tour.version):null;
     if(tour&&(r.layoutId!==track.layoutId||r.seed!==tour.seed||r.trackId!==TOUR_STAGES[tour.stageIndex].trackId||r.mode!==TOUR_STAGES[tour.stageIndex].mode))return null;
     const state=createRace({trackId:r.trackId,carId:r.carId,mode:r.mode,sensitivity:r.sensitivity,seed:r.seed,track});
     if(r.finished!==false||r.result!==null||!finite(r.elapsed)||r.elapsed<0||(!tour&&r.elapsed===0)||r.elapsed>300||(!tour&&r.countdown!==0)||!finite(r.countdown)||r.countdown<0||r.countdown>3||!Number.isInteger(r.checkpointCount)||r.checkpointCount<0||r.checkpointCount>500||!Number.isInteger(r.nextCheckpoint)||r.nextCheckpoint<0||r.nextCheckpoint>7||!Number.isInteger(r.lap)||r.lap<1||r.lap>60)return null;

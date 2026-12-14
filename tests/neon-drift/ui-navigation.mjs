@@ -13,3 +13,17 @@ export async function returnToGarage(page){
   });
   assert.equal(await page.evaluate(()=>neonDrift.snapshot({renderer:false}).phase),'menu');
 }
+
+// On coarse-pointer hosts the default touch assist already holds throttle.
+// Select manual pedals through the real settings UI before testing keyboard,
+// idle or gamepad input, so a press and a release are distinct control edges.
+export async function manualPedals(page){
+  const manual=await page.evaluate(()=>{
+    document.querySelector('#settings-button').click();
+    const toggle=document.querySelector('[data-setting="touchControls"]');
+    if(toggle.checked)toggle.click();
+    document.querySelector('#close-modal').click();
+    return !document.body.classList.contains('touch');
+  });
+  assert.equal(manual,true,'Manual input needs touch auto-throttle disengaged');
+}
