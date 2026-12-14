@@ -55,3 +55,18 @@ test('sustained CPU submission pressure at vsync triggers adaptation without fla
   feed(1200,1000/60,1);
   assert.equal(manager.level.name,'high');
 });
+
+test('warm restart preserves quality during ordinary vsync submission noise',()=>{
+  const {manager,feed,changes}=driver();
+  for(let second=0;second<180;second++){
+    if(second===90)manager.reset();
+    feed(60,1000/60,second%3===0?3.3:2.6);
+  }
+  assert.equal(manager.level.name,'high');
+  assert.equal(changes.length,0);
+  feed(480,1000/60,6);
+  assert.equal(manager.level.name,'low');
+  manager.reset();
+  feed(60,1000/60,1);
+  assert.equal(manager.level.name,'low');
+});

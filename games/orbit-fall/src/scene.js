@@ -402,10 +402,29 @@ export class StationView {
     mesh.traverse(o=>{if(o.isMesh)o.castShadow=o.name.startsWith('door-panel')});
     if(this.software)useVertexLighting(mesh);batchDevice(mesh,this.software);mesh.position.fromArray(pos);this.roomGroup.add(mesh);const d={kind,mesh,pos:new THREE.Vector3(...pos),anchor:{x:0,y:0,anchorX:0,width:100,height:24,hidden:false,displaced:false,avoidX:NaN},...data};mesh.userData.interaction=d;this.devices.push(d);return d}
   createMarkers(){for(const l of this.labels)l.remove();this.labels=[];this.dockingMarkerOrder=0;this.dockingMarkerCenter=null;this.clampedMarkerCenters={target:null,crate:null};this.markerSizesDirty=true;this.markerItems=this.hudBlocks.slice();this.hudDirty=true;this.playerAnchor={x:0,y:0,anchorX:0,width:45,height:20,hidden:false};this.markerItems.push(this.playerAnchor,this.bodyBlock);for(const d of this.devices){if(d.id==='oxygen'||d.id==='light-target')continue;const el=document.createElement('span');el.className='world-marker';el.dataset.device=d.id;el.textContent=d.id==='tools'?'◆ 裝備架 · F':d.id==='exit'?'↗ 艙門':d.id==='signal'?'≋ 訊號':d.id==='crate'?`▣ ${this.puzzle?.activeObjectId?.replace('crate-cell-','電芯 ')||'電池'}`:d.id==='target'?`▧ 插座 ${this.puzzle?.phaseIndex!==undefined?this.puzzle.phaseIndex+1:''}`:d.id==='ending'?'◆ 能源終端':d.id==='hazard'?(this.room.hazard==='arc'?'⚡ 電弧':this.room.hazard==='debris'?'◇ 碎片':'≋ 洩漏'):d.id.startsWith('mirror')?`鏡 ${d.index+1}`:d.id.startsWith('valve')?`閥 ${d.index+1}`:d.label;if(d.id==='crate'||d.id==='target'){const line=document.createElement('span');line.className='marker-leader';line.dataset.marker=d.id;line.hidden=true;line.setAttribute('aria-hidden','true');this.markerLayer.append(line);this.labels.push(line);d.markerLeader=line}this.markerLayer.append(el);this.labels.push(el);d.marker=el;d.markerPower=undefined;d.markerAngle=undefined;d.direct=undefined;d.anchor.avoidX=NaN;d.anchor.lastX=NaN;d.anchor.lastY=NaN;d.anchor.element=el;d.anchor.device=d;this.initMarkerTransform(d.anchor);if(d.markerLeader)this.markerItems.splice(this.hudBlocks.length+2,0,d.anchor);
-      else this.markerItems.push(d.anchor)}this.playerAnchor.element=this.playerMarker;this.initMarkerTransform(this.playerAnchor);this.leaderData=new Float64Array(this.markerItems.length*4).fill(NaN);this.markerData=new Float64Array(this.markerItems.length*MARKER_STRIDE);for(let i=0;i<this.markerItems.length;i++){this.markerItems[i].offset=i*MARKER_STRIDE;this.markerData[i*MARKER_STRIDE+5]=NaN;this.markerData[i*MARKER_STRIDE+8]=NaN;this.markerData[i*MARKER_STRIDE+9]=NaN}} // 換房時同時清除貼邊避讓記憶，其他文字及leader建立方式不變。
+      else this.markerItems.push(d.anchor)}this.playerAnchor.element=this.playerMarker;this.initMarkerTransform(this.playerAnchor);this.markerInputs=new Float64Array(19+3*this.devices.length);this.leaderData=new Float64Array(this.markerItems.length*4).fill(NaN);this.markerData=new Float64Array(this.markerItems.length*MARKER_STRIDE);for(let i=0;i<this.markerItems.length;i++){this.markerItems[i].offset=i*MARKER_STRIDE;this.markerData[i*MARKER_STRIDE+5]=NaN;this.markerData[i*MARKER_STRIDE+8]=NaN;this.markerData[i*MARKER_STRIDE+9]=NaN}} // 換房時同時清除貼邊避讓記憶，其他文字及leader建立方式不變。
   initMarkerTransform(point){if(typeof CSSTranslate!=='function')return;point.cssX=CSS.px(0);point.cssY=CSS.px(0);point.cssTransform=new CSSTransformValue([new CSSTranslate(point.cssX,point.cssY),new CSSTranslate(CSS.percent(-50),CSS.percent(-100))]);const d=point.device;if(d?.markerLeader){d.leaderX=CSS.px(0);d.leaderY=CSS.px(0);d.leaderAngle=CSS.rad(0);d.leaderScale=new CSSScale(1,1);d.leaderTransform=new CSSTransformValue([new CSSTranslate(d.leaderX,d.leaderY),new CSSRotate(d.leaderAngle),d.leaderScale])}}
   projectMarker(position,lift,out){const data=this.markerData,oi=out.offset,v=this.projection;v.copy(position);v.y+=lift;v.project(this.camera);const {width,height}=this.viewport;const x=(v.x*.5+.5)*width,y=(-v.y*.5+.5)*height;data[oi+0]=data[oi+2]=THREE.MathUtils.clamp(x,55,width-55);data[oi+1]=THREE.MathUtils.clamp(y,130,height-100);out.hidden=v.z>1;data[oi+6]=x;data[oi+7]=y}
   placeMarker(point){const data=this.markerData,pi=point.offset,el=point.element;if(el.hidden!==point.hidden)el.hidden=point.hidden;const x=Math.round(data[pi+0]),y=Math.round(data[pi+1]);if(x!==data[pi+8]||y!==data[pi+9]){if(point.cssTransform){point.cssX.value=x;point.cssY.value=y;el.attributeStyleMap.set('transform',point.cssTransform)}else el.style.transform=`translate3d(${x}px,${y}px,0) translate(-50%,-100%)`;data[pi+8]=x;data[pi+9]=y}}
+  // Projection and collision resolution are deterministic for unchanged
+  // camera, subject positions, labels and HUD bounds. Resize invalidates
+  // marker sizes as well as the projection matrix.
+  markersChanged(player,state){
+    const a=this.markerInputs,m=this.camera.matrixWorld.elements;
+    let dirty=this.markerSizesDirty||this.hudDirty;
+    for(let i=0;i<16;i++)if(a[i]!==m[i]){a[i]=m[i];dirty=true}
+    for(let i=0;i<3;i++)if(a[16+i]!==player[i]){a[16+i]=player[i];dirty=true}
+    for(let i=0;i<this.devices.length;i++){
+      const d=this.devices[i],k=19+i*3;
+      if(!d.marker)continue;
+      if(d.id.startsWith('mirror')&&(d.markerAngle!==state.angles[d.index]||d.direct!==this.settings.directHints))dirty=true;
+      if(d.id==='power'&&d.markerPower!==state.circuitPowered)dirty=true;
+      if(a[k]!==d.pos.x||a[k+1]!==d.pos.y||a[k+2]!==d.pos.z){
+        a[k]=d.pos.x;a[k+1]=d.pos.y;a[k+2]=d.pos.z;dirty=true;
+      }
+    }
+    return dirty;
+  }
   updateMarkers(player,puzzleState){
     if(ArrayBuffer.isView(player))this.playerPosition.fromArray(player);else this.playerPosition.set(player.x,player.y,player.z);this.projectMarker(this.playerPosition,1.4,this.playerAnchor);
     for(let i=0;i<this.devices.length;i++){const d=this.devices[i];if(!d.marker)continue;
@@ -481,7 +500,7 @@ export class StationView {
   update(physics,run,puzzleState,time,dt,input){
     const stamp=performance.now();
     this.needsRender=false;if(this.contextLost||(run.paused&&!this.dirty))return;this.dirty=false;this.needsRender=true;
-    const p=physics.playerPositionData,v=physics.playerVelocityData;this.astronaut.position.set(p[0],p[1],p[2]);const moving=Math.hypot(v[0],v[2])>.15;if(moving)this.astronaut.rotation.y=Math.atan2(v[0],v[2]);
+    const p=physics.playerPositionData,v=physics.playerVelocityData;this.astronaut.position.set(p[0],p[1],p[2]);const moving=v[0]*v[0]+v[2]*v[2]>.15*.15;if(moving)this.astronaut.rotation.y=Math.atan2(v[0],v[2]);
     const reduced=this.settings.reducedMotion,tier=this.quality.level;
     const held=this.effects.update(physics,this.dock,tier,this.stars,run.paused?0:dt,reduced);
     if(!held)animateAstronaut(this.astronaut,run.status==='failed'?'damaged':physics.anchored?'anchored':input.brake?'brake':input.thrusting?'thrust':'idle',reduced?0:time,run.paused||reduced?0:dt);
@@ -497,14 +516,17 @@ export class StationView {
     const key=puzzleState.revision;
     if(this.puzzle?.type==='reflection'&&key!==this.opticsKey){this.opticsKey=key;this.optics=traceOptics(this.puzzle,puzzleState.angles);if(this.puzzle.requiresIsolation&&!puzzleState.circuitPowered){this.optics.powered=false;this.optics.hitCount=0}if(this.emitter)this.emitter.visible=!this.puzzle.requiresIsolation||puzzleState.circuitPowered;if(this.powerDevice){setDeviceState(this.powerDevice.mesh,puzzleState.circuitPowered?'powered':'offline');this.powerDevice.label=(puzzleState.circuitPowered?'光路供電 · F 斷電':'光路供電 · F 復電')+' · 斷電 → 調整鏡面 → 復電確認接收器'}for(const d of this.mirrors)setDeviceState(d.mesh,this.optics.powered?'powered':d.index<this.optics.hitCount?'ready':'offline');const receiver=this.devices.find(d=>d.id==='light-target');if(receiver)setDeviceState(receiver.mesh,this.optics.powered?'powered':'offline');const n=this.normalScratch ||= new THREE.Vector3(),axis=this.axisScratch ||=new THREE.Vector3(0,0,1);for(const d of this.mirrors){const pivot=d.pivot;if(pivot&&this.optics.normals[d.index]){n.fromArray(this.optics.normals[d.index]);pivot.quaternion.setFromUnitVectors(axis,n);pivot.position.set(-n.x*.12,this.puzzle.mirrorPositions[d.index][1]-n.y*.12,-n.z*.12);}}}
     const optics=this.optics;
-    if(this.puzzle?.type==='airlock'){const chamber=pressureState(puzzleState.sequence,this.pressureScratch,this.puzzle.sequence.length);for(const d of this.devices)if(d.id==='chamber-0'||d.id==='chamber-1')setDeviceState(d.mesh,(d.id==='chamber-0'?chamber.outerOpen:chamber.innerOpen)?'powered':chamber.isolated?'ready':'offline')}
+    if(this.puzzle?.type==='airlock'){const chamber=pressureState(puzzleState.sequence,this.pressureScratch,this.puzzle.sequence.length);for(let i=0;i<this.devices.length;i++){const d=this.devices[i];if(d.id==='chamber-0'||d.id==='chamber-1')setDeviceState(d.mesh,(d.id==='chamber-0'?chamber.outerOpen:chamber.innerOpen)?'powered':chamber.isolated?'ready':'offline')}}
     for(let i=0;i<this.devices.length;i++){const d=this.devices[i];if(d.id==='hazard'&&this.room.hazard==='arc')setDeviceState(d.mesh,arcPhase(time,this.puzzle?.stage)==='active'?'danger':arcPhase(time,this.puzzle?.stage)==='warning'?'ready':'offline');animateDevice(d.mesh,this.settings.reducedMotion?0:time);if(d.id==='hazard'&&this.room.hazard==='debris'){d.mesh.visible=!puzzleState.bypass;d.mesh.position.fromArray(debrisPosition(time,this.debrisScratch,this.puzzle?.stage));d.pos.copy(d.mesh.position)}}
-    if(!this.beam){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(new Float32Array(18),3));this.beam=new THREE.Line(g,new THREE.LineBasicMaterial({color:'#ffc078',transparent:true,opacity:.95}));this.beam.frustumCulled=false;this.roomGroup.add(this.beam)}
+    if(!this.beam){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(new Float32Array(18),3));this.beam=new THREE.Line(g,new THREE.LineBasicMaterial({color:'#ffc078',transparent:true,opacity:.95}));this.beam.frustumCulled=false;this.beamPath=null;this.roomGroup.add(this.beam)}
     const beamPosition=this.beam.geometry.attributes.position;let count=0;
     if(physics.tethered&&physics.crate){const c=physics.cratePositionData;beamPosition.setXYZ(0,p[0],p[1],p[2]);beamPosition.setXYZ(1,c[0],c[1],c[2]);count=2}
-    else if(this.puzzle?.type==='reflection'&&optics&&(!this.puzzle.requiresIsolation||puzzleState.circuitPowered)){for(let i=0;i<optics.path.length;i++){const point=optics.path[i];beamPosition.setXYZ(i,point[0],point[1],point[2])}count=optics.path.length}
-    this.beam.visible=count>0;if(count){beamPosition.needsUpdate=true;this.beam.geometry.setDrawRange(0,count);this.beam.material.color.setHex(physics.tethered?0x83d4e4:0xffc078)}
-    this.effects.beam(this.beam,count,tier,this.stars,physics.tethered?null:optics);
+    else if(this.puzzle?.type==='reflection'&&optics&&(!this.puzzle.requiresIsolation||puzzleState.circuitPowered)){if(this.beamPath!==optics)for(let i=0;i<optics.path.length;i++){const point=optics.path[i];beamPosition.setXYZ(i,point[0],point[1],point[2])}count=optics.path.length}
+    this.beam.visible=count>0;
+    const path=physics.tethered?null:optics;
+    if(count&&(!path||path!==this.beamPath)){beamPosition.needsUpdate=true;this.beam.geometry.setDrawRange(0,count);this.beam.material.color.setHex(physics.tethered?0x83d4e4:0xffc078)}
+    this.beamPath=path;
+    this.effects.beam(this.beam,count,tier,this.stars,path);
     const goal=this.goalScratch ||=new THREE.Vector3(),look=this.lookScratch ||=new THREE.Vector3();
     if(this.title&&this.viewport.width>900){
       const a=this.titleAngle;
@@ -521,8 +543,8 @@ export class StationView {
       this.camera.rotateX(this.effects.shake*.04);
       pose[0]=NaN;
     }
-    this.camera.updateMatrixWorld();this.updateMarkers(p,puzzleState);
-    const altitude=this.altitudeLine.geometry.attributes.position;altitude.setXYZ(0,p[0],.05,p[2]);altitude.setXYZ(1,p[0],p[1],p[2]);altitude.needsUpdate=true;this.altitudeLine.frustumCulled=false;
+    this.camera.updateMatrixWorld();if(this.markersChanged(p,puzzleState))this.updateMarkers(p,puzzleState);
+    const altitude=this.altitudeLine.geometry.attributes.position;if(altitude.array[3]!==p[0]||altitude.array[4]!==p[1]||altitude.array[5]!==p[2]){altitude.setXYZ(0,p[0],.05,p[2]);altitude.setXYZ(1,p[0],p[1],p[2]);altitude.needsUpdate=true}this.altitudeLine.frustumCulled=false;
     this.updateMs=performance.now()-stamp;
   }
   releaseRoom(group){

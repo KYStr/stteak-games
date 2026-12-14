@@ -178,7 +178,21 @@ function completePuzzle(p){if(typeof storyBackup!=='undefined'&&storyBackup?.loc
 function endingScreen(){if(typeof storyBackup!=='undefined'&&storyBackup?.locked)return ;/* 玩家匯入提交已鎖，禁止舊run或host繼續與寫回。 */if(!getProgress(run).canFinish){toast('先修復三個甲板的全部設備，再決定能源去向。',6);return}panel('ending',`<span class="eyebrow">最後一組能源 // 沒有唯一正解</span><h2>你想讓什麼回到群星之間？</h2><p>返航信標會連接救援船。記憶核心會保存這座站曾經的生活。兩種選擇都有完整結尾；結束後可回到此處體驗另一個選擇。</p><div class="actions">${Object.values(endings).map(e=>`<button data-ending="${e.id}" class="primary">${e.action}</button>`).join('')}<button id="ending-back">再想一想</button></div>`);$('ending-back').onclick=resume;document.querySelectorAll('[data-ending]').forEach(b=>b.onclick=()=>{closePanel();finishEnding(run,b.dataset.ending);persist();resultScreen();audio.play('ending')})}
 function resultScreen(){if(typeof storyBackup!=='undefined'&&storyBackup?.locked)return ;/* 玩家匯入提交已鎖，禁止舊run或host繼續與寫回。 */const end=endings[run.result?.id],challenge=challenges.find(c=>c.id===run.challengeId);panel('result',`<span class="eyebrow">${challenge?'維修挑戰完成':'任務完成 // 終章'}</span><h2>${end?.title||challenge?.title||'旅程完成'}</h2>${end?`<p class="signal-text">${end.text}</p><p>${end.epilogue}</p>`:'<p>每一次短推進，都比上一次更接近你想去的地方。</p>'}<p class="meta">種子 ${run.seed} · ${run.mode==='story'?'故事':'標準'}${challenge?` · 同種子最佳 ${timeText(storyRun.challengeRecords[challengeRecordKey(run)]?.elapsed??run.elapsed)} / 耗氧 ${(storyRun.challengeRecords[challengeRecordKey(run)]?.oxygenUsed??0).toFixed(1)} / 推進 ${(storyRun.challengeRecords[challengeRecordKey(run)]?.thrustSeconds??0).toFixed(1)} s`: ""}</p><div class="stats"><div><strong>${timeText(run.elapsed)}</strong><small>任務時間</small></div><div><strong>${Math.round(run.stats.thrustSeconds)} s</strong><small>推進時間</small></div><div><strong>${Math.round(run.stats.oxygenUsed)}</strong><small>累計耗氧</small></div></div><div class="actions"><button id="result-continue" class="primary">${challenge?'回到故事':'返回終端 · 另一個結局'}</button><button id="result-challenges">三項維修挑戰</button><button id="title-back">返回標題</button>${challenge?'<button id="result-retry">再試一次</button>':''}</div><p class="meta">${saveFailures.has('story')||saveFailures.has('challenge')?'結果與紀錄尚未完整保存，請保留目前分頁。':'結果與紀錄保存於本機。'}未接入雲端或公開排行榜。</p>`);$('title-back').onclick=returnTitle;$('result-continue').onclick=()=>challenge?returnStory():(continueRun(run),resume());$('result-challenges').onclick=challengeMenu;$('result-retry')?.addEventListener('click',()=>launchChallenge(run.challengeId))}
 function failureScreen(){const reason={oxygen:'氧氣耗盡。請先規劃回氣閘的路線。',arc:'週期電弧損壞了艙服。等待閃爍空檔或繞行。',debris:'移動碎片損壞了艙服。先觀察軌跡，再穿越。','challenge-time':'本次挑戰的維修時間已到。'}[run.lastFailure]||'艙服失去完整性。';persist();panel('failure',`<span class="eyebrow">緊急回收 // 進度保護</span><h2>我們把你帶回來了。</h2><p>${reason}</p><p>${run.challengeId?'重試會重新開始本次挑戰。也可放棄本次挑戰返回故事；故事進度與已完成挑戰紀錄保留。':'已修復設備、訊號與捷徑仍在。當前房間的物件會回到可解位置。'}</p><div class="actions"><button id="recover" class="primary">${run.challengeId?'重新挑戰':'返回安全氣閘'}</button>${run.challengeId?'<button id="challenge-return">放棄本次挑戰，返回故事</button>':''}<button id="failure-help">查看操作</button><button id="title-back">返回標題</button></div>`);$('title-back').onclick=returnTitle;$('recover').onclick=checkpointRestart;if(run.challengeId)$('challenge-return').onclick=returnStory;$('failure-help').onclick=help;audio.play('fail')}
-function inputState(out){view.camera.getWorldDirection(forwardScratch);forwardScratch.y=0;forwardScratch.normalize();rightScratch.crossVectors(forwardScratch,upAxis);const horizontal=(keys.has('d')||keys.has('arrowright')?1:0)-(keys.has('a')||keys.has('arrowleft')?1:0)+joy.x,vertical=(keys.has('w')||keys.has('arrowup')?1:0)-(keys.has('s')||keys.has('arrowdown')?1:0)-joy.y;moveScratch.copy(rightScratch).multiplyScalar(horizontal).addScaledVector(forwardScratch,vertical);if(moveScratch.lengthSq()>1)moveScratch.normalize();out.x=moveScratch.x;out.z=moveScratch.z;out.y=(keys.has('q')||holds.has('up')?1:0)-(keys.has('e')||holds.has('down')?1:0);out.brake=keys.has(' ')||brakes.size>0;out.thrusting=!physics.anchored&&(moveScratch.lengthSq()>0||out.y!==0);return out}
+function inputState(out){
+ const horizontal=(keys.has('d')||keys.has('arrowright')?1:0)-(keys.has('a')||keys.has('arrowleft')?1:0)+joy.x;
+ const vertical=(keys.has('w')||keys.has('arrowup')?1:0)-(keys.has('s')||keys.has('arrowdown')?1:0)-joy.y;
+ if(horizontal||vertical){
+  view.camera.getWorldDirection(forwardScratch);forwardScratch.y=0;forwardScratch.normalize();
+  rightScratch.crossVectors(forwardScratch,upAxis);
+  moveScratch.copy(rightScratch).multiplyScalar(horizontal).addScaledVector(forwardScratch,vertical);
+  if(moveScratch.lengthSq()>1)moveScratch.normalize();
+  out.x=moveScratch.x;out.z=moveScratch.z;
+ }else out.x=out.z=0;
+ out.y=(keys.has('q')||holds.has('up')?1:0)-(keys.has('e')||holds.has('down')?1:0);
+ out.brake=keys.has(' ')||brakes.size>0;
+ out.thrusting=!physics.anchored&&(out.x!==0||out.z!==0||out.y!==0);
+ return out;
+}
 
 function chargeTime(seconds,input){const t=advanceRun(run,seconds,input.thrusting,tickResult);if(t.low25||t.low10){toast(`氧氣 ${t.low10?10:25}% · 請返回安全氣閘。`,7);audio.play('low-oxygen')}return t.failed;}
 function contact(position,strength,dock=false){
@@ -206,6 +220,12 @@ function step(input){simulationSteps++;frameClock[2]+=1/60;frameClock[1]=Math.ma
       contact(c,1,true);
     }}
 }
+// Build labels once. Allow headroom above the 4.2 m/s thrust cap and
+// the 8 m ceiling for solver impulses and contact correction.
+const speedLabels=Array.from({length:101},(_,i)=>`${(i/10).toFixed(1)} m/s`);
+const heightLabels=Array.from({length:101},(_,i)=>`高度 ${(i/10).toFixed(1)} m`);
+const percentages=Array.from({length:101},(_,i)=>String(i));
+const dockLabels=percentages.map(value=>`停靠穩定 ${value}%`);
 const hudValues=Object.create(null);
 function hudText(id,text){if(hudValues[id]!==text){hudValues[id]=text;$(id).textContent=text}}
 function updateHud(){ // 每次同步介面時，依目前房間與練習狀態選擇提示。
@@ -217,19 +237,20 @@ function updateHud(){ // 每次同步介面時，依目前房間與練習狀態�
     hudText('objective',room.id==='room-d1-safe'?(run.tools.includes('tether')?'裝備就緒。前往 A2 漂流貨艙。':'靠近右前方裝備架，按 F 取得工具。'):repaired?'修復完成。下一段路亮起了。':p?.objective||room.objective||'聽見留下來的訊號'); // 練習優先顯示謎題目標，結束後恢復永久完成訊息。
     hudText('hint',room.id==='room-d1-safe'?(run.tools.includes('tether')?'按 M 開啟航行圖，選擇 A2。短推進、長煞車，讓電池穩定停靠。':'WASD 移動 · Q 上升 / E 下降 · 按住 Space 煞停。點選靠近的設備也可互動。'):repaired?'返回艙門按 F，選擇下一個房間。':(settings.directHints?p?.hint:p?.briefing)||room.description); // 練習期間保留閥門順序、鏡面刻度或電池停靠線索。
     const progressKey=run.campaignVersion*1e8+requiredCount*1e6+run.solvedPuzzles.length*1e4+run.signals.length*1e3+(run.challengeId?Math.floor(run.challengeTime):0);if(hudValues.progressKey!==progressKey){hudValues.progressKey=progressKey;hudText('progress',`修復 ${run.solvedPuzzles.length}/${requiredCount} · 訊號 ${run.signals.length}/6${run.challengeId?' · 倒數 '+timeText(run.challengeTime):''}`)} // 練習不改動永久修復數與挑戰倒數。
-    hudText('oxygen',Math.ceil(run.oxygen)); // 顯示剩餘氧氣整數。
-    hudText('health',Math.ceil(run.health)); // 顯示艙服完整度整數。
+    hudText('oxygen',percentages[Math.ceil(run.oxygen)]??Math.ceil(run.oxygen)); // 顯示剩餘氧氣整數。
+    hudText('health',percentages[Math.ceil(run.health)]??Math.ceil(run.health)); // 顯示艙服完整度整數。
     $('oxygen-meter').value=run.oxygen; // 同步氧氣量表。
-    $('health-meter').value=run.health; // 同步艙服量表。
-    $('oxygen').className=run.oxygen<25?'warning':''; // 保留低氧警示樣式。
+    if(hudValues.healthMeter!==run.health)$('health-meter').value=hudValues.healthMeter=run.health; // 同步艙服量表。
+    const warningClass=run.oxygen<25?'warning':'';
+    if(hudValues.warningClass!==warningClass)$('oxygen').className=hudValues.warningClass=warningClass; // 保留低氧警示樣式。
     if(!physics)return; // 物理場景尚未建立時略過即時運動資訊。
     const pos=physics.playerPositionData,vel=physics.playerVelocityData; // 讀取玩家位置與速度。
-    const speed=Math.round(Math.hypot(vel[0],vel[1],vel[2])*10);if(hudValues.speed!==speed){hudValues.speed=speed;hudText('velocity',`${(speed/10).toFixed(1)} m/s`)} // 顯示三軸合速度。
-    const altitude=Math.round(pos[1]*10);if(hudValues.altitude!==altitude){hudValues.altitude=altitude;hudText('altitude',`高度 ${(altitude/10).toFixed(1)} m`)} // 顯示當前高度。
+    const speed=Math.round(Math.hypot(vel[0],vel[1],vel[2])*10);if(hudValues.speed!==speed){hudValues.speed=speed;hudText('velocity',speedLabels[speed]??`${speed/10} m/s`)} // 顯示三軸合速度。
+    const altitude=Math.round(pos[1]*10);if(hudValues.altitude!==altitude){hudValues.altitude=altitude;hudText('altitude',heightLabels[altitude]??`高度 ${altitude/10} m`)} // 顯示當前高度。
     hudText('tool',physics.anchored?(physics.railGoal?'磁軌固定 · 接管供氧':'磁靴固定'):physics.tethered?'牽引連接':'推進器'); // 顯示正在使用的移動工具。
     hudText('camera-label',view.mode==='fixed'?'艙室視角':'跟隨視角'); // 顯示目前相機模式。
     const nearby=view.nearestData(pos,physics.tethered); // 尋找可互動的鄰近設備。
-    const hold=state.hold>0?Math.min(100,Math.round(state.hold/1.5*100)):0,angle=nearby?.id.startsWith('mirror')?state.angles[nearby.index]:-1,warning=room.hazard==='arc'&&arcPhase(frameClock[2],p?.stage)==='warning';if(hudValues.nearby!==nearby||hudValues.nearbyLabel!==nearby?.label||hudValues.hold!==hold||hudValues.angle!==angle||hudValues.warning!==warning){hudValues.nearby=nearby;hudValues.nearbyLabel=nearby?.label;hudValues.hold=hold;hudValues.angle=angle;hudValues.warning=warning;hudText('proximity',hold?`停靠穩定 ${hold}%`:nearby?(angle>=0?`${nearby.label} [${angle}]`:nearby.label):warning?'⚡ 電弧即將放電 · 請離開中央線路':'')} // 保留停靠、互動與電弧預警的既有優先順序。
+    const hold=state.hold>0?Math.min(100,Math.round(state.hold/1.5*100)):0,angle=nearby?.id.startsWith('mirror')?state.angles[nearby.index]:-1,warning=room.hazard==='arc'&&arcPhase(frameClock[2],p?.stage)==='warning';if(hudValues.nearby!==nearby||hudValues.nearbyLabel!==nearby?.label||hudValues.hold!==hold||hudValues.angle!==angle||hudValues.warning!==warning){hudValues.nearby=nearby;hudValues.nearbyLabel=nearby?.label;hudValues.hold=hold;hudValues.angle=angle;hudValues.warning=warning;hudText('proximity',hold?dockLabels[hold]:nearby?(angle>=0?`${nearby.label} [${angle}]`:nearby.label):warning?'⚡ 電弧即將放電 · 請離開中央線路':'')} // 保留停靠、互動與電弧預警的既有優先順序。
 } // 結束介面同步；永久進度與練習狀態仍由既有流程管理。
 function animate(now){
  requestAnimationFrame(animate);if(measurement&&!measurement.shouldRender(now))return;

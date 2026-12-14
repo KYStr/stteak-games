@@ -9,6 +9,9 @@ function readVector(body,velocity,out){
  if(method){method.call(body.rawSet,body.handle,out);return}
  const value=velocity?body.linvel():body.translation();out[0]=value.x;out[1]=value.y;out[2]=value.z;
 }
+// Room coordinates and solver velocities are bounded. Compare squared
+// lengths before normalizing, without passing a rest list to Math.hypot.
+function squared(x,y,z){return x*x+y*y+z*z}
 function ownVelocity(body){return RAPIER.VectorOps.intoRaw({x:0,y:0,z:0})}
 function setVelocity(body,raw,values){raw.x=values[0];raw.y=values[1];raw.z=values[2];body.rawSet.rbSetLinvel(body.handle,raw,true)}
 export class PhysicsRoom {
@@ -64,17 +67,17 @@ export class PhysicsRoom {
       if(this.railGoal){next[0]=(this.railGoal[0]-p[0])*2;next[1]=(this.railGoal[1]-p[1])*2;next[2]=(this.railGoal[2]-p[2])*2;const rs=Math.hypot(next[0],next[1],next[2]);if(rs>2){next[0]*=2/rs;next[1]*=2/rs;next[2]*=2/rs}}
     }
     if(hazard==='leak'&&p[0]>4&&p[2]<1){next[0]+=.75*dt;next[2]-=.35*dt}
-    const speed=Math.hypot(next[0],next[1],next[2]),max=4.2;if(speed>max){next[0]*=max/speed;next[1]*=max/speed;next[2]*=max/speed}
+    const speed2=squared(next[0],next[1],next[2]),max=4.2;if(speed2>max*max){const speed=Math.sqrt(speed2);next[0]*=max/speed;next[1]*=max/speed;next[2]*=max/speed}
     setVelocity(this.player,this.rawVelocity,next);
     if(this.tethered&&this.crate){
-      const active=this.activeObject,c=active.positionStore.values,cv=active.velocityStore.values;const dx=p[0]-c[0],dy=p[1]-c[1],dz=p[2]-c[2];const dist=Math.hypot(dx,dy,dz);
-      if(dist>5.5)this.tethered=false;
+      const active=this.activeObject,c=active.positionStore.values,cv=active.velocityStore.values;const dx=p[0]-c[0],dy=p[1]-c[1],dz=p[2]-c[2];const dist2=squared(dx,dy,dz);
+      if(dist2>5.5*5.5)this.tethered=false;
       else {
         // Critically damped velocity spring, bounded to prevent high-energy impulses.
         const dock=this.target&&Math.hypot(c[0]-this.target[0],c[1]-this.target[1],c[2]-this.target[2])<1.9&&(input.brake||this.anchored);
         const gx=dock?this.target[0]:p[0],gy=dock?this.target[1]:p[1],gz=dock?this.target[2]:p[2]-1.3;
         const nv=this.cargoNext;nv[0]=cv[0]+((gx-c[0])*7-cv[0]*4)*dt;nv[1]=cv[1]+((gy-c[1])*7-cv[1]*4)*dt;nv[2]=cv[2]+((gz-c[2])*7-cv[2]*4)*dt;
-        const cs=Math.hypot(nv[0],nv[1],nv[2]);if(cs>4.6){nv[0]*=4.6/cs;nv[1]*=4.6/cs;nv[2]*=4.6/cs}
+        const cs2=squared(nv[0],nv[1],nv[2]);if(cs2>4.6*4.6){const cs=Math.sqrt(cs2);nv[0]*=4.6/cs;nv[1]*=4.6/cs;nv[2]*=4.6/cs}
         setVelocity(this.crate,this.activeObject.rawVelocity,nv);
       }
     }
@@ -83,9 +86,9 @@ export class PhysicsRoom {
     const cv=this.crateVelocityData,expected=this.tethered?this.cargoNext:cv;
     const cx=expected?.[0],cy=expected?.[1],cz=expected?.[2];
     this.syncTetherCollision();const w=this.world;w.physicsPipeline.raw.step(this.rawGravity,w.integrationParameters.raw,w.islands.raw,w.broadPhase.raw,w.narrowPhase.raw,w.bodies.raw,w.colliders.raw,w.impulseJoints.raw,w.multibodyJoints.raw,w.ccdSolver.raw);this.steps++;this.refreshSnapshots();
-    const suit=Math.hypot(next[0]-v[0],next[1]-v[1],next[2]-v[2]);
-    const cargo=cv?Math.hypot(cx-cv[0],cy-cv[1],cz-cv[2]):0;
-    this.impactSpeed=Math.max(suit,cargo);
+    const suit=squared(next[0]-v[0],next[1]-v[1],next[2]-v[2]);
+    const cargo=cv?squared(cx-cv[0],cy-cv[1],cz-cv[2]):0;
+    this.impactSpeed=Math.sqrt(Math.max(suit,cargo));
     this.impactPosition=cargo>suit?this.cratePositionData:p;
   }
   magnet(){const p=this.player.translation();if(this.anchored){this.anchored=false;this.railGoal=null;return true}if(p.y<1.4||p.y>6.7||Math.abs(p.x)>7.4||Math.abs(p.z)>6.4){this.anchored=true;return true}return false}

@@ -56,6 +56,7 @@ const autoKey = SETTINGS_KEY + ':autoTier';
 // Preference is durable. Keep the last adaptive level local to this tab.
 export class AdaptiveQuality {
   constructor(mode) {
+    this.pressure = new Float64Array(4);
     this.changedAt = -Infinity;
     this.select(mode);
   }
@@ -72,31 +73,36 @@ export class AdaptiveQuality {
     this.reset();
   }
 
+  get emaMs() { return this.pressure[0]; }
+  get workMs() { return this.pressure[1]; }
+
   reset() {
-    this.emaMs = this.workMs = this.slow = this.fast = 0;
+    this.pressure.fill(0);
   }
 
-  // Frame interval detects GPU pressure. CPU submission time also detects
-  // loss of headroom while vsync still hides it. Exclude idle/paused time.
+  // Keep frame and submission time separate. Normal 60 Hz rendering can
+  // spend 2–3 ms submitting a frame without missing a presentation. Require
+  // sustained pressure near a quarter of the frame budget for CPU-only
+  // descent. Presentation stalls still trigger even with cheap submission.
   sample(now, interval, work) {
     if (this.mode !== 'auto' || interval <= 0) return false;
     const dt = Math.min(100, interval);
-    // Limit the influence of a single shader compile or scheduling stall.
     const frame = Math.min(dt, 50);
     const weight = 1 - Math.exp(-frame / 400);
-    this.emaMs += (frame - this.emaMs) * weight;
-    this.workMs += (Math.min(16, work) - this.workMs) * weight;
-    this.slow = this.emaMs > 20 || this.workMs > 2.35 ? this.slow + dt : 0;
-    this.fast = this.emaMs < 17.5 && this.workMs < 1.55 ? this.fast + dt : 0;
-    if (now - this.changedAt < 5400) return false;
-    const direction = this.slow >= 800 ? -1 : this.fast >= 8000 ? 1 : 0;
+    const p = this.pressure;
+    p[0] += (frame - p[0]) * weight;
+    p[1] += (Math.min(16, work) - p[1]) * weight;
+    p[2] = p[0] > 20 || p[1] > 3.75 ? p[2] + dt : 0;
+    p[3] = p[0] < 17.5 && p[1] < 1.9 ? p[3] + dt : 0;
+    if (now - this.changedAt < 5000) return false;
+    const direction = p[2] >= 900 ? -1 : p[3] >= 8000 ? 1 : 0;
     if (!direction) return false;
     const next = tiers[tiers.indexOf(this.level) + direction];
     if (!next) return false;
     this.level = next;
     this.reason = direction > 0 ? 'headroom' : 'sustained-load';
     this.changedAt = now;
-    this.slow = this.fast = 0;
+    p[2] = p[3] = 0;
     try { sessionStorage.setItem(autoKey, next.name); } catch { /* in-memory fallback */ }
     return true;
   }
