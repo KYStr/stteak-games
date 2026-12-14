@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {initializePhysics,PhysicsRoom} from '../../public/games/orbit-fall/physics.js';
 import * as THREE from '../../public/games/orbit-fall/vendor/three.module.js';
-import {ContactEffects} from '../../public/games/orbit-fall/scene.js';
+import {ContactEffects,StationView} from '../../public/games/orbit-fall/scene.js';
 import {AdaptiveQuality} from '../../public/games/orbit-fall/settings.js';
 
 test('solver impulse identifies the colliding body and ignores intentional braking',async()=>{
@@ -73,4 +73,69 @@ test('optics glow changes only on revision or tier change, tether and shadows fo
  assert.deepEqual(new THREE.Vector3(1,0,0).applyMatrix4(effects.fringe.matrix).toArray(),[7,6,5]);
  assert.ok(effects.shadows[1].material.opacity>oldOpacity);
  assert.equal(effects.shadows[1].position.x,4);
+});
+
+test('cached rooms share one beam and discard the old path on entry',()=>{
+ const view=Object.assign(Object.create(StationView.prototype),{
+  scene:new THREE.Scene(),cacheIdentity:'2:v1:42',cache:new Map(),
+  createMarkers(){},refresh(){}
+ });
+ const run={campaignVersion:2,variantVersion:1,seed:42};
+ for(const id of ['cargo','optics'])view.cache.set('2:v1:42:'+id,{group:new THREE.Group(),devices:[]});
+ view.load({id:'cargo'},null,run);
+ const beam=view.beam,positions=beam.geometry.attributes.position;
+ let disposals=0;
+ beam.geometry.addEventListener('dispose',()=>disposals++);
+ for(const id of ['optics','cargo']){
+  const previous=view.roomGroup;
+  view.beamPath={};beam.visible=true;positions.array.fill(2);
+  view.load({id},null,run);
+  assert.equal(beam.parent,view.roomGroup);
+  assert.ok(!previous.children.includes(beam));
+  assert.equal(view.beam.geometry.attributes.position,positions);
+  assert.equal(view.beamPath,null);
+  assert.ok(positions.array.every(v=>v===0));
+  assert.equal(view.beamBoundsPending,true);
+  assert.equal(beam.visible,false);
+ }
+ assert.equal(disposals,0);
+});
+
+test('dock spill updates material only when opacity changes',()=>{
+ const {effects,physics,stars}=fixture(),dock={pos:new THREE.Vector3(1,2,3)};
+ const material=effects.spill.material;
+ let writes=0,opacity=material.opacity;
+ Object.defineProperty(material,'opacity',{get:()=>opacity,set(v){writes++;opacity=v}});
+ for(const quality of ['high','high','mid','mid']){
+  const tier=new AdaptiveQuality(quality).level;
+  effects.update(physics,dock,tier,stars,.016,false);
+  assert.equal(opacity,tier.shadows ? .22 : .11);
+  assert.ok(effects.spill.position.equals(dock.pos));
+  dock.pos.x++;
+ }
+ assert.equal(writes,2);
+});
+
+test('active cargo keeps its snapshot stores across tow, release and reset',async()=>{
+ await initializePhysics();
+ const puzzle={type:'momentum',activeObjectId:'tow',crateStart:[0,1.8,3.7],
+  objects:[{id:'other',start:[5,2,0]},{id:'tow',start:[0,1.8,3.7]}]};
+ const room=new PhysicsRoom(puzzle,null);
+ try{
+  const active=room.objects[1],expected=room.expectedCargo;
+  const input={x:1,y:0,z:0,brake:false};
+  assert.equal(room.tether(),'attached');
+  for(let i=0;i<20;i++)room.step(input);
+  assert.equal(room.tether(),'released');
+  const velocity=active.velocityData.slice();
+  room.step(input);
+  assert.deepEqual(expected,velocity);
+  room.reset(puzzle);
+  assert.equal(room.expectedCargo,expected);
+  assert.equal(room.cratePositionData,active.positionData);
+  assert.equal(room.crateVelocityData,active.velocityData);
+  assert.equal(room.cratePosition,active.position);
+  assert.equal(room.crateVelocity,active.velocity);
+  assert.deepEqual([...room.cratePositionData],puzzle.crateStart.map(Math.fround));
+ }finally{room.dispose()}
 });

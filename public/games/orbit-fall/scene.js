@@ -275,7 +275,9 @@ export class ContactEffects {
     }
     this.spill.visible=!!dock&&tier.ring;
     if(this.spill.visible){
-      this.spill.position.copy(dock.pos);this.spill.material.opacity=tier.shadows ? .22 : .11;
+      if(!this.spill.position.equals(dock.pos))this.spill.position.copy(dock.pos);
+      const opacity=tier.shadows ? .22 : .11;
+      if(this.spill.material.opacity!==opacity)this.spill.material.opacity=opacity;
     }
     const age=this.age;
     if(age<1){
@@ -453,8 +455,9 @@ export class StationView {
 
   load(room,puzzle,run){
     this.effects?.reset();
+    // Detach before evicting the old group. The beam belongs to the view.
+    this.beam?.removeFromParent();
     const identity=`${run.campaignVersion}:v${run.variantVersion}:${run.seed}`;if(this.cacheIdentity!==identity){this.clearRoomCache();this.cacheIdentity=identity}this.dirty=true;this.opticsKey=-1;this.optics=null;
-    if(this.beam){this.beam.parent?.remove(this.beam);this.beam.geometry.dispose();this.beam.material.dispose();this.beam=null}
     if(this.roomGroup)this.scene.remove(this.roomGroup);
     // Only one room is rendered. Cached rooms and work phases bound allocation to authored campaign content.
     const cacheKey=puzzle?.cacheKey||`${run.campaignVersion}:v${run.variantVersion}:${run.seed}:${room.id}`;if(this.cache.has(cacheKey)){const cached=this.cache.get(cacheKey);this.roomGroup=cached.group;this.devices=cached.devices;this.scene.add(this.roomGroup);this.room=room;this.puzzle=puzzle;this.refresh(run);this.createMarkers();this.cacheReferences();return}
@@ -491,7 +494,23 @@ export class StationView {
     instanceShells(this.roomGroup,this.devices,'gate');
     this.cache.set(cacheKey,{group:this.roomGroup,devices:this.devices});if(this.cache.size>16){const key=this.cache.keys().next().value,cached=this.cache.get(key);this.releaseRoom(cached.group);this.cache.delete(key)}this.refresh(run);this.createMarkers();this.cacheReferences();
   }
-  cacheReferences(){this.scene.traverse(o=>{if(o.isMesh)o.matrixWorld.orbitCacheWinding=true});this.objectDevices=new Map(this.devices.filter(d=>d.objectId).map(d=>[d.objectId,d]));this.rails=this.devices.filter(d=>d.id.startsWith('rail-'));this.dock=this.devices.find(d=>d.id==='target');this.crateDevice=this.devices.find(d=>d.id==='crate');this.hazardDevice=this.devices.find(d=>d.id==='hazard');this.powerDevice=this.devices.find(d=>d.id==='power');this.emitter=this.roomGroup.getObjectByName('optical-emitter');this.mirrors=this.devices.filter(d=>d.id.startsWith('mirror'));for(const d of this.mirrors)d.pivot=d.mesh.getObjectByName('mirror-pivot');}
+  cacheReferences(){
+    if(!this.beam){
+      const geometry=new THREE.BufferGeometry();
+      geometry.setAttribute('position',new THREE.BufferAttribute(new Float32Array(18),3));
+      geometry.boundingSphere=new THREE.Sphere();
+      this.beam=new THREE.Line(geometry,new THREE.LineBasicMaterial({color:'#ffc078',transparent:true,opacity:.95}));
+      this.beam.frustumCulled=false;
+      this.tetherColor=false;
+    }
+    // Three sorts transparent lines by their first visible bounds. Reset
+    // unused vertices too when switching from a longer path to a tether.
+    this.beam.geometry.attributes.position.array.fill(0);
+    this.beamBoundsPending=true;
+    this.beam.visible=false;
+    this.beamPath=null;
+    this.roomGroup.add(this.beam);
+    this.scene.traverse(o=>{if(o.isMesh)o.matrixWorld.orbitCacheWinding=true});this.objectDevices=new Map(this.devices.filter(d=>d.objectId).map(d=>[d.objectId,d]));this.rails=this.devices.filter(d=>d.id.startsWith('rail-'));this.dock=this.devices.find(d=>d.id==='target');this.crateDevice=this.devices.find(d=>d.id==='crate');this.hazardDevice=this.devices.find(d=>d.id==='hazard');this.powerDevice=this.devices.find(d=>d.id==='power');this.emitter=this.roomGroup.getObjectByName('optical-emitter');this.mirrors=this.devices.filter(d=>d.id.startsWith('mirror'));for(const d of this.mirrors)d.pivot=d.mesh.getObjectByName('mirror-pivot');}
   refresh(run){for(const d of this.devices)if(['target','ending','light-target'].includes(d.id)||d.id.startsWith('mirror')||d.id.startsWith('valve'))setDeviceState(d.mesh,run.solvedPuzzles.includes(this.puzzle?.id)?'powered':'offline')}
   screenPosition(pos){const point=this.screenScratch ||=new THREE.Vector3();point.copy(pos).project(this.camera);return {x:(point.x*.5+.5)*this.canvas.clientWidth,y:(-.5*point.y+.5)*this.canvas.clientHeight};}
   nearest(pos,ignoreCargo=false){let best=null,min=Infinity;for(let i=0;i<this.devices.length;i++){const d=this.devices[i];if((ignoreCargo&&d.id==='crate')||d.id==='hazard'||d.id==='target'||d.id==='light-target'||d.id.startsWith('crate-cell-')||d.id.startsWith('chamber-')||d.disabled)continue;const dx=d.pos.x-pos.x,dy=d.pos.y-pos.y,dz=d.pos.z-pos.z,dist=dx*dx+dy*dy+dz*dz,range=d.range??3;if(dist<range*range&&dist<min){best=d;min=dist}}return best}
@@ -518,13 +537,23 @@ export class StationView {
     const optics=this.optics;
     if(this.puzzle?.type==='airlock'){const chamber=pressureState(puzzleState.sequence,this.pressureScratch,this.puzzle.sequence.length);for(let i=0;i<this.devices.length;i++){const d=this.devices[i];if(d.id==='chamber-0'||d.id==='chamber-1')setDeviceState(d.mesh,(d.id==='chamber-0'?chamber.outerOpen:chamber.innerOpen)?'powered':chamber.isolated?'ready':'offline')}}
     for(let i=0;i<this.devices.length;i++){const d=this.devices[i];if(d.id==='hazard'&&this.room.hazard==='arc')setDeviceState(d.mesh,arcPhase(time,this.puzzle?.stage)==='active'?'danger':arcPhase(time,this.puzzle?.stage)==='warning'?'ready':'offline');animateDevice(d.mesh,this.settings.reducedMotion?0:time);if(d.id==='hazard'&&this.room.hazard==='debris'){d.mesh.visible=!puzzleState.bypass;d.mesh.position.fromArray(debrisPosition(time,this.debrisScratch,this.puzzle?.stage));d.pos.copy(d.mesh.position)}}
-    if(!this.beam){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(new Float32Array(18),3));this.beam=new THREE.Line(g,new THREE.LineBasicMaterial({color:'#ffc078',transparent:true,opacity:.95}));this.beam.frustumCulled=false;this.beamPath=null;this.roomGroup.add(this.beam)}
     const beamPosition=this.beam.geometry.attributes.position;let count=0;
     if(physics.tethered&&physics.crate){const c=physics.cratePositionData;beamPosition.setXYZ(0,p[0],p[1],p[2]);beamPosition.setXYZ(1,c[0],c[1],c[2]);count=2}
     else if(this.puzzle?.type==='reflection'&&optics&&(!this.puzzle.requiresIsolation||puzzleState.circuitPowered)){if(this.beamPath!==optics)for(let i=0;i<optics.path.length;i++){const point=optics.path[i];beamPosition.setXYZ(i,point[0],point[1],point[2])}count=optics.path.length}
     this.beam.visible=count>0;
     const path=physics.tethered?null:optics;
-    if(count&&(!path||path!==this.beamPath)){beamPosition.needsUpdate=true;this.beam.geometry.setDrawRange(0,count);this.beam.material.color.setHex(physics.tethered?0x83d4e4:0xffc078)}
+    if(count&&(!path||path!==this.beamPath)){
+      beamPosition.needsUpdate=true;
+      if(this.beam.geometry.drawRange.count!==count)this.beam.geometry.setDrawRange(0,count);
+      if(this.beamBoundsPending){
+        this.beam.geometry.computeBoundingSphere();
+        this.beamBoundsPending=false;
+      }
+    }
+    if(count&&this.tetherColor!==physics.tethered){
+      this.tetherColor=physics.tethered;
+      this.beam.material.color.setHex(physics.tethered?0x83d4e4:0xffc078);
+    }
     this.beamPath=path;
     this.effects.beam(this.beam,count,tier,this.stars,path);
     const goal=this.goalScratch ||=new THREE.Vector3(),look=this.lookScratch ||=new THREE.Vector3();

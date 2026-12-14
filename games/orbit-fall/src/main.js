@@ -40,8 +40,10 @@ let challengeSaved=loadRun(storage,'challenge');
 let modelReport;
 let saved=loadRun(storage),run=saved.run||createRun('story'),storyRun=run,view,physics,audio,ready=false,started=false,modal='start',state={angles:[],sequence:[],hold:0},frameSamples=new Float64Array(54000),sampleCursor=0;
 const frameClock=new Float64Array(9);
+// A hidden toast has no pending deadline. Touch the DOM once per expiry.
+frameClock[0]=Infinity;
 const movement={x:0,y:0,z:0,brake:false,thrusting:false},zeroInput=Object.freeze({x:0,y:0,z:0,brake:false,thrusting:false});
-const forwardScratch=new THREE.Vector3(),rightScratch=new THREE.Vector3(),moveScratch=new THREE.Vector3(),upAxis=new THREE.Vector3(0,1,0),tickResult={steps:0,low25:false,low10:false,failed:false,reason:null},physicsOptions={assist:true,hazard:null,time:0};
+const forwardScratch=new THREE.Vector3(),rightScratch=new THREE.Vector3(),moveScratch=new THREE.Vector3(),upAxis=new THREE.Vector3(0,1,0),tickResult={steps:0,low25:false,low10:false,failed:false,reason:null},physicsOptions={assist:true,hazard:null};
 const activePointers=new Map();const longGaps=[],updateSamples=new Float64Array(54000);let simulationSteps=0,totalActiveFrames=0;
 function capturePointer(element,id){element.setPointerCapture(id);activePointers.set(id,element)}
 addEventListener('pointerup',e=>activePointers.delete(e.pointerId));addEventListener('pointercancel',e=>activePointers.delete(e.pointerId));
@@ -93,7 +95,7 @@ function returnTitle(){
  hintFocus=null;
  view.mode='fixed';
  view.yaw=0;
- $('toast').classList.remove('visible');
+ frameClock[0]=Infinity;$('toast').classList.remove('visible');
  loadRoom();
  startScreen();
 }
@@ -200,7 +202,7 @@ function contact(position,strength,dock=false){
  view.effects.trigger(position,strength,dock,settings.reducedMotion);
  audio.contact(strength,dock);
 }
-function step(input){simulationSteps++;frameClock[2]+=1/60;frameClock[1]=Math.max(0,frameClock[1]-1/60);const room=roomById[run.roomId],p=activePuzzle;physicsOptions.assist=settings.assist;physicsOptions.hazard=room.hazard;physicsOptions.time=frameClock[2];physics.step(input,physicsOptions);
+function step(input){simulationSteps++;frameClock[2]+=1/60;frameClock[1]=Math.max(0,frameClock[1]-1/60);const room=roomById[run.roomId],p=activePuzzle;physicsOptions.assist=settings.assist;physicsOptions.hazard=room.hazard;physics.step(input,physicsOptions);
     if(state.contactCooldown)state.contactCooldown--;
     if(physics.impactSquared>.85*.85&&state.contactCooldown<=0)
       contact(physics.impactPosition,Math.min(1,.28+physics.impactSpeed*.18));
@@ -281,7 +283,7 @@ function animate(now){
  frameClock[6]=performance.now()-updateStart;
  if(physics)view.update(physics,run,state,frameClock[2],dt,input);
  if(Math.floor(now/120)!==Math.floor((now-dt*1000)/120))updateHud();
- if(now>frameClock[0])$('toast').classList.remove('visible');
+ if(now>frameClock[0]){frameClock[0]=Infinity;$('toast').classList.remove('visible')}
  frameClock[5]=performance.now()-updateStart;
  if(started&&!modal&&run.status==='running')updateSamples[(totalActiveFrames-1)%54000]=frameClock[5];
  view?.render(now,rawDt*1000,updateStart,started&&!modal&&run.status==='running');

@@ -19,7 +19,7 @@ export class PhysicsRoom {
     this.player=this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0,1.8,5).lockRotations().setLinearDamping(.17).setCcdEnabled(true));
     this.world.createCollider(RAPIER.ColliderDesc.capsule(.38,.36).setMass(1).setFriction(.2).setContactSkin(.06).setCollisionGroups(0x0001ffff),this.player);
     if(snapshot?.player)this.player.setTranslation({x:snapshot.player[0],y:snapshot.player[1],z:snapshot.player[2]},true);
-    this.crate=null;this.crateCollider=null;this.collisionTethered=false;this.persistedObjects=snapshot?.objects||[];this.objects=[];this.tethered=false;this.anchored=false;this.target=puzzle?.target;this.steps=0;this.impactSquared=0;this.next={x:0,y:0,z:0};this.cargoNext={x:0,y:0,z:0};this.railGoal=null;this.puzzle=puzzle;
+    this.crate=null;this.crateCollider=null;this.collisionTethered=false;this.persistedObjects=snapshot?.objects||[];this.objects=[];this.tethered=false;this.anchored=false;this.target=puzzle?.target;this.steps=0;this.impactSquared=0;this.railGoal=null;this.puzzle=puzzle;
     // Visual mesh origins are independent from these simplified static volumes.
     const fixture=(x,y,z,hx,hy,hz)=>wall(x,y,z,hx,hy,hz);
     if(room.type==='safe'){fixture(-5,1.3,-3,1,1.3,.7);fixture(3,1.05,-2,.78,1.05,.55)}
@@ -38,13 +38,20 @@ export class PhysicsRoom {
       }
     }
     this.positionStore=vectorStore();this.velocityStore=vectorStore();this.playerPositionData=this.positionStore.values;this.playerVelocityData=this.velocityStore.values;this.playerPosition=this.positionStore.view;this.playerVelocity=this.velocityStore.view;this.rawVelocity=ownVelocity(this.player);this.next=new Float64Array(3);this.cargoNext=new Float64Array(3);for(const o of this.objects){o.positionData=o.positionStore.values;o.velocityData=o.velocityStore.values;o.position=o.positionStore.view;o.velocity=o.velocityStore.view}this.cratePosition=null;this.crateVelocity=null;
+    this.expectedCargo=new Float64Array(3);
+    this.cratePositionData=this.activeObject?.positionData;
+    this.crateVelocityData=this.activeObject?.velocityData;
+    if(this.activeObject){
+      this.cratePosition=this.activeObject.position;
+      this.crateVelocity=this.activeObject.velocity;
+    }
     this.refreshSnapshots(true);
   }
 
   // Optional guarded adapter copies native components into owned typed stores.
   refreshSnapshots(force=false){
     readVector(this.player,false,this.positionStore.values);readVector(this.player,true,this.velocityStore.values);
-    for(let i=0;i<this.objects.length;i++){const o=this.objects[i],active=o.body===this.crate;if(force||!o.body.isSleeping()){readVector(o.body,false,o.positionStore.values);if(active)readVector(o.body,true,o.velocityStore.values)}if(active){this.cratePositionData=o.positionData;this.crateVelocityData=o.velocityData;this.cratePosition=o.position;this.crateVelocity=o.velocity}}
+    for(let i=0;i<this.objects.length;i++){const o=this.objects[i],active=o.body===this.crate;if(force||!o.body.isSleeping()){readVector(o.body,false,o.positionStore.values);if(active)readVector(o.body,true,o.velocityStore.values)}}
   }
 
   // The tow spring can cross the suit when a crate starts behind it. Ignoring
@@ -54,7 +61,7 @@ export class PhysicsRoom {
 
   get impactSpeed(){return Math.sqrt(this.impactSquared)}
 
-  step(input,{assist=true,hazard=null,time=0}={}){
+  driveSuit(input,assist,hazard){
     const p=this.positionStore.values,v=this.velocityStore.values;
     const wallNear=p[1]<1.6||p[1]>6.5||Math.abs(p[0])>7.2||Math.abs(p[2])>6.2;
     if(this.anchored&&!wallNear&&!this.railGoal)this.anchored=false;
@@ -71,6 +78,10 @@ export class PhysicsRoom {
     const speed2=next[0]*next[0]+next[1]*next[1]+next[2]*next[2],max=4.2;
     if(speed2>max*max){const speed=Math.sqrt(speed2);next[0]*=max/speed;next[1]*=max/speed;next[2]*=max/speed}
     setVelocity(this.player,this.rawVelocity,next);
+  }
+
+  driveCargo(input){
+    const p=this.playerPositionData,dt=1/60;
     if(this.tethered&&this.crate){
       const active=this.activeObject,c=active.positionStore.values,cv=active.velocityStore.values;const dx=p[0]-c[0],dy=p[1]-c[1],dz=p[2]-c[2];const dist2=dx*dx+dy*dy+dz*dz;
       if(dist2>5.5*5.5)this.tethered=false;
@@ -88,16 +99,22 @@ export class PhysicsRoom {
         setVelocity(this.crate,this.activeObject.rawVelocity,nv);
       }
     }
+  }
+
+  step(input,options){
+    this.driveSuit(input,options?.assist===undefined?true:options.assist,options?.hazard);
+    if(this.tethered)this.driveCargo(input);
+    const next=this.next,v=this.playerVelocityData,p=this.playerPositionData;
     // Compare commanded velocity with the solver result, excluding brake,
     // tether and anchor commands. Keep only the strongest impulse this tick.
-    const cv=this.crateVelocityData,expected=this.tethered?this.cargoNext:cv;
-    const cx=expected?.[0],cy=expected?.[1],cz=expected?.[2];
+    const cv=this.crateVelocityData,expected=this.tethered?this.cargoNext:this.expectedCargo;
+    if(cv&&!this.tethered)expected.set(cv);
     this.syncTetherCollision();const w=this.world;w.physicsPipeline.raw.step(this.rawGravity,w.integrationParameters.raw,w.islands.raw,w.broadPhase.raw,w.narrowPhase.raw,w.bodies.raw,w.colliders.raw,w.impulseJoints.raw,w.multibodyJoints.raw,w.ccdSolver.raw);this.steps++;this.refreshSnapshots();
     const sx=next[0]-v[0],sy=next[1]-v[1],sz=next[2]-v[2];
     const suit=sx*sx+sy*sy+sz*sz;
     let cargo=0;
     if(cv){
-      const x=cx-cv[0],y=cy-cv[1],z=cz-cv[2];
+      const x=expected[0]-cv[0],y=expected[1]-cv[1],z=expected[2]-cv[2];
       cargo=x*x+y*y+z*z;
     }
     this.impactSquared=cargo>suit?cargo:suit;

@@ -79,3 +79,18 @@ and ordinary UI actions. Matrix aggregation retains route medians, protected
 bypass phases, distinct layouts and stage failure fractions. Incomplete trials
 cannot stand in for losses. The prior lifecycle and regression groups remain
 independent jobs. Automated acceptance does not assign the 14 QA scores.
+
+### Compare repeated allocation captures
+
+Run `node tests/orbit-fall/allocation-windows.mjs DIR1 DIR2 [DIR3 ...]`
+with distinct cost.profiles result directories for one candidate, in run
+order. Each must contain raw.json and the four CDP profiles. The tool
+recomputes site bytes from the captures and rejects short windows, failed
+cargo movement and mixed SHAs. Use separate runs of the same stock fixture.
+
+Each row reports sampled bytes by run and window, including zeros for
+misses. `everyRun` includes sites that moved between fixtures. `repeatedIn`
+lists only windows where the site recurred across all runs. Restart is
+checked and excluded from steady attribution as in the runner. CDP sampling
+provides function locations and estimated bytes. It cannot identify the
+allocated class or prove absence. This comparison never changes verdicts.
