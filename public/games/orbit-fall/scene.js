@@ -210,11 +210,11 @@ function falloffMap(){
   return map;
 }
 
-class ContactEffects {
+export class ContactEffects {
   constructor(scene,marker){
     this.marker=marker;
     const map=falloffMap(),plane=new THREE.PlaneGeometry();
-    this.shadows=[];
+    this.shadows=[];this.heights=new Float64Array(5).fill(NaN);
     // The largest cargo manifest has four cells. Reserve an extra slot for the suit.
     for(let i=0;i<5;i++){
       const mesh=new THREE.Mesh(plane,new THREE.MeshBasicMaterial({
@@ -229,7 +229,13 @@ class ContactEffects {
     this.spill=new THREE.Sprite(new THREE.SpriteMaterial({...glow,color:0xff9f46}));
     this.spill.scale.setScalar(4.3);
     const geometry=new THREE.BufferGeometry();
-    this.positions=new THREE.BufferAttribute(new Float32Array(900),3).setUsage(THREE.DynamicDrawUsage);
+    // Unit burst directions are immutable. Only the transform and draw range
+    // change on impact, including the first frame after a tier change.
+    this.positions=new THREE.BufferAttribute(new Float32Array(900),3);
+    for(let i=0;i<this.positions.count;i++){
+      const a=i*2.39996,r=.7+.1*(i%7);
+      this.positions.setXYZ(i,r*Math.cos(a),r*Math.sin(i*4.1),r*Math.sin(a));
+    }
     geometry.setAttribute('position',this.positions);
     this.sparks=new THREE.Points(geometry,new THREE.PointsMaterial({
       transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,size:.17
@@ -237,13 +243,13 @@ class ContactEffects {
     this.sparks.frustumCulled=false;
     this.fringe=new THREE.Points(new THREE.BufferGeometry(),new THREE.PointsMaterial({...glow,size:.62}));
     this.fringe.geometry.setAttribute('position',new THREE.BufferAttribute(new Float32Array(240),3));
-    this.fringe.frustumCulled=false;
+    this.fringe.frustumCulled=false;this.fringe.matrixAutoUpdate=false;
     scene.add(this.flash,this.spill,this.sparks,this.fringe);
     this.spill.visible=this.fringe.visible=false;
     this.reset();
   }
   reset(){
-    this.age=2;this.shake=0;this.flash.visible=this.sparks.visible=false;
+    this.path=null;this.beamTier=null;this.age=2;this.shake=0;this.flash.visible=this.sparks.visible=false;
     this.marker.removeAttribute('data-contact');
   }
   trigger(p,strength,dock,reduced){
@@ -260,8 +266,11 @@ class ContactEffects {
       mesh.visible=i<=objects.length;
       if(!mesh.visible)continue;
       const p=i?objects[i-1].positionData:physics.playerPositionData;
+      if(mesh.position.x!==p[0]||mesh.position.z!==p[2])mesh.position.set(p[0],.034,p[2]);
+      if(this.heights[i]===p[1])continue;
+      this.heights[i]=p[1];
       const lift=Math.max(0,p[1]-(i ? .55 : .74)),size=(i?2.7:2.1)+lift*.38;
-      mesh.position.set(p[0],.034,p[2]);mesh.scale.set(size,size*.88,1);
+      mesh.scale.set(size,size*.88,1);
       mesh.material.opacity=.86/(1+lift*.55);
     }
     this.spill.visible=!!dock&&tier.ring;
@@ -284,31 +293,43 @@ class ContactEffects {
     const count=active?Math.ceil(tier.stars*.16*this.strength):0;
     this.sparks.visible=count>0;
     if(count){
-      const origin=this.flash.position;
-      for(let i=0;i<count;i++){
-        const a=i*2.39996,r=.45+this.strength*(.4+.15*(i%7))*(1-(1-age/.36)**3);
-        this.positions.setXYZ(i,origin.x+r*Math.cos(a),origin.y+r*Math.sin(i*4.1)-age*age,origin.z+r*Math.sin(a));
-      }
-      this.positions.needsUpdate=true;this.sparks.geometry.setDrawRange(0,count);
+      this.sparks.position.copy(this.flash.position);
+      this.sparks.position.y-=age*age;
+      this.sparks.scale.setScalar(.5+this.strength*(1-(1-age/.36)**3));
+      this.sparks.geometry.setDrawRange(0,count);
       this.sparks.material.opacity=(1-age/.36)**2;
     }
     stars.setDrawRange(0,tier.stars-count);
     return active&&age<.055;
   }
-  beam(line,n,tier,stars){
-    this.fringe.visible=n>1&&tier.ring;
-    if(!this.fringe.visible)return;
-    const steps=tier.shadows?16:8,src=line.geometry.attributes.position.array;
-    const dst=this.fringe.geometry.attributes.position;
-    let k=0;
-    for(let j=0;j<3*(n-1);j+=3)for(let i=0;i<steps;i++){
-      const t=i/steps;
-      dst.setXYZ(k++,src[j]*(1-t)+src[j+3]*t,src[j+1]*(1-t)+src[j+4]*t,src[j+2]*(1-t)+src[j+5]*t);
+  beam(line,n,tier,stars,path){
+    const glow=this.fringe;
+    glow.visible=n>1&&tier.ring;
+    if(!glow.visible)return;
+    // Optics paths are replaced on puzzle revision. For a moving tether,
+    // transform a unit strip instead of interpolating each sample again.
+    const src=line.geometry.attributes.position.array;
+    if(this.path!==path||this.beamTier!==tier){
+      this.path=path;this.beamTier=tier;
+      const steps=tier.shadows?16:8,dst=glow.geometry.attributes.position;
+      let k=0;
+      for(let j=0;j<3*(n-1);j+=3)for(let i=0;i<steps;i++){
+        const t=i/steps;
+        if(path)dst.setXYZ(k++,src[j]*(1-t)+src[j+3]*t,src[j+1]*(1-t)+src[j+4]*t,src[j+2]*(1-t)+src[j+5]*t);
+        else dst.setXYZ(k++,t,0,0);
+      }
+      dst.needsUpdate=true;glow.geometry.setDrawRange(0,k);
+      glow.material.color.copy(line.material.color);
+      glow.material.opacity=tier.shadows ? .34 : .18;
+      glow.matrix.identity();glow.matrixWorldNeedsUpdate=true;
     }
-    dst.needsUpdate=true;this.fringe.geometry.setDrawRange(0,k);
-    this.fringe.material.color.copy(line.material.color);
-    this.fringe.material.opacity=tier.shadows ? .34 : .18;
-    stars.setDrawRange(0,stars.drawRange.count-k);
+    if(!path){
+      const m=glow.matrix.elements;
+      m[0]=src[3]-src[0];m[1]=src[4]-src[1];m[2]=src[5]-src[2];
+      m[12]=src[0];m[13]=src[1];m[14]=src[2];
+      glow.matrixWorldNeedsUpdate=true;
+    }
+    stars.setDrawRange(0,stars.drawRange.count-glow.geometry.drawRange.count);
   }
 }
 
@@ -455,7 +476,7 @@ export class StationView {
     if(physics.tethered&&physics.crate){const c=physics.cratePositionData;beamPosition.setXYZ(0,p[0],p[1],p[2]);beamPosition.setXYZ(1,c[0],c[1],c[2]);count=2}
     else if(this.puzzle?.type==='reflection'&&optics&&(!this.puzzle.requiresIsolation||puzzleState.circuitPowered)){for(let i=0;i<optics.path.length;i++){const point=optics.path[i];beamPosition.setXYZ(i,point[0],point[1],point[2])}count=optics.path.length}
     this.beam.visible=count>0;if(count){beamPosition.needsUpdate=true;this.beam.geometry.setDrawRange(0,count);this.beam.material.color.setHex(physics.tethered?0x83d4e4:0xffc078)}
-    this.effects.beam(this.beam,count,tier,this.stars);
+    this.effects.beam(this.beam,count,tier,this.stars,physics.tethered?null:optics);
     const goal=this.goalScratch ||=new THREE.Vector3(),look=this.lookScratch ||=new THREE.Vector3();
     if(this.mode==='fixed'){const narrow=this.camera.aspect<.85;goal.set(narrow?22:15,narrow?25:17,narrow?32:22);look.set(0,2.5,0)}
     else {goal.set(p[0]+Math.sin(this.yaw)*7,p[1]+4,p[2]+Math.cos(this.yaw)*7);goal.x=THREE.MathUtils.clamp(goal.x,-8,8);goal.y=Math.min(goal.y,7.7);goal.z=THREE.MathUtils.clamp(goal.z,-7.7,12);look.set(p[0],p[1],p[2])}
